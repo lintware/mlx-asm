@@ -18,6 +18,9 @@ from .metal_kernels import (
 )
 
 
+_GELU_APPROX = mx.compile(nn.gelu_approx)
+
+
 def sinusoidal_embedding_1d(dim, position):
     half = dim // 2
     pos = np.asarray(position, dtype=np.float64).reshape(-1)
@@ -368,7 +371,7 @@ class WanAttentionBlock(nn.Module):
             else:
                 x_norm2 = adaln_modulate_mlx(x, e_3, e_4, eps=self.eps, out_dtype=act_dtype)
 
-        ffn_h = nn.gelu_approx(self.ffn_0(x_norm2))
+        ffn_h = _GELU_APPROX(self.ffn_0(x_norm2))
         y2 = self.ffn_2(ffn_h)
         if use_metal:
             x = gated_residual_metal(x, y2, e_5)

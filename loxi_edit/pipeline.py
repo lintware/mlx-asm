@@ -304,9 +304,11 @@ class StreamingSession:
                 latent = ((1.0 - t_next / 1000.0) * x0_pred + eps * (t_next / 1000.0)).astype(self.dtype)
             else:
                 latent = x0_pred.astype(self.dtype)
-            mx.eval(latent, self.kv_k[i], self.kv_v[i])
             if i in (1, 3):
-                mx.eval(self.kv_k[i - 1], self.kv_v[i - 1])
+                mx.async_eval(latent, self.kv_k[i], self.kv_v[i], self.kv_k[i - 1], self.kv_v[i - 1])
+            else:
+                mx.async_eval(latent, self.kv_k[i], self.kv_v[i])
+        mx.eval(latent)
         return latent
 
     def push_frame(self, rgb_u8):

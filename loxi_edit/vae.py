@@ -38,6 +38,7 @@ class CausalConv3d(nn.Module):
         self.w_pad = padding[2]
         self.weight = mx.zeros((out_channels, kernel_size[0], kernel_size[1], kernel_size[2], in_channels))
         self.bias = mx.zeros((out_channels,))
+        self._w2d = None
 
     def __call__(self, x, cache_x=None):
         t_pad_left = self.time_pad
@@ -55,6 +56,24 @@ class CausalConv3d(nn.Module):
                     (0, 0),
                 ],
             )
+        if self.kernel_size == (3, 3, 3) and self.stride == (1, 1, 1) and self.in_channels >= 192 and x.shape[0] == 1:
+            if self._w2d is None:
+                self._w2d = (
+                    mx.contiguous(self.weight[:, 0]),
+                    mx.contiguous(self.weight[:, 1]),
+                    mx.contiguous(self.weight[:, 2]),
+                )
+                mx.eval(self._w2d)
+            t_out = x.shape[1] - 2
+            x0 = x[0]
+            pad2 = (self.h_pad, self.w_pad)
+            w0, w1, w2 = self._w2d
+            y = (
+                mx.conv2d(x0[0:t_out], w0, padding=pad2)
+                + mx.conv2d(x0[1 : t_out + 1], w1, padding=pad2)
+                + mx.conv2d(x0[2 : t_out + 2], w2, padding=pad2)
+            )
+            return y[None] + self.bias
         y = mx.conv3d(x, self.weight, stride=self.stride, padding=(0, self.h_pad, self.w_pad))
         return y + self.bias
 
