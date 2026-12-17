@@ -270,6 +270,7 @@ class StreamingSession:
             else:
                 inp = mx.concatenate([latent, cond_latent], axis=1)
 
+            out_frame_slice = (1, 1 + f_len) if start_idx == 0 else (0, f_len)
             pred, new_k, new_v = model(
                 inp,
                 t_cur,
@@ -277,6 +278,7 @@ class StreamingSession:
                 self.kv_k[i],
                 self.kv_v[i],
                 rope_key,
+                out_frame_slice=out_frame_slice,
             )
             self.kv_k[i] = new_k
             self.kv_v[i] = new_v
@@ -292,7 +294,7 @@ class StreamingSession:
                         axis=2,
                     )
 
-            noise_pred = pred[:, 1 : 1 + f_len] if start_idx == 0 else pred[:, :f_len]
+            noise_pred = pred
             x0_pred = latent.astype(mx.float32) - noise_pred.astype(mx.float32) * (t_cur / 1000.0)
             if t_next > 0.0:
                 if external_noises is not None:

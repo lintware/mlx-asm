@@ -157,7 +157,7 @@ class WanSelfAttention(nn.Module):
         self.k = None
         self.v = None
 
-    def __call__(self, x, frame_len, freqs, kv_cache_k, kv_cache_v, start_idx, use_metal=True, use_sla=False, sla_topk=0.15):
+    def __call__(self, x, frame_len, freqs, kv_cache_k, kv_cache_v, start_idx, use_metal=True, use_sla=False, sla_topk=0.15, q_slice=None):
         b, s, _ = x.shape
         n, d = self.num_heads, self.head_dim
         if self.qkv is not None:
@@ -167,14 +167,23 @@ class WanSelfAttention(nn.Module):
             q = self.q(x)
             k = self.k(x)
             v = self.v(x)
-        q = self.norm_q(q).reshape(b, s, n, d)
+        if q_slice is not None:
+            s_lo, s_hi = q_slice
+            q = q[:, s_lo:s_hi, :]
+            fq_r = freqs["q"][0][s_lo:s_hi]
+            fq_i = freqs["q"][1][s_lo:s_hi]
+            s_out = s_hi - s_lo
+        else:
+            fq_r, fq_i = freqs["q"][0], freqs["q"][1]
+            s_out = s
+        q = self.norm_q(q).reshape(b, s_out, n, d)
         k = self.norm_k(k).reshape(b, s, n, d).transpose(0, 2, 1, 3)
         v = v.reshape(b, s, n, d).transpose(0, 2, 1, 3)
 
         if use_metal:
-            qh = rope_bshd_to_bhsd_metal(q, freqs["q"][0], freqs["q"][1], out_dtype=v.dtype)
+            qh = rope_bshd_to_bhsd_metal(q, fq_r, fq_i, out_dtype=v.dtype)
         else:
-            qh = rope_bhsd_mlx(q.transpose(0, 2, 1, 3), freqs["q"][0], freqs["q"][1], out_dtype=v.dtype)
+            qh = rope_bhsd_mlx(q.transpose(0, 2, 1, 3), fq_r, fq_i, out_dtype=v.dtype)
 
         rope_k_fn = rope_bhsd_metal if use_metal else rope_bhsd_mlx
         if start_idx == 0:
@@ -223,7 +232,7 @@ class WanSelfAttention(nn.Module):
                 attn = _sla_attention_mlx(qh, kh, vh, n_ref_tokens=frame_len, topk_ratio=sla_topk)
         else:
             attn = mx.fast.scaled_dot_product_attention(qh, kh, vh, scale=self.scale)
-        out = attn.transpose(0, 2, 1, 3).reshape(b, s, n * d)
+        out = attn.transpose(0, 2, 1, 3).reshape(b, s_out, n * d)
         return self.o(out), new_k_cache, new_v_cache
 
 
@@ -241,14 +250,42 @@ class WanCrossAttention(nn.Module):
         self.norm_q = WanRMSNorm(dim, eps=eps)
         self.norm_k = WanRMSNorm(dim, eps=eps)
         self._cached_kv = None
+        self._cached_mask = None
+
+    def set_cached_kv(self, k, v):
+        lk = k.shape[2]
+        if lk > 1:
+            k_last = k[:, :, -1:, :]
+            v_last = v[:, :, -1:, :]
+            k_eq = mx.all(mx.abs(k - k_last) <= 1e-6, axis=(0, 1, 3))
+            v_eq = mx.all(mx.abs(v - v_last) <= 1e-6, axis=(0, 1, 3))
+            both_eq = np.array(k_eq & v_eq)
+            n_tail = 0
+            for flag in reversed(both_eq.tolist()):
+                if flag:
+                    n_tail += 1
+                else:
+                    break
+            if n_tail > 1:
+                n_keep = lk - n_tail + 1
+                k = mx.contiguous(k[:, :, :n_keep, :])
+                v = mx.contiguous(v[:, :, :n_keep, :])
+                mask = np.zeros((1, 1, 1, n_keep), dtype=np.float32)
+                mask[0, 0, 0, -1] = math.log(float(n_tail))
+                self._cached_mask = mx.array(mask).astype(k.dtype)
+                mx.eval(k, v, self._cached_mask)
+                self._cached_kv = (k, v)
+                return self._cached_kv
+        self._cached_mask = None
+        self._cached_kv = (k, v)
+        return self._cached_kv
 
     def precompute_context_kv(self, context):
         b = context.shape[0]
         n, d = self.num_heads, self.head_dim
         k = self.norm_k(self.k(context)).reshape(b, -1, n, d).transpose(0, 2, 1, 3)
         v = self.v(context).reshape(b, -1, n, d).transpose(0, 2, 1, 3)
-        self._cached_kv = (k, v)
-        return self._cached_kv
+        return self.set_cached_kv(k, v)
 
     def __call__(self, x, context=None):
         b, s, _ = x.shape
@@ -256,10 +293,12 @@ class WanCrossAttention(nn.Module):
         q = self.norm_q(self.q(x)).reshape(b, s, n, d).transpose(0, 2, 1, 3)
         if self._cached_kv is not None:
             k, v = self._cached_kv
+            mask = self._cached_mask
         else:
             k = self.norm_k(self.k(context)).reshape(b, -1, n, d).transpose(0, 2, 1, 3)
             v = self.v(context).reshape(b, -1, n, d).transpose(0, 2, 1, 3)
-        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
+            mask = None
+        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
         out = attn.transpose(0, 2, 1, 3).reshape(b, s, n * d)
         return self.o(out)
 
@@ -276,14 +315,17 @@ class WanAttentionBlock(nn.Module):
         self.ffn_2 = nn.Linear(ffn_dim, dim)
         self.modulation = mx.zeros((1, 6, dim))
 
-    def __call__(self, x, e0, frame_len, freqs, context, kv_cache_k, kv_cache_v, start_idx, act_dtype, use_metal=True, use_sla=False, sla_topk=0.15):
-        mod = self.modulation.astype(mx.float32) + e0
-        e_0 = mod[:, 0:1, :]
-        e_1 = mod[:, 1:2, :]
-        e_2 = mod[:, 2:3, :]
-        e_3 = mod[:, 3:4, :]
-        e_4 = mod[:, 4:5, :]
-        e_5 = mod[:, 5:6, :]
+    def __call__(self, x, e0, frame_len, freqs, context, kv_cache_k, kv_cache_v, start_idx, act_dtype, use_metal=True, use_sla=False, sla_topk=0.15, pre_mod=None, q_slice=None):
+        if pre_mod is not None:
+            e_0, e_1, e_2, e_3, e_4, e_5 = pre_mod
+        else:
+            mod = self.modulation.astype(mx.float32) + e0
+            e_0 = mod[:, 0:1, :]
+            e_1 = mod[:, 1:2, :]
+            e_2 = mod[:, 2:3, :]
+            e_3 = mod[:, 3:4, :]
+            e_4 = mod[:, 4:5, :]
+            e_5 = mod[:, 5:6, :]
 
         if use_metal:
             x_norm1 = adaln_modulate_metal(x, e_0, e_1, eps=self.eps, out_dtype=act_dtype)
@@ -300,7 +342,10 @@ class WanAttentionBlock(nn.Module):
             use_metal=use_metal,
             use_sla=use_sla,
             sla_topk=sla_topk,
+            q_slice=q_slice,
         )
+        if q_slice is not None:
+            x = x[:, q_slice[0] : q_slice[1], :]
         if use_metal:
             x = gated_residual_metal(x, y, e_2)
         else:
@@ -331,10 +376,13 @@ class Head(nn.Module):
         self.head = nn.Linear(dim, self.out_dim)
         self.modulation = mx.zeros((1, 2, dim))
 
-    def __call__(self, x, e, act_dtype, use_metal=True):
-        mod = self.modulation.astype(mx.float32) + e[:, None, :]
-        e_0 = mod[:, 0:1, :]
-        e_1 = mod[:, 1:2, :]
+    def __call__(self, x, e, act_dtype, use_metal=True, pre_mod=None):
+        if pre_mod is not None:
+            e_0, e_1 = pre_mod
+        else:
+            mod = self.modulation.astype(mx.float32) + e[:, None, :]
+            e_0 = mod[:, 0:1, :]
+            e_1 = mod[:, 1:2, :]
         if use_metal:
             h = adaln_modulate_metal(x, e_0, e_1, eps=self.eps, out_dtype=act_dtype)
         else:
@@ -388,6 +436,7 @@ class WanModel(nn.Module):
         self.blocks = [WanAttentionBlock(dim, ffn_dim, num_heads, eps=eps) for _ in range(num_layers)]
         self.head = Head(dim, out_dim, patch_size=self.patch_size, eps=eps)
         self._cached_time = {}
+        self._cached_mods = {}
         self._context_precomputed = False
 
     def fuse_qkv(self):
@@ -426,12 +475,33 @@ class WanModel(nn.Module):
         self._cached_time[key] = (e, e0)
         return e, e0
 
-    def __call__(self, x_ndhwc, t_val, qk_freqs, kv_cache_k_list, kv_cache_v_list, start_idx, context=None):
+    def _get_precomputed_mods(self, t_val, e, e0):
+        key = float(t_val)
+        cached = self._cached_mods.get(key)
+        if cached is not None:
+            return cached
+        blk_mods = []
+        to_eval = []
+        for blk in self.blocks:
+            mod = blk.modulation.astype(mx.float32) + e0
+            parts = tuple(mx.contiguous(mod[:, j : j + 1, :]) for j in range(6))
+            blk_mods.append(parts)
+            to_eval.extend(parts)
+        hmod = self.head.modulation.astype(mx.float32) + e[:, None, :]
+        head_mod = (mx.contiguous(hmod[:, 0:1, :]), mx.contiguous(hmod[:, 1:2, :]))
+        to_eval.extend(head_mod)
+        mx.eval(to_eval)
+        cached = (blk_mods, head_mod)
+        self._cached_mods[key] = cached
+        return cached
+
+    def __call__(self, x_ndhwc, t_val, qk_freqs, kv_cache_k_list, kv_cache_v_list, start_idx, context=None, out_frame_slice=None):
         x = mx.conv3d(x_ndhwc, self.patch_embedding_weight, stride=self.patch_size, padding=(0, 0, 0)) + self.patch_embedding_bias
         b, f_p, h_p, w_p, c = x.shape
         frame_len = h_p * w_p
         x = x.reshape(b, f_p * frame_len, c)
         e, e0 = self.compute_time_embed(t_val)
+        blk_mods, head_mod = self._get_precomputed_mods(t_val, e, e0)
 
         if not self._context_precomputed and context is not None:
             pad_len = self.text_len - context.shape[1]
@@ -440,8 +510,16 @@ class WanModel(nn.Module):
         else:
             ctx = None
 
+        last_q_slice = None
+        out_f_p = f_p
+        if out_frame_slice is not None:
+            f_lo, f_hi = out_frame_slice
+            last_q_slice = (f_lo * frame_len, f_hi * frame_len)
+            out_f_p = f_hi - f_lo
+
         new_k_list = []
         new_v_list = []
+        last_idx = len(self.blocks) - 1
         for idx, block in enumerate(self.blocks):
             x, nk, nv = block(
                 x,
@@ -456,14 +534,16 @@ class WanModel(nn.Module):
                 use_metal=self.use_metal,
                 use_sla=self.use_sla,
                 sla_topk=self.sla_topk,
+                pre_mod=blk_mods[idx],
+                q_slice=last_q_slice if idx == last_idx else None,
             )
             new_k_list.append(nk)
             new_v_list.append(nv)
 
-        x = self.head(x, e, act_dtype=self.dtype, use_metal=self.use_metal)
+        x = self.head(x, e, act_dtype=self.dtype, use_metal=self.use_metal, pre_mod=head_mod)
         pt, ph, pw = self.patch_size
-        x = x.reshape(b, f_p, h_p, w_p, pt, ph, pw, self.out_dim)
-        x = x.transpose(0, 1, 4, 2, 5, 3, 6, 7).reshape(b, f_p * pt, h_p * ph, w_p * pw, self.out_dim)
+        x = x.reshape(b, out_f_p, h_p, w_p, pt, ph, pw, self.out_dim)
+        x = x.transpose(0, 1, 4, 2, 5, 3, 6, 7).reshape(b, out_f_p * pt, h_p * ph, w_p * pw, self.out_dim)
         return x, new_k_list, new_v_list
 
     @classmethod
@@ -558,7 +638,7 @@ class WanModel(nn.Module):
         for idx, blk in enumerate(model.blocks):
             ck = raw[f"_cached_kv.{idx}.k"]
             cv = raw[f"_cached_kv.{idx}.v"]
-            blk.cross_attn._cached_kv = (ck, cv)
+            blk.cross_attn.set_cached_kv(ck, cv)
             blk.cross_attn.k = None
             blk.cross_attn.v = None
             blk.cross_attn.norm_k = None
