@@ -1,0 +1,645 @@
+import math
+import mlx.core as mx
+
+_ROPE_SRC = """
+    uint idx = thread_position_in_grid.x;
+    uint S = uint(shape_info[0]);
+    uint H = uint(shape_info[1]);
+    uint C = uint(shape_info[2]);
+    uint total = S * H * C;
+    if (idx >= total) return;
+    uint pair = idx % C;
+    uint sh = idx / C;
+    uint s = sh / H;
+    uint x_off = idx * 2;
+    float xr = float(x[x_off]);
+    float xi = float(x[x_off + 1]);
+    uint f_off = s * C + pair;
+    float fr = freqs_real[f_off];
+    float fi = freqs_imag[f_off];
+    out[x_off] = T_OUT(xr * fr - xi * fi);
+    out[x_off + 1] = T_OUT(xr * fi + xi * fr);
+"""
+
+_ROPE_BSHD_TO_BHSD_SRC = """
+    uint idx = thread_position_in_grid.x;
+    uint S = uint(shape_info[0]);
+    uint H = uint(shape_info[1]);
+    uint C = uint(shape_info[2]);
+    uint total = S * H * C;
+    if (idx >= total) return;
+    uint pair = idx % C;
+    uint sh = idx / C;
+    uint h = sh % H;
+    uint s = sh / H;
+    uint x_off = idx * 2;
+    float xr = float(x[x_off]);
+    float xi = float(x[x_off + 1]);
+    uint f_off = s * C + pair;
+    float fr = freqs_real[f_off];
+    float fi = freqs_imag[f_off];
+    uint out_off = ((h * S + s) * C + pair) * 2;
+    out[out_off] = T_OUT(xr * fr - xi * fi);
+    out[out_off + 1] = T_OUT(xr * fi + xi * fr);
+"""
+
+_ROPE_BHSD_SRC = """
+    uint idx = thread_position_in_grid.x;
+    uint H = uint(shape_info[0]);
+    uint S = uint(shape_info[1]);
+    uint C = uint(shape_info[2]);
+    uint total = H * S * C;
+    if (idx >= total) return;
+    uint pair = idx % C;
+    uint hs = idx / C;
+    uint s = hs % S;
+    uint x_off = idx * 2;
+    float xr = float(x[x_off]);
+    float xi = float(x[x_off + 1]);
+    uint f_off = s * C + pair;
+    float fr = freqs_real[f_off];
+    float fi = freqs_imag[f_off];
+    out[x_off] = T_OUT(xr * fr - xi * fi);
+    out[x_off + 1] = T_OUT(xr * fi + xi * fr);
+"""
+
+_ADALN_SRC = """
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint D = uint(meta[0]);
+    uint base = row * D;
+    float sum = 0.0f;
+    for (uint i = tid; i < D; i += 256) {
+        sum += float(x[base + i]);
+    }
+    sum = simd_sum(sum);
+    threadgroup float scratch[8];
+    if (thread_index_in_simdgroup == 0) {
+        scratch[simdgroup_index_in_threadgroup] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdgroup_index_in_threadgroup == 0) {
+        float v = (thread_index_in_simdgroup < 8) ? scratch[thread_index_in_simdgroup] : 0.0f;
+        v = simd_sum(v);
+        if (thread_index_in_simdgroup == 0) {
+            scratch[0] = v / float(D);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = scratch[0];
+    float var_sum = 0.0f;
+    for (uint i = tid; i < D; i += 256) {
+        float diff = float(x[base + i]) - mean;
+        var_sum += diff * diff;
+    }
+    var_sum = simd_sum(var_sum);
+    if (thread_index_in_simdgroup == 0) {
+        scratch[simdgroup_index_in_threadgroup] = var_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simdgroup_index_in_threadgroup == 0) {
+        float v = (thread_index_in_simdgroup < 8) ? scratch[thread_index_in_simdgroup] : 0.0f;
+        v = simd_sum(v);
+        if (thread_index_in_simdgroup == 0) {
+            scratch[0] = rsqrt(v / float(D) + eps[0]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = scratch[0];
+    for (uint i = tid; i < D; i += 256) {
+        float norm_v = (float(x[base + i]) - mean) * inv_std;
+        float mod_v = norm_v * (1.0f + scale[i]) + shift[i];
+        out[base + i] = T_OUT(mod_v);
+    }
+"""
+
+_GATED_RES_SRC = """
+    uint idx = thread_position_in_grid.x;
+    uint total = uint(meta[0]);
+    if (idx >= total) return;
+    uint D = uint(meta[1]);
+    uint d = idx % D;
+    out[idx] = float(x[idx]) + float(y[idx]) * gate[d];
+"""
+
+_VAE_RMS_SILU_SRC = """
+    uint gid = thread_position_in_grid.x;
+    uint row = gid / 32;
+    uint lane = gid % 32;
+    uint N = uint(meta[0]);
+    uint C = uint(meta[1]);
+    if (row >= N) return;
+    uint base = row * C;
+    float ss = 0.0f;
+    for (uint c = lane; c < C; c += 32) {
+        float v = float(x[base + c]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    float inv = rsqrt(max(ss, 1e-24f)) * sqrt(float(C));
+    for (uint c = lane; c < C; c += 32) {
+        float v = float(x[base + c]) * inv * float(gamma[c]);
+        float s = v / (1.0f + exp(-v));
+        out[base + c] = T(s);
+    }
+"""
+
+_VAE_RMS_SRC = """
+    uint gid = thread_position_in_grid.x;
+    uint row = gid / 32;
+    uint lane = gid % 32;
+    uint N = uint(meta[0]);
+    uint C = uint(meta[1]);
+    if (row >= N) return;
+    uint base = row * C;
+    float ss = 0.0f;
+    for (uint c = lane; c < C; c += 32) {
+        float v = float(x[base + c]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    float inv = rsqrt(max(ss, 1e-24f)) * sqrt(float(C));
+    for (uint c = lane; c < C; c += 32) {
+        float v = float(x[base + c]) * inv * float(gamma[c]);
+        out[base + c] = T(v);
+    }
+"""
+
+_SLA_HEADER = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+"""
+
+_SLA_FLASH_SRC = """
+    uint q_blk = threadgroup_position_in_grid.x;
+    uint h = threadgroup_position_in_grid.y;
+    uint sg = simdgroup_index_in_threadgroup;
+    uint lane = thread_index_in_simdgroup;
+    uint tid = thread_position_in_threadgroup.x;
+
+    uint sg_q = sg >> 1;
+    uint sg_d = sg & 1;
+
+    uint Lq = uint(meta[0]);
+    uint Lk = uint(meta[1]);
+    uint topk = uint(meta[2]);
+    float scale = scale_buf[0];
+
+    threadgroup half Qs[32 * 128];
+    threadgroup half KVs[32 * 128];
+    threadgroup float Ss[32 * 32];
+    threadgroup half Ps[32 * 32];
+    threadgroup float m_row[32];
+    threadgroup float l_row[32];
+    threadgroup float alpha_row[32];
+
+    uint q_row_base = q_blk * 32;
+    uint q_head_off = h * Lq * 128;
+    uint kv_head_off = h * Lk * 128;
+
+    for (uint i = tid; i < 32 * 32; i += 256) {
+        uint r = i >> 5;
+        uint c4 = (i & 31) << 2;
+        uint gr = q_row_base + r;
+        if (gr < Lq) {
+            uint goff = q_head_off + gr * 128 + c4;
+            Qs[r * 128 + c4 + 0] = half(Q[goff + 0]);
+            Qs[r * 128 + c4 + 1] = half(Q[goff + 1]);
+            Qs[r * 128 + c4 + 2] = half(Q[goff + 2]);
+            Qs[r * 128 + c4 + 3] = half(Q[goff + 3]);
+        } else {
+            *(threadgroup half4*)(Qs + r * 128 + c4) = half4(0.0h);
+        }
+    }
+    if (tid < 32) {
+        m_row[tid] = -1e30f;
+        l_row[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 Oacc[8];
+    for (uint t = 0; t < 8; ++t) {
+        Oacc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+
+    uint nq = (Lq + 31) / 32;
+    uint lut_base = (h * nq + q_blk) * topk;
+    uint sg_q_off = sg_q * 8;
+    uint my_r = ((lane >> 1) & 3) + ((lane >> 4) << 2);
+
+    for (uint bi = 0; bi < topk; ++bi) {
+        uint kb = uint(lut[lut_base + bi]);
+        uint k_row_base = kb * 32;
+
+        for (uint i = tid; i < 32 * 32; i += 256) {
+            uint r = i >> 5;
+            uint c4 = (i & 31) << 2;
+            uint gr = k_row_base + r;
+            if (gr < Lk) {
+                uint goff = kv_head_off + gr * 128 + c4;
+                KVs[r * 128 + c4 + 0] = half(K[goff + 0]);
+                KVs[r * 128 + c4 + 1] = half(K[goff + 1]);
+                KVs[r * 128 + c4 + 2] = half(K[goff + 2]);
+                KVs[r * 128 + c4 + 3] = half(K[goff + 3]);
+            } else {
+                *(threadgroup half4*)(KVs + r * 128 + c4) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        uint k_tile_off = sg_d * 16;
+        for (uint dt = 0; dt < 16; ++dt) {
+            simdgroup_half8x8 qm;
+            simdgroup_load(qm, Qs + sg_q_off * 128 + dt * 8, 128);
+            simdgroup_half8x8 km;
+            simdgroup_load(km, KVs + (k_tile_off + 0) * 128 + dt * 8, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, qm, km, acc0);
+            simdgroup_load(km, KVs + (k_tile_off + 8) * 128 + dt * 8, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc1, qm, km, acc1);
+        }
+        simdgroup_store(acc0, Ss + sg_q_off * 32 + k_tile_off + 0, 32);
+        simdgroup_store(acc1, Ss + sg_q_off * 32 + k_tile_off + 8, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = sg; r < 32; r += 8) {
+            float v0 = Ss[r * 32 + lane] * scale;
+            if (k_row_base + lane >= Lk) v0 = -1e30f;
+            float rm = simd_max(v0);
+            float m_old = m_row[r];
+            float m_new = max(m_old, rm);
+            float p0 = exp(v0 - m_new);
+            float rs = simd_sum(p0);
+            float alpha = exp(m_old - m_new);
+            if (lane == 0) {
+                m_row[r] = m_new;
+                l_row[r] = l_row[r] * alpha + rs;
+                alpha_row[r] = alpha;
+            }
+            Ps[r * 32 + lane] = half(p0);
+        }
+        for (uint i = tid; i < 32 * 32; i += 256) {
+            uint r = i >> 5;
+            uint c4 = (i & 31) << 2;
+            uint gr = k_row_base + r;
+            if (gr < Lk) {
+                uint goff = kv_head_off + gr * 128 + c4;
+                KVs[r * 128 + c4 + 0] = half(V[goff + 0]);
+                KVs[r * 128 + c4 + 1] = half(V[goff + 1]);
+                KVs[r * 128 + c4 + 2] = half(V[goff + 2]);
+                KVs[r * 128 + c4 + 3] = half(V[goff + 3]);
+            } else {
+                *(threadgroup half4*)(KVs + r * 128 + c4) = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float a_val = alpha_row[sg_q_off + my_r];
+        for (uint vt = 0; vt < 8; ++vt) {
+            Oacc[vt].thread_elements()[0] *= a_val;
+            Oacc[vt].thread_elements()[1] *= a_val;
+        }
+
+        uint d_off = sg_d * 64;
+        for (uint kt = 0; kt < 4; ++kt) {
+            simdgroup_half8x8 pm;
+            simdgroup_load(pm, Ps + sg_q_off * 32 + kt * 8, 32);
+            for (uint vt = 0; vt < 8; ++vt) {
+                simdgroup_half8x8 vm;
+                simdgroup_load(vm, KVs + (kt * 8) * 128 + d_off + vt * 8, 128);
+                simdgroup_multiply_accumulate(Oacc[vt], pm, vm, Oacc[vt]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l = 1.0f / max(l_row[sg_q_off + my_r], 1e-12f);
+    uint d_off = sg_d * 64;
+    for (uint vt = 0; vt < 8; ++vt) {
+        Oacc[vt].thread_elements()[0] *= inv_l;
+        Oacc[vt].thread_elements()[1] *= inv_l;
+        simdgroup_store(Oacc[vt], Ss + sg * 64, 8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint step = 0; step < 2; ++step) {
+            uint idx = lane + step * 32;
+            uint r = idx >> 3;
+            uint c = idx & 7;
+            uint gr = q_row_base + sg_q_off + r;
+            if (gr < Lq) {
+                O[q_head_off + gr * 128 + d_off + vt * 8 + c] = T(Ss[sg * 64 + idx]);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+_ROPE_KERNEL = None
+_ROPE_BSHD_TO_BHSD_KERNEL = None
+_ROPE_BHSD_KERNEL = None
+_ADALN_KERNEL = None
+_GATED_RES_KERNEL = None
+_VAE_RMS_SILU_KERNEL = None
+_VAE_RMS_KERNEL = None
+_SLA_FLASH_KERNEL = None
+
+
+def _get_rope_kernel():
+    global _ROPE_KERNEL
+    if _ROPE_KERNEL is None:
+        _ROPE_KERNEL = mx.fast.metal_kernel(
+            name="loxi_rope_interleaved",
+            input_names=["x", "freqs_real", "freqs_imag", "shape_info"],
+            output_names=["out"],
+            source=_ROPE_SRC,
+        )
+    return _ROPE_KERNEL
+
+
+def _get_rope_bshd_to_bhsd_kernel():
+    global _ROPE_BSHD_TO_BHSD_KERNEL
+    if _ROPE_BSHD_TO_BHSD_KERNEL is None:
+        _ROPE_BSHD_TO_BHSD_KERNEL = mx.fast.metal_kernel(
+            name="loxi_rope_bshd_to_bhsd",
+            input_names=["x", "freqs_real", "freqs_imag", "shape_info"],
+            output_names=["out"],
+            source=_ROPE_BSHD_TO_BHSD_SRC,
+        )
+    return _ROPE_BSHD_TO_BHSD_KERNEL
+
+
+def _get_rope_bhsd_kernel():
+    global _ROPE_BHSD_KERNEL
+    if _ROPE_BHSD_KERNEL is None:
+        _ROPE_BHSD_KERNEL = mx.fast.metal_kernel(
+            name="loxi_rope_bhsd",
+            input_names=["x", "freqs_real", "freqs_imag", "shape_info"],
+            output_names=["out"],
+            source=_ROPE_BHSD_SRC,
+        )
+    return _ROPE_BHSD_KERNEL
+
+
+def _get_adaln_kernel():
+    global _ADALN_KERNEL
+    if _ADALN_KERNEL is None:
+        _ADALN_KERNEL = mx.fast.metal_kernel(
+            name="loxi_adaln_modulate",
+            input_names=["x", "shift", "scale", "eps", "meta"],
+            output_names=["out"],
+            source=_ADALN_SRC,
+        )
+    return _ADALN_KERNEL
+
+
+def _get_gated_res_kernel():
+    global _GATED_RES_KERNEL
+    if _GATED_RES_KERNEL is None:
+        _GATED_RES_KERNEL = mx.fast.metal_kernel(
+            name="loxi_gated_residual",
+            input_names=["x", "y", "gate", "meta"],
+            output_names=["out"],
+            source=_GATED_RES_SRC,
+        )
+    return _GATED_RES_KERNEL
+
+
+def _get_vae_rms_silu_kernel():
+    global _VAE_RMS_SILU_KERNEL
+    if _VAE_RMS_SILU_KERNEL is None:
+        _VAE_RMS_SILU_KERNEL = mx.fast.metal_kernel(
+            name="loxi_vae_rmsnorm_silu",
+            input_names=["x", "gamma", "meta"],
+            output_names=["out"],
+            source=_VAE_RMS_SILU_SRC,
+        )
+    return _VAE_RMS_SILU_KERNEL
+
+
+def _get_vae_rms_kernel():
+    global _VAE_RMS_KERNEL
+    if _VAE_RMS_KERNEL is None:
+        _VAE_RMS_KERNEL = mx.fast.metal_kernel(
+            name="loxi_vae_rmsnorm",
+            input_names=["x", "gamma", "meta"],
+            output_names=["out"],
+            source=_VAE_RMS_SRC,
+        )
+    return _VAE_RMS_KERNEL
+
+
+def _get_sla_flash_kernel():
+    global _SLA_FLASH_KERNEL
+    if _SLA_FLASH_KERNEL is None:
+        _SLA_FLASH_KERNEL = mx.fast.metal_kernel(
+            name="loxi_sla_flash_attn_32x32",
+            input_names=["Q", "K", "V", "lut", "meta", "scale_buf"],
+            output_names=["O"],
+            source=_SLA_FLASH_SRC,
+            header=_SLA_HEADER,
+        )
+    return _SLA_FLASH_KERNEL
+
+
+def rope_apply_metal(x, freqs_real, freqs_imag, out_dtype=None):
+    b, s, h, d = x.shape
+    c = d // 2
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    total = s * h * c
+    shape_info = mx.array([s, h, c], dtype=mx.uint32)
+    kernel = _get_rope_kernel()
+    return kernel(
+        inputs=[x, freqs_real, freqs_imag, shape_info],
+        template=[("T_OUT", target_dtype)],
+        grid=(total, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, s, h, d)],
+        output_dtypes=[target_dtype],
+    )[0]
+
+
+def rope_bshd_to_bhsd_metal(x, freqs_real, freqs_imag, out_dtype=None):
+    x = mx.contiguous(x)
+    b, s, h, d = x.shape
+    c = d // 2
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    total = s * h * c
+    shape_info = mx.array([s, h, c], dtype=mx.uint32)
+    kernel = _get_rope_bshd_to_bhsd_kernel()
+    return kernel(
+        inputs=[x, freqs_real, freqs_imag, shape_info],
+        template=[("T_OUT", target_dtype)],
+        grid=(total, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, h, s, d)],
+        output_dtypes=[target_dtype],
+    )[0]
+
+
+def rope_bhsd_metal(x, freqs_real, freqs_imag, out_dtype=None):
+    x = mx.contiguous(x)
+    b, h, s, d = x.shape
+    c = d // 2
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    total = h * s * c
+    shape_info = mx.array([h, s, c], dtype=mx.uint32)
+    kernel = _get_rope_bhsd_kernel()
+    return kernel(
+        inputs=[x, freqs_real, freqs_imag, shape_info],
+        template=[("T_OUT", target_dtype)],
+        grid=(total, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, h, s, d)],
+        output_dtypes=[target_dtype],
+    )[0]
+
+
+def rope_apply_mlx(x, freqs_real, freqs_imag, out_dtype=None):
+    b, s, h, d = x.shape
+    c = d // 2
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    xf = x.astype(mx.float32).reshape(b, s, h, c, 2)
+    xr = xf[..., 0]
+    xi = xf[..., 1]
+    fr = freqs_real.reshape(1, s, 1, c)
+    fi = freqs_imag.reshape(1, s, 1, c)
+    or_ = xr * fr - xi * fi
+    oi_ = xr * fi + xi * fr
+    out = mx.stack([or_, oi_], axis=-1).reshape(b, s, h, d)
+    return out.astype(target_dtype)
+
+
+def rope_bhsd_mlx(x, freqs_real, freqs_imag, out_dtype=None):
+    b, h, s, d = x.shape
+    c = d // 2
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    xf = x.astype(mx.float32).reshape(b, h, s, c, 2)
+    xr = xf[..., 0]
+    xi = xf[..., 1]
+    fr = freqs_real.reshape(1, 1, s, c)
+    fi = freqs_imag.reshape(1, 1, s, c)
+    or_ = xr * fr - xi * fi
+    oi_ = xr * fi + xi * fr
+    out = mx.stack([or_, oi_], axis=-1).reshape(b, h, s, d)
+    return out.astype(target_dtype)
+
+
+def adaln_modulate_metal(x, shift, scale, eps=1e-6, out_dtype=mx.bfloat16):
+    b, l, d = x.shape
+    rows = b * l
+    eps_arr = mx.array([eps], dtype=mx.float32)
+    meta = mx.array([d], dtype=mx.uint32)
+    kernel = _get_adaln_kernel()
+    return kernel(
+        inputs=[x, shift.reshape(d), scale.reshape(d), eps_arr, meta],
+        template=[("T_OUT", out_dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, l, d)],
+        output_dtypes=[out_dtype],
+    )[0]
+
+
+def adaln_modulate_mlx(x, shift, scale, eps=1e-6, out_dtype=mx.bfloat16):
+    xf = x.astype(mx.float32)
+    mean = mx.mean(xf, axis=-1, keepdims=True)
+    var = mx.mean((xf - mean) ** 2, axis=-1, keepdims=True)
+    norm = (xf - mean) * mx.rsqrt(var + eps)
+    return (norm * (1.0 + scale) + shift).astype(out_dtype)
+
+
+def gated_residual_metal(x, y, gate):
+    b, l, d = x.shape
+    total = b * l * d
+    meta = mx.array([total, d], dtype=mx.uint32)
+    kernel = _get_gated_res_kernel()
+    return kernel(
+        inputs=[x, y, gate.reshape(d), meta],
+        grid=(total, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(b, l, d)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+
+def vae_rmsnorm_silu_metal(x, gamma):
+    orig_shape = x.shape
+    c = orig_shape[-1]
+    n = 1
+    for dim in orig_shape[:-1]:
+        n *= dim
+    meta = mx.array([n, c], dtype=mx.uint32)
+    kernel = _get_vae_rms_silu_kernel()
+    return kernel(
+        inputs=[x, gamma.reshape(c), meta],
+        template=[("T", x.dtype)],
+        grid=(n * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[orig_shape],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def vae_rmsnorm_metal(x, gamma):
+    orig_shape = x.shape
+    c = orig_shape[-1]
+    n = 1
+    for dim in orig_shape[:-1]:
+        n *= dim
+    meta = mx.array([n, c], dtype=mx.uint32)
+    kernel = _get_vae_rms_kernel()
+    return kernel(
+        inputs=[x, gamma.reshape(c), meta],
+        template=[("T", x.dtype)],
+        grid=(n * 32, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[orig_shape],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def sla_flash_attn_metal(q, k, v, n_ref_tokens, topk_ratio=0.15):
+    b, h, lq, d = q.shape
+    lk = k.shape[2]
+    blk = 32
+    nq = (lq + blk - 1) // blk
+    nk = (lk + blk - 1) // blk
+    n_sink = min((n_ref_tokens + blk - 1) // blk, nk)
+    n_rest = nk - n_sink
+    topk_rest = max(1, min(n_rest, int(topk_ratio * n_rest))) if n_rest > 0 else 0
+    topk = n_sink + topk_rest
+    if topk >= nk or d != 128 or b != 1:
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0 / math.sqrt(d))
+
+    pad_q = nq * blk - lq
+    pad_k = nk * blk - lk
+    qp = mx.pad(q, [(0, 0), (0, 0), (0, pad_q), (0, 0)]) if pad_q > 0 else q
+    kp = mx.pad(k, [(0, 0), (0, 0), (0, pad_k), (0, 0)]) if pad_k > 0 else k
+    k_centered = kp - mx.mean(kp, axis=2, keepdims=True)
+    q_pool = mx.mean(qp.reshape(1, h, nq, blk, d), axis=3)
+    k_pool = mx.mean(k_centered.reshape(1, h, nk, blk, d), axis=3)
+    scores = mx.matmul(q_pool, k_pool.transpose(0, 1, 3, 2))[0]
+
+    rest = scores[:, :, n_sink:]
+    idx_rest = mx.argpartition(-rest, kth=topk_rest - 1, axis=-1)[:, :, :topk_rest].astype(mx.uint32) + mx.array(n_sink, dtype=mx.uint32)
+    if n_sink > 0:
+        sink = mx.broadcast_to(mx.arange(n_sink, dtype=mx.uint32)[None, None, :], (h, nq, n_sink))
+        lut = mx.concatenate([sink, idx_rest], axis=-1)
+    else:
+        lut = idx_rest
+
+    q = mx.contiguous(q)
+    k = mx.contiguous(k)
+    v = mx.contiguous(v)
+    meta = mx.array([lq, lk, topk], dtype=mx.uint32)
+    scale_buf = mx.array([1.0 / math.sqrt(d)], dtype=mx.float32)
+    kernel = _get_sla_flash_kernel()
+    return kernel(
+        inputs=[q, k, v, lut, meta, scale_buf],
+        template=[("T", q.dtype)],
+        grid=(nq * 256, h, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, h, lq, d)],
+        output_dtypes=[q.dtype],
+    )[0]
