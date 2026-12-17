@@ -399,6 +399,12 @@ class WanVAE(nn.Module):
         self.load_weights(list(mapped.items()), strict=True)
         return self
 
+    def load_mlx_weights(self, path):
+        raw = mx.load(path)
+        mapped = {k: (v.astype(self.dtype) if v.dtype != self.dtype else v) for k, v in raw.items()}
+        self.load_weights(list(mapped.items()), strict=True)
+        return self
+
     @staticmethod
     def _remap_key(k):
         k = k.replace(".residual.0.gamma", ".norm1.gamma")

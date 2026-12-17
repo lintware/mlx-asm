@@ -371,6 +371,41 @@ class LoxiEditPipeline:
         self.dtype = _resolve_dtype(dtype)
         self.use_metal = use_metal
         mx.set_cache_limit(16 * 1024 * 1024 * 1024)
+        manifest_path = os.path.join(ckpt_dir, "mlx_manifest.json")
+        if os.path.exists(manifest_path):
+            import json
+            with open(manifest_path, "r") as f:
+                manifest = json.load(f)
+            self.dtype = _resolve_dtype(manifest["dtype"])
+            m_quant = manifest.get("quant_bits")
+            m_fuse = manifest.get("fuse_qkv", True)
+            self.vae = WanVAE(z_dim=16, dtype=self.dtype, use_metal=use_metal)
+            self.vae.load_mlx_weights(os.path.join(ckpt_dir, "vae.safetensors"))
+            self.high_noise = WanModel.from_mlx_converted(
+                os.path.join(ckpt_dir, "high_noise.safetensors"),
+                manifest["high_config"],
+                manifest["high_timesteps"],
+                dtype=self.dtype,
+                quant_bits=m_quant,
+                fuse_qkv=m_fuse,
+                use_metal=use_metal,
+                use_sla=use_sla,
+                sla_topk=sla_topk,
+            )
+            self.low_noise = WanModel.from_mlx_converted(
+                os.path.join(ckpt_dir, "low_noise.safetensors"),
+                manifest["low_config"],
+                manifest["low_timesteps"],
+                dtype=self.dtype,
+                quant_bits=m_quant,
+                fuse_qkv=m_fuse,
+                use_metal=use_metal,
+                use_sla=use_sla,
+                sla_topk=sla_topk,
+            )
+            mx.eval(self.vae.parameters(), self.high_noise.parameters(), self.low_noise.parameters())
+            return
+
         if context_path is None:
             context_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "replace.npz")
         ctx_np = np.load(context_path)["context"]

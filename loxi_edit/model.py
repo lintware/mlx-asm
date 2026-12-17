@@ -505,3 +505,68 @@ class WanModel(nn.Module):
                 mapped[nk] = v.astype(dtype)
         model.load_weights(list(mapped.items()), strict=True)
         return model
+
+    @classmethod
+    def from_mlx_converted(
+        cls,
+        weights_path,
+        cfg,
+        timesteps,
+        dtype=mx.bfloat16,
+        quant_bits=None,
+        fuse_qkv=True,
+        use_metal=True,
+        use_sla=False,
+        sla_topk=0.15,
+    ):
+        model = cls(
+            patch_size=tuple(cfg.get("patch_size", (1, 2, 2))),
+            text_len=cfg.get("text_len", 512),
+            in_dim=cfg.get("in_dim", 16),
+            dim=cfg.get("dim", 1536),
+            ffn_dim=cfg.get("ffn_dim", 8960),
+            freq_dim=cfg.get("freq_dim", 256),
+            text_dim=cfg.get("text_dim", 4096),
+            out_dim=cfg.get("out_dim", 16),
+            num_heads=cfg.get("num_heads", 12),
+            num_layers=cfg.get("num_layers", 30),
+            eps=cfg.get("eps", 1e-6),
+            dtype=dtype,
+            use_metal=use_metal,
+            use_sla=use_sla,
+            sla_topk=sla_topk,
+        )
+        if fuse_qkv:
+            model.fuse_qkv()
+        if quant_bits in (4, 8):
+            def predicate(path, module):
+                if not isinstance(module, nn.Linear):
+                    return False
+                if not path.startswith("blocks."):
+                    return False
+                if "cross_attn.k" in path or "cross_attn.v" in path:
+                    return False
+                return True
+            nn.quantize(model, group_size=64, bits=quant_bits, class_predicate=predicate)
+        raw = mx.load(weights_path)
+        weights = []
+        for k, v in raw.items():
+            if k.startswith("_cached_kv.") or k.startswith("_cached_time."):
+                continue
+            weights.append((k, v))
+        model.load_weights(weights, strict=False)
+        for idx, blk in enumerate(model.blocks):
+            ck = raw[f"_cached_kv.{idx}.k"]
+            cv = raw[f"_cached_kv.{idx}.v"]
+            blk.cross_attn._cached_kv = (ck, cv)
+            blk.cross_attn.k = None
+            blk.cross_attn.v = None
+            blk.cross_attn.norm_k = None
+        model.text_embedding_0 = None
+        model.text_embedding_2 = None
+        model._context_precomputed = True
+        for ti, t_val in enumerate(timesteps):
+            e = raw[f"_cached_time.{ti}.e"]
+            e0 = raw[f"_cached_time.{ti}.e0"]
+            model._cached_time[float(t_val)] = (e, e0)
+        return model
