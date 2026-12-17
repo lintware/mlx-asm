@@ -44,18 +44,18 @@ class CausalConv3d(nn.Module):
         if cache_x is not None and t_pad_left > 0:
             x = mx.concatenate([cache_x, x], axis=1)
             t_pad_left -= cache_x.shape[1]
-        if t_pad_left > 0 or self.h_pad > 0 or self.w_pad > 0:
+        if t_pad_left > 0:
             x = mx.pad(
                 x,
                 [
                     (0, 0),
                     (t_pad_left, 0),
-                    (self.h_pad, self.h_pad),
-                    (self.w_pad, self.w_pad),
+                    (0, 0),
+                    (0, 0),
                     (0, 0),
                 ],
             )
-        y = mx.conv3d(x, self.weight, stride=self.stride, padding=(0, 0, 0))
+        y = mx.conv3d(x, self.weight, stride=self.stride, padding=(0, self.h_pad, self.w_pad))
         return y + self.bias
 
 
@@ -103,6 +103,7 @@ class Resample(nn.Module):
         super().__init__()
         self.dim = dim
         self.mode = mode
+        self._sub_weights = None
         if mode in ("upsample2d", "upsample3d"):
             self.conv = Conv2dNHWC(dim, dim // 2, 3, padding=1)
         elif mode in ("downsample2d", "downsample3d"):
@@ -116,6 +117,76 @@ class Resample(nn.Module):
         else:
             self.time_conv = None
 
+    def _upsample_conv2d(self, x2d):
+        if self._sub_weights is None:
+            w_dt = self.conv.weight.dtype
+            w = self.conv.weight.astype(mx.float32)
+            w00 = mx.stack(
+                [
+                    mx.stack([w[:, 0, 0, :], w[:, 0, 1, :] + w[:, 0, 2, :]], axis=1),
+                    mx.stack(
+                        [
+                            w[:, 1, 0, :] + w[:, 2, 0, :],
+                            w[:, 1, 1, :] + w[:, 1, 2, :] + w[:, 2, 1, :] + w[:, 2, 2, :],
+                        ],
+                        axis=1,
+                    ),
+                ],
+                axis=1,
+            ).astype(w_dt)
+            w01 = mx.stack(
+                [
+                    mx.stack([w[:, 0, 0, :] + w[:, 0, 1, :], w[:, 0, 2, :]], axis=1),
+                    mx.stack(
+                        [
+                            w[:, 1, 0, :] + w[:, 1, 1, :] + w[:, 2, 0, :] + w[:, 2, 1, :],
+                            w[:, 1, 2, :] + w[:, 2, 2, :],
+                        ],
+                        axis=1,
+                    ),
+                ],
+                axis=1,
+            ).astype(w_dt)
+            w10 = mx.stack(
+                [
+                    mx.stack(
+                        [
+                            w[:, 0, 0, :] + w[:, 1, 0, :],
+                            w[:, 0, 1, :] + w[:, 0, 2, :] + w[:, 1, 1, :] + w[:, 1, 2, :],
+                        ],
+                        axis=1,
+                    ),
+                    mx.stack([w[:, 2, 0, :], w[:, 2, 1, :] + w[:, 2, 2, :]], axis=1),
+                ],
+                axis=1,
+            ).astype(w_dt)
+            w11 = mx.stack(
+                [
+                    mx.stack(
+                        [
+                            w[:, 0, 0, :] + w[:, 0, 1, :] + w[:, 1, 0, :] + w[:, 1, 1, :],
+                            w[:, 0, 2, :] + w[:, 1, 2, :],
+                        ],
+                        axis=1,
+                    ),
+                    mx.stack([w[:, 2, 0, :] + w[:, 2, 1, :], w[:, 2, 2, :]], axis=1),
+                ],
+                axis=1,
+            ).astype(w_dt)
+            mx.eval(w00, w01, w10, w11)
+            self._sub_weights = (w00, w01, w10, w11)
+        w00, w01, w10, w11 = self._sub_weights
+        b = self.conv.bias
+        xp = mx.pad(x2d, [(0, 0), (1, 1), (1, 1), (0, 0)])
+        y00 = mx.conv2d(xp[:, :-1, :-1, :], w00, padding=(0, 0)) + b
+        y01 = mx.conv2d(xp[:, :-1, 1:, :], w01, padding=(0, 0)) + b
+        y10 = mx.conv2d(xp[:, 1:, :-1, :], w10, padding=(0, 0)) + b
+        y11 = mx.conv2d(xp[:, 1:, 1:, :], w11, padding=(0, 0)) + b
+        bt, h, w_sp, cout = y00.shape
+        r0 = mx.stack([y00, y01], axis=3)
+        r1 = mx.stack([y10, y11], axis=3)
+        return mx.stack([r0, r1], axis=2).reshape(bt, h * 2, w_sp * 2, cout)
+
     def __call__(self, x, feat_cache=None, feat_idx=None, use_metal=True):
         b, t, h, w, c = x.shape
         if self.mode == "upsample3d" and feat_cache is not None:
@@ -124,11 +195,11 @@ class Resample(nn.Module):
                 feat_cache[idx] = "Rep"
                 feat_idx[0] += 1
             else:
-                cache_x = mx.contiguous(x[:, -CACHE_T:, :, :, :])
+                cache_x = x[:, -CACHE_T:, :, :, :]
                 if cache_x.shape[1] < 2 and feat_cache[idx] != "Rep":
-                    cache_x = mx.contiguous(mx.concatenate([feat_cache[idx][:, -1:, :, :, :], cache_x], axis=1))
+                    cache_x = mx.concatenate([feat_cache[idx][:, -1:, :, :, :], cache_x], axis=1)
                 elif cache_x.shape[1] < 2 and feat_cache[idx] == "Rep":
-                    cache_x = mx.contiguous(mx.concatenate([mx.zeros_like(cache_x), cache_x], axis=1))
+                    cache_x = mx.concatenate([mx.zeros_like(cache_x), cache_x], axis=1)
                 if feat_cache[idx] == "Rep":
                     x = self.time_conv(x)
                 else:
@@ -141,8 +212,7 @@ class Resample(nn.Module):
         t = x.shape[1]
         x2d = x.reshape(b * t, h, w, c)
         if self.mode in ("upsample2d", "upsample3d"):
-            x2d = mx.repeat(mx.repeat(x2d, 2, axis=1), 2, axis=2)
-            x2d = self.conv(x2d)
+            x2d = self._upsample_conv2d(x2d)
         elif self.mode in ("downsample2d", "downsample3d"):
             x2d = mx.pad(x2d, [(0, 0), (0, 1), (0, 1), (0, 0)])
             x2d = self.conv(x2d)
@@ -151,10 +221,10 @@ class Resample(nn.Module):
         if self.mode == "downsample3d" and feat_cache is not None:
             idx = feat_idx[0]
             if feat_cache[idx] is None:
-                feat_cache[idx] = mx.contiguous(x)
+                feat_cache[idx] = x
                 feat_idx[0] += 1
             else:
-                cache_x = mx.contiguous(x[:, -1:, :, :, :])
+                cache_x = x[:, -1:, :, :, :]
                 x = self.time_conv(mx.concatenate([feat_cache[idx][:, -1:, :, :, :], x], axis=1))
                 feat_cache[idx] = cache_x
                 feat_idx[0] += 1
@@ -174,9 +244,9 @@ class ResidualBlock(nn.Module):
         if feat_cache is None:
             return conv(x)
         idx = feat_idx[0]
-        cache_x = mx.contiguous(x[:, -CACHE_T:, :, :, :])
+        cache_x = x[:, -CACHE_T:, :, :, :]
         if cache_x.shape[1] < 2 and feat_cache[idx] is not None:
-            cache_x = mx.contiguous(mx.concatenate([feat_cache[idx][:, -1:, :, :, :], cache_x], axis=1))
+            cache_x = mx.concatenate([feat_cache[idx][:, -1:, :, :, :], cache_x], axis=1)
         out = conv(x, feat_cache[idx])
         feat_cache[idx] = cache_x
         feat_idx[0] += 1
@@ -267,8 +337,6 @@ class Encoder3d(nn.Module):
         x = _run_cached_conv3d(self.conv1, x, feat_cache, feat_idx)
         for layer in self.downsamples:
             x = layer(x, feat_cache, feat_idx, use_metal=use_metal)
-            if isinstance(layer, Resample):
-                mx.eval(x)
         for layer in self.middle:
             x = layer(x, feat_cache, feat_idx, use_metal=use_metal)
         x = self.head_norm(x, use_metal=use_metal, fuse_silu=True)
@@ -320,8 +388,6 @@ class Decoder3d(nn.Module):
             x = layer(x, feat_cache, feat_idx, use_metal=use_metal)
         for layer in self.upsamples:
             x = layer(x, feat_cache, feat_idx, use_metal=use_metal)
-            if isinstance(layer, Resample):
-                mx.eval(x)
         x = self.head_norm(x, use_metal=use_metal, fuse_silu=True)
         x = _run_cached_conv3d(self.head_conv, x, feat_cache, feat_idx)
         return x
