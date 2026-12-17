@@ -177,41 +177,26 @@ _SLA_FLASH_SRC = """
     uint sg = simdgroup_index_in_threadgroup;
     uint lane = thread_index_in_simdgroup;
     uint tid = thread_position_in_threadgroup.x;
-
     uint sg_q = sg >> 1;
     uint sg_d = sg & 1;
 
     uint Lq = uint(meta[0]);
     uint Lk = uint(meta[1]);
     uint topk = uint(meta[2]);
-    float scale = scale_buf[0];
+    uint Lk_pad = uint(meta[3]);
+    uint Lq_pad = uint(meta[4]);
+    float scale = scale_buf[0] * 1.4426950408889634f;
 
-    threadgroup half Qs[32 * 128];
-    threadgroup half KVs[32 * 128];
-    threadgroup float Ss[32 * 32];
-    threadgroup half Ps[32 * 32];
+    threadgroup T Ps[32 * 64];
     threadgroup float m_row[32];
     threadgroup float l_row[32];
     threadgroup float alpha_row[32];
 
     uint q_row_base = q_blk * 32;
-    uint q_head_off = h * Lq * 128;
-    uint kv_head_off = h * Lk * 128;
+    uint q_head_off = h * Lq_pad * 128;
+    uint o_head_off = h * Lq * 128;
+    uint kv_head_off = h * Lk_pad * 128;
 
-    for (uint i = tid; i < 32 * 32; i += 256) {
-        uint r = i >> 5;
-        uint c4 = (i & 31) << 2;
-        uint gr = q_row_base + r;
-        if (gr < Lq) {
-            uint goff = q_head_off + gr * 128 + c4;
-            Qs[r * 128 + c4 + 0] = half(Q[goff + 0]);
-            Qs[r * 128 + c4 + 1] = half(Q[goff + 1]);
-            Qs[r * 128 + c4 + 2] = half(Q[goff + 2]);
-            Qs[r * 128 + c4 + 3] = half(Q[goff + 3]);
-        } else {
-            *(threadgroup half4*)(Qs + r * 128 + c4) = half4(0.0h);
-        }
-    }
     if (tid < 32) {
         m_row[tid] = -1e30f;
         l_row[tid] = 0.0f;
@@ -227,72 +212,63 @@ _SLA_FLASH_SRC = """
     uint lut_base = (h * nq + q_blk) * topk;
     uint sg_q_off = sg_q * 8;
     uint my_r = ((lane >> 1) & 3) + ((lane >> 4) << 2);
+    uint d_off = sg_d * 64;
+    const device T* Qptr = Q + q_head_off + (q_row_base + sg_q_off) * 128;
 
-    for (uint bi = 0; bi < topk; ++bi) {
-        uint kb = uint(lut[lut_base + bi]);
-        uint k_row_base = kb * 32;
+    for (uint bi = 0; bi < topk; bi += 2) {
+        bool has1 = (bi + 1) < topk;
+        uint kb0 = uint(lut[lut_base + bi]);
+        uint kb1 = has1 ? uint(lut[lut_base + bi + 1]) : kb0;
+        uint k_base0 = kb0 * 32;
+        uint k_base1 = kb1 * 32;
 
-        for (uint i = tid; i < 32 * 32; i += 256) {
-            uint r = i >> 5;
-            uint c4 = (i & 31) << 2;
-            uint gr = k_row_base + r;
-            if (gr < Lk) {
-                uint goff = kv_head_off + gr * 128 + c4;
-                KVs[r * 128 + c4 + 0] = half(K[goff + 0]);
-                KVs[r * 128 + c4 + 1] = half(K[goff + 1]);
-                KVs[r * 128 + c4 + 2] = half(K[goff + 2]);
-                KVs[r * 128 + c4 + 3] = half(K[goff + 3]);
-            } else {
-                *(threadgroup half4*)(KVs + r * 128 + c4) = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        uint k_tile_off = sg_d * 16;
+        uint my_k_base = (sg_d == 0) ? k_base0 : k_base1;
+        simdgroup_matrix<T, 8, 8> acc0 = make_filled_simdgroup_matrix<T, 8, 8>(T(0.0f));
+        simdgroup_matrix<T, 8, 8> acc1 = make_filled_simdgroup_matrix<T, 8, 8>(T(0.0f));
+        simdgroup_matrix<T, 8, 8> acc2 = make_filled_simdgroup_matrix<T, 8, 8>(T(0.0f));
+        simdgroup_matrix<T, 8, 8> acc3 = make_filled_simdgroup_matrix<T, 8, 8>(T(0.0f));
+        const device T* Kp0 = K + kv_head_off + (my_k_base + 0) * 128;
+        const device T* Kp1 = K + kv_head_off + (my_k_base + 8) * 128;
+        const device T* Kp2 = K + kv_head_off + (my_k_base + 16) * 128;
+        const device T* Kp3 = K + kv_head_off + (my_k_base + 24) * 128;
         for (uint dt = 0; dt < 16; ++dt) {
-            simdgroup_half8x8 qm;
-            simdgroup_load(qm, Qs + sg_q_off * 128 + dt * 8, 128);
-            simdgroup_half8x8 km;
-            simdgroup_load(km, KVs + (k_tile_off + 0) * 128 + dt * 8, 128, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc0, qm, km, acc0);
-            simdgroup_load(km, KVs + (k_tile_off + 8) * 128 + dt * 8, 128, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(acc1, qm, km, acc1);
+            simdgroup_matrix<T, 8, 8> qm, km0, km1, km2, km3;
+            simdgroup_load(qm, Qptr + dt * 8, 128);
+            simdgroup_load(km0, Kp0 + dt * 8, 128, ulong2(0, 0), true);
+            simdgroup_load(km1, Kp1 + dt * 8, 128, ulong2(0, 0), true);
+            simdgroup_load(km2, Kp2 + dt * 8, 128, ulong2(0, 0), true);
+            simdgroup_load(km3, Kp3 + dt * 8, 128, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc0, qm, km0, acc0);
+            simdgroup_multiply_accumulate(acc1, qm, km1, acc1);
+            simdgroup_multiply_accumulate(acc2, qm, km2, acc2);
+            simdgroup_multiply_accumulate(acc3, qm, km3, acc3);
         }
-        simdgroup_store(acc0, Ss + sg_q_off * 32 + k_tile_off + 0, 32);
-        simdgroup_store(acc1, Ss + sg_q_off * 32 + k_tile_off + 8, 32);
+        uint col_off = sg_d * 32;
+        simdgroup_store(acc0, Ps + sg_q_off * 64 + col_off + 0, 64);
+        simdgroup_store(acc1, Ps + sg_q_off * 64 + col_off + 8, 64);
+        simdgroup_store(acc2, Ps + sg_q_off * 64 + col_off + 16, 64);
+        simdgroup_store(acc3, Ps + sg_q_off * 64 + col_off + 24, 64);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint r = sg; r < 32; r += 8) {
-            float v0 = Ss[r * 32 + lane] * scale;
-            if (k_row_base + lane >= Lk) v0 = -1e30f;
-            float rm = simd_max(v0);
+            float v0 = float(Ps[r * 64 + lane]) * scale;
+            if (k_base0 + lane >= Lk) v0 = -1e30f;
+            float v1 = has1 ? (float(Ps[r * 64 + 32 + lane]) * scale) : -1e30f;
+            if (!has1 || (k_base1 + lane >= Lk)) v1 = -1e30f;
+            float rm = simd_max(max(v0, v1));
             float m_old = m_row[r];
             float m_new = max(m_old, rm);
-            float p0 = exp(v0 - m_new);
-            float rs = simd_sum(p0);
-            float alpha = exp(m_old - m_new);
+            float p0 = fast::exp2(v0 - m_new);
+            float p1 = has1 ? fast::exp2(v1 - m_new) : 0.0f;
+            float rs = simd_sum(p0 + p1);
+            float alpha = fast::exp2(m_old - m_new);
             if (lane == 0) {
                 m_row[r] = m_new;
                 l_row[r] = l_row[r] * alpha + rs;
                 alpha_row[r] = alpha;
             }
-            Ps[r * 32 + lane] = half(p0);
-        }
-        for (uint i = tid; i < 32 * 32; i += 256) {
-            uint r = i >> 5;
-            uint c4 = (i & 31) << 2;
-            uint gr = k_row_base + r;
-            if (gr < Lk) {
-                uint goff = kv_head_off + gr * 128 + c4;
-                KVs[r * 128 + c4 + 0] = half(V[goff + 0]);
-                KVs[r * 128 + c4 + 1] = half(V[goff + 1]);
-                KVs[r * 128 + c4 + 2] = half(V[goff + 2]);
-                KVs[r * 128 + c4 + 3] = half(V[goff + 3]);
-            } else {
-                *(threadgroup half4*)(KVs + r * 128 + c4) = half4(0.0h);
-            }
+            Ps[r * 64 + lane] = T(p0);
+            Ps[r * 64 + 32 + lane] = T(p1);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -302,25 +278,39 @@ _SLA_FLASH_SRC = """
             Oacc[vt].thread_elements()[1] *= a_val;
         }
 
-        uint d_off = sg_d * 64;
+        const device T* Vp0 = V + kv_head_off + k_base0 * 128 + d_off;
         for (uint kt = 0; kt < 4; ++kt) {
-            simdgroup_half8x8 pm;
-            simdgroup_load(pm, Ps + sg_q_off * 32 + kt * 8, 32);
+            simdgroup_matrix<T, 8, 8> pm;
+            simdgroup_load(pm, Ps + sg_q_off * 64 + kt * 8, 64);
+            const device T* Vrow = Vp0 + (kt * 8) * 128;
             for (uint vt = 0; vt < 8; ++vt) {
-                simdgroup_half8x8 vm;
-                simdgroup_load(vm, KVs + (kt * 8) * 128 + d_off + vt * 8, 128);
+                simdgroup_matrix<T, 8, 8> vm;
+                simdgroup_load(vm, Vrow + vt * 8, 128);
                 simdgroup_multiply_accumulate(Oacc[vt], pm, vm, Oacc[vt]);
+            }
+        }
+        if (has1) {
+            const device T* Vp1 = V + kv_head_off + k_base1 * 128 + d_off;
+            for (uint kt = 0; kt < 4; ++kt) {
+                simdgroup_matrix<T, 8, 8> pm;
+                simdgroup_load(pm, Ps + sg_q_off * 64 + 32 + kt * 8, 64);
+                const device T* Vrow = Vp1 + (kt * 8) * 128;
+                for (uint vt = 0; vt < 8; ++vt) {
+                    simdgroup_matrix<T, 8, 8> vm;
+                    simdgroup_load(vm, Vrow + vt * 8, 128);
+                    simdgroup_multiply_accumulate(Oacc[vt], pm, vm, Oacc[vt]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     float inv_l = 1.0f / max(l_row[sg_q_off + my_r], 1e-12f);
-    uint d_off = sg_d * 64;
+    threadgroup float* Otmp = (threadgroup float*)Ps;
     for (uint vt = 0; vt < 8; ++vt) {
         Oacc[vt].thread_elements()[0] *= inv_l;
         Oacc[vt].thread_elements()[1] *= inv_l;
-        simdgroup_store(Oacc[vt], Ss + sg * 64, 8);
+        simdgroup_store(Oacc[vt], Otmp + sg * 64, 8);
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint step = 0; step < 2; ++step) {
             uint idx = lane + step * 32;
@@ -328,7 +318,7 @@ _SLA_FLASH_SRC = """
             uint c = idx & 7;
             uint gr = q_row_base + sg_q_off + r;
             if (gr < Lq) {
-                O[q_head_off + gr * 128 + d_off + vt * 8 + c] = T(Ss[sg * 64 + idx]);
+                O[o_head_off + gr * 128 + d_off + vt * 8 + c] = T(Otmp[sg * 64 + idx]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -599,6 +589,11 @@ def vae_rmsnorm_metal(x, gamma):
     )[0]
 
 
+_SLA_META_CACHE = {}
+_SLA_SCALE_CACHE = {}
+_SLA_SINK_CACHE = {}
+
+
 def sla_flash_attn_metal(q, k, v, n_ref_tokens, topk_ratio=0.15):
     b, h, lq, d = q.shape
     lk = k.shape[2]
@@ -609,34 +604,49 @@ def sla_flash_attn_metal(q, k, v, n_ref_tokens, topk_ratio=0.15):
     n_rest = nk - n_sink
     topk_rest = max(1, min(n_rest, int(topk_ratio * n_rest))) if n_rest > 0 else 0
     topk = n_sink + topk_rest
-    if topk >= nk or d != 128 or b != 1:
+    if topk >= nk or d != 128 or b != 1 or q.dtype not in (mx.bfloat16, mx.float16):
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0 / math.sqrt(d))
 
-    pad_q = nq * blk - lq
-    pad_k = nk * blk - lk
-    qp = mx.pad(q, [(0, 0), (0, 0), (0, pad_q), (0, 0)]) if pad_q > 0 else q
-    kp = mx.pad(k, [(0, 0), (0, 0), (0, pad_k), (0, 0)]) if pad_k > 0 else k
-    k_centered = kp - mx.mean(kp, axis=2, keepdims=True)
+    lq_pad = nq * blk
+    lk_pad = nk * blk
+    pad_q = lq_pad - lq
+    pad_k = lk_pad - lk
+    qp = mx.pad(q, [(0, 0), (0, 0), (0, pad_q), (0, 0)]) if pad_q > 0 else mx.contiguous(q)
+    kp = mx.pad(k, [(0, 0), (0, 0), (0, pad_k), (0, 0)]) if pad_k > 0 else mx.contiguous(k)
+    vp = mx.pad(v, [(0, 0), (0, 0), (0, pad_k), (0, 0)]) if pad_k > 0 else mx.contiguous(v)
+
     q_pool = mx.mean(qp.reshape(1, h, nq, blk, d), axis=3)
-    k_pool = mx.mean(k_centered.reshape(1, h, nk, blk, d), axis=3)
+    k_pool = mx.mean(kp.reshape(1, h, nk, blk, d), axis=3)
+    k_pool = k_pool - mx.mean(k_pool, axis=2, keepdims=True)
     scores = mx.matmul(q_pool, k_pool.transpose(0, 1, 3, 2))[0]
 
     rest = scores[:, :, n_sink:]
-    idx_rest = mx.argpartition(-rest, kth=topk_rest - 1, axis=-1)[:, :, :topk_rest].astype(mx.uint32) + mx.array(n_sink, dtype=mx.uint32)
+    idx_rest = mx.argpartition(-rest, kth=topk_rest - 1, axis=-1)[:, :, :topk_rest].astype(mx.uint32) + n_sink
     if n_sink > 0:
-        sink = mx.broadcast_to(mx.arange(n_sink, dtype=mx.uint32)[None, None, :], (h, nq, n_sink))
+        sink_key = (h, nq, n_sink)
+        sink = _SLA_SINK_CACHE.get(sink_key)
+        if sink is None:
+            sink = mx.broadcast_to(mx.arange(n_sink, dtype=mx.uint32)[None, None, :], (h, nq, n_sink))
+            mx.eval(sink)
+            _SLA_SINK_CACHE[sink_key] = sink
         lut = mx.concatenate([sink, idx_rest], axis=-1)
     else:
         lut = idx_rest
 
-    q = mx.contiguous(q)
-    k = mx.contiguous(k)
-    v = mx.contiguous(v)
-    meta = mx.array([lq, lk, topk], dtype=mx.uint32)
-    scale_buf = mx.array([1.0 / math.sqrt(d)], dtype=mx.float32)
+    meta_key = (lq, lk, topk, lk_pad, lq_pad)
+    meta = _SLA_META_CACHE.get(meta_key)
+    if meta is None:
+        meta = mx.array([lq, lk, topk, lk_pad, lq_pad], dtype=mx.uint32)
+        mx.eval(meta)
+        _SLA_META_CACHE[meta_key] = meta
+    scale_buf = _SLA_SCALE_CACHE.get(d)
+    if scale_buf is None:
+        scale_buf = mx.array([1.0 / math.sqrt(d)], dtype=mx.float32)
+        mx.eval(scale_buf)
+        _SLA_SCALE_CACHE[d] = scale_buf
     kernel = _get_sla_flash_kernel()
     return kernel(
-        inputs=[q, k, v, lut, meta, scale_buf],
+        inputs=[qp, kp, vp, lut, meta, scale_buf],
         template=[("T", q.dtype)],
         grid=(nq * 256, h, 1),
         threadgroup=(256, 1, 1),
