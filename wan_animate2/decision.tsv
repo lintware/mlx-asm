@@ -1,0 +1,8 @@
+id	hypothesis	change	before_ms	after_ms	delta_pct	peak_gb	cos_sim	verdict	note
+0	baseline	initial wan2.2-animate-2 mlx port	3284.19	3284.19	0.0%	18.624	1.000000	kept	2L cached_per_layer_ms; extract=2732.60ms; est_40L=131.37s
+2	custom Metal fused norms/rope/res/gelu	fused Metal shaders via mx.fast.metal_kernel	3218.70	2987.12	-7.2%	18.363	0.999989	kept	extract=2469.35ms; rel_l2=0.0033
+3	fused QKV QMM + single-pass Metal qkv norm/rope	concat Q/K/V weights into 15360 QMM	2987.12	3112.34	+4.2%	18.363	0.999989	reverted	1.05GB QKV output blew SLC cache; separate 5120 QMMs already saturate 60 cores
+4	exact dense Metal 3 Dual-KV FA2 (BQ=64 BK=16 zero-SMEM softmax v8)	wan_fa2_dual_q64_k16_v8 in cached and extract modes	2987.12	2831.73	-5.2%	8.200	0.999989	kept	extract=2458.86ms; peak_gb 18.36->8.20 (-55.3%); rel_l2=0.003363
+5	Metal 3 Block-Sparse Dual-KV FA2 (density=0.20, 100% frame0+same+ref + TopK)	pool_q64 + pool_k64 + block_topk64 + sparse FA2	2831.73	1613.07	-43.0%	8.200	0.999410	kept	est_40L=64.52s; -50.9% vs baseline 3284.19ms; rel_l2=0.0473
+6a	Metal per-row INT8 + FP16-scale KV cache quantization + on-the-fly FA2 ref dequant	metal_quant_kv_int8 + metal_fa2_dual_sparse_int8	1613.07	1615.15	+0.1%	7.540	0.999410	kept	2L peak_gb 8.20->7.54 (-13.2GB across 40L); A/B kernel delta +6.1ms; bench median 1698.7ms with host jitter, min 1615.15ms
+6b	Fused Metal Dual Cross-Attn + vectorized uint4 ResAdd and GELU + 40L streaming eval guard	metal_cross_attn_dual + wan_gated_res_add_v8 + wan_gelu_tanh_v8	1615.15	1610.82	-0.3%	7.540	0.999409	kept	range [1609.0,1621.0]ms/L; extract=2454.88ms; est_40L=64.43s; -51.0% vs baseline 3284.19ms; peak_gb -59.5%
