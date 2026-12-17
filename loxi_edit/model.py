@@ -8,6 +8,8 @@ import mlx.nn as nn
 from .metal_kernels import (
     adaln_modulate_metal,
     adaln_modulate_mlx,
+    fused_gated_res_layernorm_metal,
+    fused_res_adaln_metal,
     gated_residual_metal,
     rope_bhsd_metal,
     rope_bhsd_mlx,
@@ -346,18 +348,25 @@ class WanAttentionBlock(nn.Module):
         )
         if q_slice is not None:
             x = x[:, q_slice[0] : q_slice[1], :]
-        if use_metal:
-            x = gated_residual_metal(x, y, e_2)
+        if use_metal and self.dim <= 2048:
+            x, x_norm3 = fused_gated_res_layernorm_metal(
+                x, y, e_2, self.norm3.weight, self.norm3.bias, eps=self.eps, out_dtype=act_dtype
+            )
+            cross_out = self.cross_attn(x_norm3, context)
+            x, x_norm2 = fused_res_adaln_metal(x, cross_out, e_3, e_4, eps=self.eps, out_dtype=act_dtype)
         else:
-            x = x.astype(mx.float32) + y.astype(mx.float32) * e_2
+            if use_metal:
+                x = gated_residual_metal(x, y, e_2)
+            else:
+                x = x.astype(mx.float32) + y.astype(mx.float32) * e_2
 
-        x_norm3 = mx.fast.layer_norm(x.astype(mx.float32), self.norm3.weight.astype(mx.float32), self.norm3.bias.astype(mx.float32), self.eps).astype(act_dtype)
-        x = x + self.cross_attn(x_norm3, context).astype(mx.float32)
+            x_norm3 = mx.fast.layer_norm(x.astype(mx.float32), self.norm3.weight.astype(mx.float32), self.norm3.bias.astype(mx.float32), self.eps).astype(act_dtype)
+            x = x + self.cross_attn(x_norm3, context).astype(mx.float32)
 
-        if use_metal:
-            x_norm2 = adaln_modulate_metal(x, e_3, e_4, eps=self.eps, out_dtype=act_dtype)
-        else:
-            x_norm2 = adaln_modulate_mlx(x, e_3, e_4, eps=self.eps, out_dtype=act_dtype)
+            if use_metal:
+                x_norm2 = adaln_modulate_metal(x, e_3, e_4, eps=self.eps, out_dtype=act_dtype)
+            else:
+                x_norm2 = adaln_modulate_mlx(x, e_3, e_4, eps=self.eps, out_dtype=act_dtype)
 
         ffn_h = nn.gelu_approx(self.ffn_0(x_norm2))
         y2 = self.ffn_2(ffn_h)
