@@ -22,6 +22,12 @@ typedef struct {
     uint32_t ht_mask;
     uint32_t n_special_list;
     int32_t *special_ids;
+    int32_t *spec_ht_slots;
+    uint32_t spec_ht_mask;
+    uint32_t spec_max_len;
+    uint8_t spec_has_long;
+    uint64_t spec_len_mask[256];
+    int32_t byte_id[256];
 } tekken_t;
 
 int tekken_load(tekken_t *tk, const char *path);

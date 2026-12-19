@@ -157,6 +157,19 @@ static const char *tk_skip_val(const char *p, const char *end)
     return p;
 }
 
+static int32_t tk_spec_lookup(const tekken_t *tk, const uint8_t *b, uint32_t len)
+{
+    if (!tk->spec_ht_slots) return -1;
+    uint32_t slot = (uint32_t)(fnv1a_bytes(b, len) & tk->spec_ht_mask);
+    while (tk->spec_ht_slots[slot] >= 0) {
+        int32_t id = tk->spec_ht_slots[slot];
+        const tekken_entry_t *e = &tk->entries[id];
+        if (e->len == len && memcmp(e->bytes, b, len) == 0) return id;
+        slot = (slot + 1) & tk->spec_ht_mask;
+    }
+    return -1;
+}
+
 static int32_t tk_lookup(const tekken_t *tk, const uint8_t *b, uint32_t len)
 {
     uint32_t slot = (uint32_t)(fnv1a_bytes(b, len) & tk->ht_mask);
@@ -325,6 +338,38 @@ int tekken_load(tekken_t *tk, const char *path)
         while (tk->ht_slots[slot] >= 0) slot = (slot + 1) & tk->ht_mask;
         tk->ht_slots[slot] = (int32_t)id;
     }
+
+    for (int b = 0; b < 256; b++) {
+        uint8_t ub = (uint8_t)b;
+        tk->byte_id[b] = tk_lookup(tk, &ub, 1);
+    }
+
+    uint32_t sht_cap = 64;
+    while (sht_cap < tk->n_special_list * 4) sht_cap <<= 1;
+    tk->spec_ht_slots = malloc((size_t)sht_cap * sizeof(int32_t));
+    if (!tk->spec_ht_slots) { tekken_free(tk); return -1; }
+    for (uint32_t i = 0; i < sht_cap; i++) tk->spec_ht_slots[i] = -1;
+    tk->spec_ht_mask = sht_cap - 1;
+    tk->spec_max_len = 0;
+    tk->spec_has_long = 0;
+    memset(tk->spec_len_mask, 0, sizeof(tk->spec_len_mask));
+
+    for (uint32_t i = 0; i < tk->n_special_list; i++) {
+        int32_t sid = tk->special_ids[i];
+        const tekken_entry_t *e = &tk->entries[sid];
+        if (!e->bytes || e->len == 0) continue;
+        if (e->bytes[0] != '<' && e->bytes[0] != '[') continue;
+        if (tk_spec_lookup(tk, e->bytes, e->len) >= 0) continue;
+        uint32_t slot = (uint32_t)(fnv1a_bytes(e->bytes, e->len) & tk->spec_ht_mask);
+        while (tk->spec_ht_slots[slot] >= 0) slot = (slot + 1) & tk->spec_ht_mask;
+        tk->spec_ht_slots[slot] = sid;
+        if (e->len > tk->spec_max_len) tk->spec_max_len = e->len;
+        if (e->len <= 64) {
+            tk->spec_len_mask[e->bytes[0]] |= (1ULL << (e->len - 1));
+        } else {
+            tk->spec_has_long = 1;
+        }
+    }
     return 0;
 }
 
@@ -334,48 +379,195 @@ void tekken_free(tekken_t *tk)
     free(tk->blob);
     free(tk->ht_slots);
     free(tk->special_ids);
+    free(tk->spec_ht_slots);
     memset(tk, 0, sizeof(*tk));
+}
+
+typedef struct {
+    int32_t id;
+    uint32_t idx;
+    uint32_t rlen;
+} bpe_heap_item_t;
+
+static inline int bpe_heap_less(bpe_heap_item_t a, bpe_heap_item_t b)
+{
+    return a.id < b.id || (a.id == b.id && a.idx < b.idx);
+}
+
+static void bpe_heap_push(bpe_heap_item_t *h, size_t *sz, bpe_heap_item_t v)
+{
+    size_t i = (*sz)++;
+    while (i > 0) {
+        size_t p = (i - 1) >> 1;
+        if (!bpe_heap_less(v, h[p])) break;
+        h[i] = h[p];
+        i = p;
+    }
+    h[i] = v;
+}
+
+static bpe_heap_item_t bpe_heap_pop(bpe_heap_item_t *h, size_t *sz)
+{
+    bpe_heap_item_t top = h[0];
+    size_t n = --(*sz);
+    if (n > 0) {
+        bpe_heap_item_t v = h[n];
+        size_t i = 0;
+        for (;;) {
+            size_t l = (i << 1) + 1;
+            if (l >= n) break;
+            size_t r = l + 1;
+            size_t c = (r < n && bpe_heap_less(h[r], h[l])) ? r : l;
+            if (!bpe_heap_less(h[c], v)) break;
+            h[i] = h[c];
+            i = c;
+        }
+        h[i] = v;
+    }
+    return top;
 }
 
 static size_t bpe_encode_chunk(const tekken_t *tk, const uint8_t *chunk, size_t len,
                                int32_t *out, size_t max_out)
 {
     if (len == 0 || max_out == 0) return 0;
+    if (len == 1) {
+        int32_t id = tk->byte_id[chunk[0]];
+        if (id >= 0) {
+            out[0] = id;
+            return 1;
+        }
+        return 0;
+    }
     int32_t whole = tk_lookup(tk, chunk, (uint32_t)len);
     if (whole >= 0) {
         out[0] = whole;
         return 1;
     }
-    typedef struct { uint32_t start; uint32_t len; } span_t;
-    span_t stack_spans[256];
-    span_t *sp = len <= 256 ? stack_spans : malloc(len * sizeof(span_t));
-    if (!sp) return 0;
-    size_t n = len;
-    for (size_t i = 0; i < len; i++) {
-        sp[i].start = (uint32_t)i;
-        sp[i].len = 1;
-    }
-    while (n > 1) {
-        int32_t best_id = 0x7fffffff;
-        size_t best_idx = (size_t)-1;
-        for (size_t i = 0; i + 1 < n; i++) {
-            int32_t id = tk_lookup(tk, chunk + sp[i].start, sp[i].len + sp[i + 1].len);
-            if (id >= 0 && id < best_id) {
-                best_id = id;
-                best_idx = i;
+
+    if (len <= 64) {
+        uint32_t slen[64];
+        int32_t prev[64];
+        int32_t next[64];
+        int32_t tok_id[64];
+        int32_t pair_id[64];
+        for (size_t i = 0; i < len; i++) {
+            slen[i] = 1;
+            prev[i] = (int32_t)i - 1;
+            next[i] = (i + 1 < len) ? (int32_t)(i + 1) : -1;
+            tok_id[i] = tk->byte_id[chunk[i]];
+            if (i + 1 < len) {
+                int32_t pid = tk_lookup(tk, chunk + i, 2);
+                pair_id[i] = pid >= 0 ? pid : 0x7fffffff;
+            } else {
+                pair_id[i] = 0x7fffffff;
             }
         }
-        if (best_idx == (size_t)-1) break;
-        sp[best_idx].len += sp[best_idx + 1].len;
-        memmove(&sp[best_idx + 1], &sp[best_idx + 2], (n - best_idx - 2) * sizeof(span_t));
-        n--;
+        for (;;) {
+            int32_t best_id = 0x7fffffff;
+            int32_t best_idx = -1;
+            for (int32_t i = 0; i >= 0; i = next[i]) {
+                int32_t pid = pair_id[i];
+                if (pid < best_id) {
+                    best_id = pid;
+                    best_idx = i;
+                }
+            }
+            if (best_idx < 0) break;
+            int32_t nxt = next[best_idx];
+            int32_t nn = next[nxt];
+            int32_t p = prev[best_idx];
+            slen[best_idx] += slen[nxt];
+            tok_id[best_idx] = best_id;
+            next[best_idx] = nn;
+            if (nn >= 0) prev[nn] = best_idx;
+            pair_id[nxt] = 0x7fffffff;
+            if (nn >= 0) {
+                int32_t pid = tk_lookup(tk, chunk + best_idx, slen[best_idx] + slen[nn]);
+                pair_id[best_idx] = pid >= 0 ? pid : 0x7fffffff;
+            } else {
+                pair_id[best_idx] = 0x7fffffff;
+            }
+            if (p >= 0) {
+                int32_t pid = tk_lookup(tk, chunk + p, slen[p] + slen[best_idx]);
+                pair_id[p] = pid >= 0 ? pid : 0x7fffffff;
+            }
+        }
+        size_t w = 0;
+        for (int32_t i = 0; i >= 0 && w < max_out; i = next[i]) {
+            if (tok_id[i] >= 0) out[w++] = tok_id[i];
+        }
+        return w;
+    }
+
+    uint32_t *slen = malloc(len * sizeof(uint32_t));
+    int32_t *prev = malloc(len * sizeof(int32_t));
+    int32_t *next = malloc(len * sizeof(int32_t));
+    int32_t *tok_id = malloc(len * sizeof(int32_t));
+    int32_t *pair_id = malloc(len * sizeof(int32_t));
+    bpe_heap_item_t *heap = malloc((len * 3 + 4) * sizeof(bpe_heap_item_t));
+    if (!slen || !prev || !next || !tok_id || !pair_id || !heap) {
+        free(slen); free(prev); free(next); free(tok_id); free(pair_id); free(heap);
+        return 0;
+    }
+    size_t hsz = 0;
+    for (size_t i = 0; i < len; i++) {
+        slen[i] = 1;
+        prev[i] = (int32_t)i - 1;
+        next[i] = (i + 1 < len) ? (int32_t)(i + 1) : -1;
+        tok_id[i] = tk->byte_id[chunk[i]];
+        if (i + 1 < len) {
+            int32_t pid = tk_lookup(tk, chunk + i, 2);
+            pair_id[i] = pid >= 0 ? pid : 0x7fffffff;
+            if (pid >= 0) {
+                bpe_heap_item_t it = { pid, (uint32_t)i, 2 };
+                bpe_heap_push(heap, &hsz, it);
+            }
+        } else {
+            pair_id[i] = 0x7fffffff;
+        }
+    }
+    while (hsz > 0) {
+        bpe_heap_item_t top = bpe_heap_pop(heap, &hsz);
+        uint32_t idx = top.idx;
+        if (slen[idx] == 0) continue;
+        int32_t nxt = next[idx];
+        if (nxt < 0 || slen[nxt] == 0) continue;
+        if (pair_id[idx] != top.id || slen[idx] + slen[nxt] != top.rlen) continue;
+        int32_t nn = next[nxt];
+        int32_t p = prev[idx];
+        slen[idx] += slen[nxt];
+        tok_id[idx] = top.id;
+        slen[nxt] = 0;
+        pair_id[nxt] = 0x7fffffff;
+        next[idx] = nn;
+        if (nn >= 0) prev[nn] = (int32_t)idx;
+        if (nn >= 0) {
+            uint32_t clen = slen[idx] + slen[nn];
+            int32_t pid = tk_lookup(tk, chunk + idx, clen);
+            pair_id[idx] = pid >= 0 ? pid : 0x7fffffff;
+            if (pid >= 0) {
+                bpe_heap_item_t it = { pid, idx, clen };
+                bpe_heap_push(heap, &hsz, it);
+            }
+        } else {
+            pair_id[idx] = 0x7fffffff;
+        }
+        if (p >= 0) {
+            uint32_t clen = slen[p] + slen[idx];
+            int32_t pid = tk_lookup(tk, chunk + p, clen);
+            pair_id[p] = pid >= 0 ? pid : 0x7fffffff;
+            if (pid >= 0) {
+                bpe_heap_item_t it = { pid, (uint32_t)p, clen };
+                bpe_heap_push(heap, &hsz, it);
+            }
+        }
     }
     size_t w = 0;
-    for (size_t i = 0; i < n && w < max_out; i++) {
-        int32_t id = tk_lookup(tk, chunk + sp[i].start, sp[i].len);
-        if (id >= 0) out[w++] = id;
+    for (int32_t i = 0; i >= 0 && w < max_out; i = next[i]) {
+        if (tok_id[i] >= 0) out[w++] = tok_id[i];
     }
-    if (sp != stack_spans) free(sp);
+    free(slen); free(prev); free(next); free(tok_id); free(pair_id); free(heap);
     return w;
 }
 
@@ -428,20 +620,46 @@ size_t tekken_encode(const tekken_t *tk, const char *text, size_t len,
     if (!allow_special) {
         return encode_plain(tk, (const uint8_t *)text, len, out_ids, max_out);
     }
+    if (len > 0 && max_out > 0 && (text[0] == '<' || text[0] == '[') && len <= tk->spec_max_len) {
+        int32_t exact = tk_spec_lookup(tk, (const uint8_t *)text, (uint32_t)len);
+        if (exact >= 0) {
+            out_ids[0] = exact;
+            return 1;
+        }
+    }
     size_t pos = 0;
     size_t seg_start = 0;
     size_t n_out = 0;
     while (pos < len && n_out < max_out) {
         int32_t matched_id = -1;
         uint32_t matched_len = 0;
-        if (text[pos] == '<' || text[pos] == '[') {
-            for (uint32_t i = 0; i < tk->n_special_list; i++) {
-                int32_t sid = tk->special_ids[i];
-                const tekken_entry_t *e = &tk->entries[sid];
-                if (e->len > matched_len && pos + e->len <= len &&
-                    memcmp(text + pos, e->bytes, e->len) == 0) {
+        unsigned char c0 = (unsigned char)text[pos];
+        if (c0 == '<' || c0 == '[') {
+            uint64_t mask = tk->spec_len_mask[c0];
+            size_t rem = len - pos;
+            if (rem < 64) {
+                mask &= (rem == 0) ? 0ULL : ((1ULL << rem) - 1ULL);
+            }
+            while (mask) {
+                uint32_t bit = 63u - (uint32_t)__builtin_clzll(mask);
+                uint32_t cand_len = bit + 1u;
+                int32_t sid = tk_spec_lookup(tk, (const uint8_t *)(text + pos), cand_len);
+                if (sid >= 0) {
                     matched_id = sid;
-                    matched_len = e->len;
+                    matched_len = cand_len;
+                    break;
+                }
+                mask &= ~(1ULL << bit);
+            }
+            if (tk->spec_has_long && rem > 64) {
+                for (uint32_t i = 0; i < tk->n_special_list; i++) {
+                    int32_t sid = tk->special_ids[i];
+                    const tekken_entry_t *e = &tk->entries[sid];
+                    if (e->len > 64 && e->len > matched_len && pos + e->len <= len &&
+                        memcmp(text + pos, e->bytes, e->len) == 0) {
+                        matched_id = sid;
+                        matched_len = e->len;
+                    }
                 }
             }
         }

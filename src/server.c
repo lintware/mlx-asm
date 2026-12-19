@@ -10,12 +10,14 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -75,29 +77,53 @@ static void sb_append(sbuf_t *b, const char *s)
 
 static void sb_append_json_str(sbuf_t *b, const char *s, size_t n)
 {
-    sb_append_n(b, "\"", 1);
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-            case '\"': sb_append_n(b, "\\\"", 2); break;
-            case '\\': sb_append_n(b, "\\\\", 2); break;
-            case '\b': sb_append_n(b, "\\b", 2);  break;
-            case '\f': sb_append_n(b, "\\f", 2);  break;
-            case '\n': sb_append_n(b, "\\n", 2);  break;
-            case '\r': sb_append_n(b, "\\r", 2);  break;
-            case '\t': sb_append_n(b, "\\t", 2);  break;
-            default:
-                if (c < 0x20) {
-                    char esc[8];
-                    snprintf(esc, sizeof(esc), "\\u%04x", c);
-                    sb_append_n(b, esc, 6);
-                } else {
-                    sb_append_n(b, (const char *)&c, 1);
+    sb_reserve(b, n + 2);
+    if (!b->data || b->len + 2 > b->cap) return;
+    b->data[b->len++] = '"';
+    size_t i = 0;
+    while (i < n) {
+        size_t start = i;
+        while (i < n) {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x20 || c == '"' || c == '\\') break;
+            i++;
+        }
+        if (i > start) {
+            size_t run = i - start;
+            sb_reserve(b, run + 1);
+            if (!b->data || b->len + run + 1 > b->cap) return;
+            memcpy(b->data + b->len, s + start, run);
+            b->len += run;
+        }
+        if (i < n) {
+            unsigned char c = (unsigned char)s[i++];
+            sb_reserve(b, 8);
+            if (!b->data || b->len + 8 > b->cap) return;
+            switch (c) {
+                case '\"': b->data[b->len++] = '\\'; b->data[b->len++] = '\"'; break;
+                case '\\': b->data[b->len++] = '\\'; b->data[b->len++] = '\\'; break;
+                case '\b': b->data[b->len++] = '\\'; b->data[b->len++] = 'b';  break;
+                case '\f': b->data[b->len++] = '\\'; b->data[b->len++] = 'f';  break;
+                case '\n': b->data[b->len++] = '\\'; b->data[b->len++] = 'n';  break;
+                case '\r': b->data[b->len++] = '\\'; b->data[b->len++] = 'r';  break;
+                case '\t': b->data[b->len++] = '\\'; b->data[b->len++] = 't';  break;
+                default: {
+                    static const char hx[] = "0123456789abcdef";
+                    b->data[b->len++] = '\\';
+                    b->data[b->len++] = 'u';
+                    b->data[b->len++] = '0';
+                    b->data[b->len++] = '0';
+                    b->data[b->len++] = hx[c >> 4];
+                    b->data[b->len++] = hx[c & 0x0f];
+                    break;
                 }
-                break;
+            }
         }
     }
-    sb_append_n(b, "\"", 1);
+    sb_reserve(b, 2);
+    if (!b->data || b->len + 2 > b->cap) return;
+    b->data[b->len++] = '"';
+    b->data[b->len] = '\0';
 }
 
 /* ============================================================================
@@ -2102,7 +2128,7 @@ int mlxasm_serve_qwen4(const char *shard0_path, const char *spec_shader_path,
         perror("bind");
         close(sfd); q4_engine_destroy(eng); return -1;
     }
-    if (listen(sfd, 64) != 0) {
+    if (listen(sfd, 128) != 0) {
         perror("listen");
         close(sfd); q4_engine_destroy(eng); return -1;
     }
@@ -2383,42 +2409,162 @@ enum {
     NC_TC_JSON    = 4
 };
 
+#define NC_RING_CAP  16384u
+#define NC_RING_MASK (NC_RING_CAP - 1u)
+#define SB_APPEND_LIT(b, lit) sb_append_n((b), (lit), sizeof(lit) - 1)
+
 typedef struct {
-    int     fd;
-    int     stream;
-    int     has_tools;
-    int     sent_role;
-    int     in_think;
-    int     strip_nl;
-    int     tc_state;
-    int     tc_streamed_hdr;
-    int     tc_cur_idx;
-    int     tc_args_started;
-    int     tc_args_done;
-    int     tc_json_tracking;
-    int     tc_json_depth;
-    int     tc_json_in_str;
-    int     tc_json_esc;
-    char    tag_buf[16];
-    size_t  tag_len;
-    uint8_t text_utf8_buf[4];
-    size_t  text_utf8_len;
-    uint8_t tc_utf8_buf[4];
-    size_t  tc_utf8_len;
-    char    req_id[48];
-    char    model[128];
-    long    created;
-    double  last_ka_t;
-    double  cur_elapsed;
-    sbuf_t  acc_think;
-    sbuf_t  acc_content;
-    sbuf_t  tc_name;
-    sbuf_t  tc_id;
-    sbuf_t  tc_args;
-    sbuf_t  acc_tool_calls_json;
-    int     n_tool_calls;
-    int     write_err;
+    int32_t token_id;
+    int32_t n_gen;
+    double  elapsed_sec;
+} nc_tok_item_t;
+
+typedef struct {
+    const nc_engine_t  *eng;
+    int                 fd;
+    int                 stream;
+    int                 chunked;
+    int                 has_tools;
+    int                 sent_role;
+    int                 in_think;
+    int                 strip_nl;
+    int                 tc_state;
+    int                 tc_streamed_hdr;
+    int                 tc_cur_idx;
+    int                 tc_args_started;
+    int                 tc_args_done;
+    int                 tc_json_tracking;
+    int                 tc_json_depth;
+    int                 tc_json_in_str;
+    int                 tc_json_esc;
+    char                tag_buf[16];
+    size_t              tag_len;
+    uint8_t             text_utf8_buf[4];
+    size_t              text_utf8_len;
+    uint8_t             tc_utf8_buf[4];
+    size_t              tc_utf8_len;
+    char                req_id[48];
+    char                model[128];
+    long                created;
+    char                sse_prefix[256];
+    size_t              sse_prefix_len;
+    double              last_ka_t;
+    double              last_ka_wall;
+    double              cur_elapsed;
+    sbuf_t              out_buf;
+    sbuf_t              batch_buf;
+    sbuf_t              acc_think;
+    sbuf_t              acc_content;
+    sbuf_t              tc_name;
+    sbuf_t              tc_id;
+    sbuf_t              tc_args;
+    sbuf_t              acc_tool_calls_json;
+    int                 n_tool_calls;
+    int                 write_err;
+    nc_tok_item_t      *ring;
+    _Atomic uint64_t    head;
+    _Atomic uint64_t    tail;
+    _Atomic int         done;
+    _Atomic int         aborted;
+    _Atomic int         writer_asleep;
+    _Atomic int         producer_waiting;
+    pthread_mutex_t     mu;
+    pthread_cond_t      cv_not_empty;
+    pthread_cond_t      cv_not_full;
+    pthread_t           writer_th;
+    int                 writer_started;
 } nc_stream_state_t;
+
+static double nc_mono_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static size_t nc_clamp_snprintf(int n, size_t cap)
+{
+    if (n <= 0) return 0;
+    return (size_t)n < cap ? (size_t)n : (cap - 1);
+}
+
+static int writev_all(int fd, struct iovec *iov, int iovcnt)
+{
+    int idx = 0;
+    while (idx < iovcnt) {
+        ssize_t n = writev(fd, iov + idx, iovcnt - idx);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        size_t rem = (size_t)n;
+        while (idx < iovcnt && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < iovcnt && rem > 0) {
+            iov[idx].iov_base = (char *)iov[idx].iov_base + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    return 0;
+}
+
+static int nc_send_http_resp(int fd, int keep_alive, int status, const char *status_txt,
+                             const char *ctype, const char *body, size_t body_len)
+{
+    char hdr[512];
+    size_t hl = nc_clamp_snprintf(snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n"
+        "Connection: %s\r\n\r\n",
+        status, status_txt, ctype, body_len,
+        keep_alive ? "keep-alive" : "close"), sizeof(hdr));
+    if (body_len == 0) {
+        return send_all(fd, hdr, hl);
+    }
+    struct iovec iov[2];
+    iov[0].iov_base = hdr;
+    iov[0].iov_len = hl;
+    iov[1].iov_base = (void *)body;
+    iov[1].iov_len = body_len;
+    return writev_all(fd, iov, 2);
+}
+
+static int nc_send_sse_bytes(int fd, int chunked, const char *data, size_t len)
+{
+    if (len == 0) return 0;
+    if (!chunked) return send_all(fd, data, len);
+    char chdr[32];
+    size_t hl = nc_clamp_snprintf(snprintf(chdr, sizeof(chdr), "%zx\r\n", len), sizeof(chdr));
+    struct iovec iov[3];
+    iov[0].iov_base = chdr;
+    iov[0].iov_len = hl;
+    iov[1].iov_base = (void *)data;
+    iov[1].iov_len = len;
+    iov[2].iov_base = (void *)"\r\n";
+    iov[2].iov_len = 2;
+    return writev_all(fd, iov, 3);
+}
+
+static int nc_flush_out(nc_stream_state_t *st)
+{
+    if (st->out_buf.len == 0) return 0;
+    int rc = nc_send_sse_bytes(st->fd, st->chunked, st->out_buf.data, st->out_buf.len);
+    st->out_buf.len = 0;
+    if (st->out_buf.data) st->out_buf.data[0] = '\0';
+    if (rc != 0) {
+        st->write_err = 1;
+        return 1;
+    }
+    st->last_ka_wall = nc_mono_sec();
+    return 0;
+}
 
 static size_t nc_utf8_complete_len(const uint8_t *s, size_t len)
 {
@@ -2497,32 +2643,22 @@ static int nc_emit_delta_raw(nc_stream_state_t *st, int is_think, const char *da
         sb_append_n(is_think ? &st->acc_think : &st->acc_content, data, len);
         return 0;
     }
-    sbuf_t ev;
-    sb_init(&ev, len + 256);
-    const char *field = is_think ? "reasoning_content" : "content";
-    char hdr[512];
+    sb_append_n(&st->out_buf, st->sse_prefix, st->sse_prefix_len);
     if (!st->sent_role) {
-        snprintf(hdr, sizeof(hdr),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"%s\":",
-            st->req_id, st->created, st->model, field);
+        SB_APPEND_LIT(&st->out_buf, "\"role\":\"assistant\",");
         st->sent_role = 1;
+    }
+    if (is_think) {
+        SB_APPEND_LIT(&st->out_buf, "\"reasoning_content\":");
     } else {
-        snprintf(hdr, sizeof(hdr),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"%s\":",
-            st->req_id, st->created, st->model, field);
+        SB_APPEND_LIT(&st->out_buf, "\"content\":");
     }
-    sb_append(&ev, hdr);
-    sb_append_json_str(&ev, data, len);
-    sb_append(&ev, "},\"finish_reason\":null}]}\n\n");
-    int rc = 0;
-    if (send_all(st->fd, ev.data, ev.len) != 0) {
-        st->write_err = 1;
-        rc = 1;
+    sb_append_json_str(&st->out_buf, data, len);
+    SB_APPEND_LIT(&st->out_buf, "},\"finish_reason\":null}]}\n\n");
+    if (!st->writer_started) {
+        return nc_flush_out(st);
     }
-    sb_free(&ev);
-    return rc;
+    return 0;
 }
 
 static int nc_emit_delta(nc_stream_state_t *st, int is_think, const char *data, size_t len)
@@ -2541,21 +2677,23 @@ static int nc_emit_delta(nc_stream_state_t *st, int is_think, const char *data, 
         }
         return rc;
     }
-    sbuf_t tmp;
-    sb_init(&tmp, st->text_utf8_len + len);
-    sb_append_n(&tmp, (const char *)st->text_utf8_buf, st->text_utf8_len);
-    sb_append_n(&tmp, data, len);
+    size_t tot = st->text_utf8_len + len;
+    char stack_tmp[300];
+    char *buf = tot <= sizeof(stack_tmp) ? stack_tmp : malloc(tot);
+    if (!buf) return 1;
+    memcpy(buf, st->text_utf8_buf, st->text_utf8_len);
+    memcpy(buf + st->text_utf8_len, data, len);
     st->text_utf8_len = 0;
-    size_t clen = nc_utf8_complete_len((const uint8_t *)tmp.data, tmp.len);
+    size_t clen = nc_utf8_complete_len((const uint8_t *)buf, tot);
     int rc = 0;
-    if (clen > 0) rc = nc_emit_delta_raw(st, is_think, tmp.data, clen);
-    if (rc == 0 && clen < tmp.len) {
-        size_t rem = tmp.len - clen;
+    if (clen > 0) rc = nc_emit_delta_raw(st, is_think, buf, clen);
+    if (rc == 0 && clen < tot) {
+        size_t rem = tot - clen;
         if (rem > sizeof(st->text_utf8_buf)) rem = sizeof(st->text_utf8_buf);
-        memcpy(st->text_utf8_buf, tmp.data + clen, rem);
+        memcpy(st->text_utf8_buf, buf + clen, rem);
         st->text_utf8_len = rem;
     }
-    sb_free(&tmp);
+    if (buf != stack_tmp) free(buf);
     return rc;
 }
 
@@ -2590,35 +2728,24 @@ static int nc_emit_tc_hdr(nc_stream_state_t *st)
     st->tc_streamed_hdr = 1;
     if (!st->stream) return 0;
 
-    sbuf_t ev;
-    sb_init(&ev, st->tc_name.len + st->tc_id.len + 512);
-    char hdr[512];
+    sb_append_n(&st->out_buf, st->sse_prefix, st->sse_prefix_len);
     if (!st->sent_role) {
-        snprintf(hdr, sizeof(hdr),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":",
-            st->req_id, st->created, st->model, idx);
+        SB_APPEND_LIT(&st->out_buf, "\"role\":\"assistant\",");
         st->sent_role = 1;
-    } else {
-        snprintf(hdr, sizeof(hdr),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":",
-            st->req_id, st->created, st->model, idx);
     }
-    sb_append(&ev, hdr);
-    sb_append_json_str(&ev, st->tc_id.data, st->tc_id.len);
-    sb_append(&ev, ",\"type\":\"function\",\"function\":{\"name\":");
-    sb_append_json_str(&ev, st->tc_name.data, st->tc_name.len);
-    sb_append(&ev, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
-    int rc = 0;
-    if (send_all(st->fd, ev.data, ev.len) != 0) {
-        st->write_err = 1;
-        rc = 1;
-    } else {
-        st->last_ka_t = st->cur_elapsed;
+    char thdr[64];
+    size_t thl = nc_clamp_snprintf(snprintf(thdr, sizeof(thdr),
+        "\"tool_calls\":[{\"index\":%d,\"id\":", idx), sizeof(thdr));
+    sb_append_n(&st->out_buf, thdr, thl);
+    sb_append_json_str(&st->out_buf, st->tc_id.data, st->tc_id.len);
+    SB_APPEND_LIT(&st->out_buf, ",\"type\":\"function\",\"function\":{\"name\":");
+    sb_append_json_str(&st->out_buf, st->tc_name.data, st->tc_name.len);
+    SB_APPEND_LIT(&st->out_buf, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+    st->last_ka_t = st->cur_elapsed;
+    if (!st->writer_started) {
+        return nc_flush_out(st);
     }
-    sb_free(&ev);
-    return rc;
+    return 0;
 }
 
 static int nc_emit_tc_arg_delta_raw(nc_stream_state_t *st, const char *data, size_t len)
@@ -2628,25 +2755,18 @@ static int nc_emit_tc_arg_delta_raw(nc_stream_state_t *st, const char *data, siz
         sb_append_n(&st->tc_args, data, len);
         return 0;
     }
-    sbuf_t ev;
-    sb_init(&ev, len + 512);
-    char hdr[512];
-    snprintf(hdr, sizeof(hdr),
-        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":",
-        st->req_id, st->created, st->model, st->tc_cur_idx);
-    sb_append(&ev, hdr);
-    sb_append_json_str(&ev, data, len);
-    sb_append(&ev, "}}]},\"finish_reason\":null}]}\n\n");
-    int rc = 0;
-    if (send_all(st->fd, ev.data, ev.len) != 0) {
-        st->write_err = 1;
-        rc = 1;
-    } else {
-        st->last_ka_t = st->cur_elapsed;
+    sb_append_n(&st->out_buf, st->sse_prefix, st->sse_prefix_len);
+    char ahdr[64];
+    size_t ahl = nc_clamp_snprintf(snprintf(ahdr, sizeof(ahdr),
+        "\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":", st->tc_cur_idx), sizeof(ahdr));
+    sb_append_n(&st->out_buf, ahdr, ahl);
+    sb_append_json_str(&st->out_buf, data, len);
+    SB_APPEND_LIT(&st->out_buf, "}}]},\"finish_reason\":null}]}\n\n");
+    st->last_ka_t = st->cur_elapsed;
+    if (!st->writer_started) {
+        return nc_flush_out(st);
     }
-    sb_free(&ev);
-    return rc;
+    return 0;
 }
 
 static int nc_emit_tc_arg_delta(nc_stream_state_t *st, const char *data, size_t len)
@@ -2665,21 +2785,23 @@ static int nc_emit_tc_arg_delta(nc_stream_state_t *st, const char *data, size_t 
         }
         return rc;
     }
-    sbuf_t tmp;
-    sb_init(&tmp, st->tc_utf8_len + len);
-    sb_append_n(&tmp, (const char *)st->tc_utf8_buf, st->tc_utf8_len);
-    sb_append_n(&tmp, data, len);
+    size_t tot = st->tc_utf8_len + len;
+    char stack_tmp[300];
+    char *buf = tot <= sizeof(stack_tmp) ? stack_tmp : malloc(tot);
+    if (!buf) return 1;
+    memcpy(buf, st->tc_utf8_buf, st->tc_utf8_len);
+    memcpy(buf + st->tc_utf8_len, data, len);
     st->tc_utf8_len = 0;
-    size_t clen = nc_utf8_complete_len((const uint8_t *)tmp.data, tmp.len);
+    size_t clen = nc_utf8_complete_len((const uint8_t *)buf, tot);
     int rc = 0;
-    if (clen > 0) rc = nc_emit_tc_arg_delta_raw(st, tmp.data, clen);
-    if (rc == 0 && clen < tmp.len) {
-        size_t rem = tmp.len - clen;
+    if (clen > 0) rc = nc_emit_tc_arg_delta_raw(st, buf, clen);
+    if (rc == 0 && clen < tot) {
+        size_t rem = tot - clen;
         if (rem > sizeof(st->tc_utf8_buf)) rem = sizeof(st->tc_utf8_buf);
-        memcpy(st->tc_utf8_buf, tmp.data + clen, rem);
+        memcpy(st->tc_utf8_buf, buf + clen, rem);
         st->tc_utf8_len = rem;
     }
-    sb_free(&tmp);
+    if (buf != stack_tmp) free(buf);
     return rc;
 }
 
@@ -2708,47 +2830,36 @@ static int nc_emit_one_tool_call(nc_stream_state_t *st, const char *id, size_t i
 
     if (!st->stream) {
         if (st->acc_tool_calls_json.len > 0) sb_append_n(&st->acc_tool_calls_json, ",", 1);
-        sb_append(&st->acc_tool_calls_json, "{\"id\":");
+        SB_APPEND_LIT(&st->acc_tool_calls_json, "{\"id\":");
         sb_append_json_str(&st->acc_tool_calls_json, id, id_len);
-        sb_append(&st->acc_tool_calls_json, ",\"type\":\"function\",\"function\":{\"name\":");
+        SB_APPEND_LIT(&st->acc_tool_calls_json, ",\"type\":\"function\",\"function\":{\"name\":");
         sb_append_json_str(&st->acc_tool_calls_json, name, name_len);
-        sb_append(&st->acc_tool_calls_json, ",\"arguments\":");
+        SB_APPEND_LIT(&st->acc_tool_calls_json, ",\"arguments\":");
         sb_append_json_str(&st->acc_tool_calls_json, args, args_len);
-        sb_append(&st->acc_tool_calls_json, "}}");
+        SB_APPEND_LIT(&st->acc_tool_calls_json, "}}");
         return 0;
     }
 
-    sbuf_t ev;
-    sb_init(&ev, name_len + args_len + 512);
-    char hdr[512];
+    sb_append_n(&st->out_buf, st->sse_prefix, st->sse_prefix_len);
     if (!st->sent_role) {
-        snprintf(hdr, sizeof(hdr),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":",
-            st->req_id, st->created, st->model, idx);
+        SB_APPEND_LIT(&st->out_buf, "\"role\":\"assistant\",");
         st->sent_role = 1;
-    } else {
-        snprintf(hdr, sizeof(hdr),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":",
-            st->req_id, st->created, st->model, idx);
     }
-    sb_append(&ev, hdr);
-    sb_append_json_str(&ev, id, id_len);
-    sb_append(&ev, ",\"type\":\"function\",\"function\":{\"name\":");
-    sb_append_json_str(&ev, name, name_len);
-    sb_append(&ev, ",\"arguments\":");
-    sb_append_json_str(&ev, args, args_len);
-    sb_append(&ev, "}}]},\"finish_reason\":null}]}\n\n");
-    int rc = 0;
-    if (send_all(st->fd, ev.data, ev.len) != 0) {
-        st->write_err = 1;
-        rc = 1;
-    } else {
-        st->last_ka_t = st->cur_elapsed;
+    char thdr[64];
+    size_t thl = nc_clamp_snprintf(snprintf(thdr, sizeof(thdr),
+        "\"tool_calls\":[{\"index\":%d,\"id\":", idx), sizeof(thdr));
+    sb_append_n(&st->out_buf, thdr, thl);
+    sb_append_json_str(&st->out_buf, id, id_len);
+    SB_APPEND_LIT(&st->out_buf, ",\"type\":\"function\",\"function\":{\"name\":");
+    sb_append_json_str(&st->out_buf, name, name_len);
+    SB_APPEND_LIT(&st->out_buf, ",\"arguments\":");
+    sb_append_json_str(&st->out_buf, args, args_len);
+    SB_APPEND_LIT(&st->out_buf, "}}]},\"finish_reason\":null}]}\n\n");
+    st->last_ka_t = st->cur_elapsed;
+    if (!st->writer_started) {
+        return nc_flush_out(st);
     }
-    sb_free(&ev);
-    return rc;
+    return 0;
 }
 
 static int nc_parse_json_tool_obj(nc_stream_state_t *st, const char *p, const char **out_end)
@@ -3081,24 +3192,10 @@ static int nc_finish_tool_call(nc_stream_state_t *st)
     return rc;
 }
 
-static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_len,
-                              int n_gen, double elapsed_sec, void *user_ctx)
+static int nc_process_token(nc_stream_state_t *st, int32_t token_id,
+                            const char *piece, size_t piece_len, double elapsed_sec)
 {
-    nc_stream_state_t *st = (nc_stream_state_t *)user_ctx;
     st->cur_elapsed = elapsed_sec;
-
-    if ((n_gen & 15) == 0 && socket_peer_closed(st->fd)) {
-        st->write_err = 1;
-        return 1;
-    }
-
-    if (st->tc_state != NC_TC_NONE && st->stream && elapsed_sec - st->last_ka_t >= 1.0) {
-        if (send_all(st->fd, ": keepalive\n\n", 13) != 0) {
-            st->write_err = 1;
-            return 1;
-        }
-        st->last_ka_t = elapsed_sec;
-    }
 
     if (token_id == 9) {
         int rc = nc_flush_text_pending(st);
@@ -3109,6 +3206,7 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
         }
         st->in_think = 0;
         nc_begin_tool_call(st, elapsed_sec);
+        st->last_ka_wall = nc_mono_sec();
         return 0;
     }
     if (token_id == 33) {
@@ -3177,8 +3275,8 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
     static const char T_CLOSE[] = "[/THINK]";
     static const char T_TC[]    = "[TOOL_CALLS]";
 
-    sbuf_t batch;
-    sb_init(&batch, piece_len + 16);
+    st->batch_buf.len = 0;
+    if (st->batch_buf.data) st->batch_buf.data[0] = '\0';
     int rc = 0;
     size_t i = 0;
     while (i < piece_len) {
@@ -3190,7 +3288,7 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
             const char *lb = memchr(piece + i, '[', piece_len - i);
             size_t run = lb ? (size_t)(lb - (piece + i)) : (piece_len - i);
             if (run > 0) {
-                sb_append_n(&batch, piece + i, run);
+                sb_append_n(&st->batch_buf, piece + i, run);
                 i += run;
                 continue;
             }
@@ -3198,9 +3296,9 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
         char c = piece[i++];
         st->tag_buf[st->tag_len++] = c;
         if (st->tag_len == 7 && memcmp(st->tag_buf, T_OPEN, 7) == 0) {
-            if (batch.len > 0) {
-                rc = nc_emit_delta(st, st->in_think, batch.data, batch.len);
-                batch.len = 0;
+            if (st->batch_buf.len > 0) {
+                rc = nc_emit_delta(st, st->in_think, st->batch_buf.data, st->batch_buf.len);
+                st->batch_buf.len = 0;
                 if (rc != 0) break;
             }
             st->tag_len = 0;
@@ -3208,9 +3306,9 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
             if (rc != 0) break;
             st->in_think = 1;
         } else if (st->tag_len == 8 && memcmp(st->tag_buf, T_CLOSE, 8) == 0) {
-            if (batch.len > 0) {
-                rc = nc_emit_delta(st, st->in_think, batch.data, batch.len);
-                batch.len = 0;
+            if (st->batch_buf.len > 0) {
+                rc = nc_emit_delta(st, st->in_think, st->batch_buf.data, st->batch_buf.len);
+                st->batch_buf.len = 0;
                 if (rc != 0) break;
             }
             st->tag_len = 0;
@@ -3220,9 +3318,9 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
             st->strip_nl = 1;
         } else if (!st->in_think && st->has_tools && st->tag_len == 12 &&
                    memcmp(st->tag_buf, T_TC, 12) == 0) {
-            if (batch.len > 0) {
-                rc = nc_emit_delta(st, st->in_think, batch.data, batch.len);
-                batch.len = 0;
+            if (st->batch_buf.len > 0) {
+                rc = nc_emit_delta(st, st->in_think, st->batch_buf.data, st->batch_buf.len);
+                st->batch_buf.len = 0;
                 if (rc != 0) break;
             }
             st->tag_len = 0;
@@ -3230,6 +3328,7 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
             if (rc != 0) break;
             st->in_think = 0;
             nc_begin_tool_call(st, elapsed_sec);
+            st->last_ka_wall = nc_mono_sec();
         } else {
             int m1 = (st->tag_len <= 7  && memcmp(st->tag_buf, T_OPEN,  st->tag_len) == 0);
             int m2 = (st->tag_len <= 8  && memcmp(st->tag_buf, T_CLOSE, st->tag_len) == 0);
@@ -3237,31 +3336,198 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
                       memcmp(st->tag_buf, T_TC, st->tag_len) == 0);
             if (!m1 && !m2 && !m3) {
                 if (st->tag_len > 1 && c == '[') {
-                    sb_append_n(&batch, st->tag_buf, st->tag_len - 1);
+                    sb_append_n(&st->batch_buf, st->tag_buf, st->tag_len - 1);
                     st->tag_buf[0] = '[';
                     st->tag_len = 1;
                 } else {
-                    sb_append_n(&batch, st->tag_buf, st->tag_len);
+                    sb_append_n(&st->batch_buf, st->tag_buf, st->tag_len);
                     st->tag_len = 0;
                 }
             }
         }
     }
-    if (rc == 0 && batch.len > 0) {
-        rc = nc_emit_delta(st, st->in_think, batch.data, batch.len);
+    if (rc == 0 && st->batch_buf.len > 0) {
+        rc = nc_emit_delta(st, st->in_think, st->batch_buf.data, st->batch_buf.len);
     }
-    sb_free(&batch);
     return rc;
 }
 
-static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
+static void nc_writer_signal_abort(nc_stream_state_t *st)
+{
+    st->write_err = 1;
+    pthread_mutex_lock(&st->mu);
+    atomic_store_explicit(&st->aborted, 1, memory_order_release);
+    pthread_cond_signal(&st->cv_not_full);
+    pthread_mutex_unlock(&st->mu);
+}
+
+static void *nc_writer_thread(void *arg)
+{
+    nc_stream_state_t *st = (nc_stream_state_t *)arg;
+    char piece[256];
+    uint64_t t = 0;
+    double last_poll_wall = nc_mono_sec();
+
+    for (;;) {
+        uint64_t h = atomic_load_explicit(&st->head, memory_order_acquire);
+        if (h > t) {
+            while (t < h) {
+                nc_tok_item_t item = st->ring[t & NC_RING_MASK];
+                t++;
+                size_t bl = nc_engine_detokenize(st->eng, item.token_id, piece, sizeof(piece));
+                if (nc_process_token(st, item.token_id, piece, bl, item.elapsed_sec) != 0) {
+                    nc_writer_signal_abort(st);
+                    return NULL;
+                }
+                if (st->out_buf.len >= 32768) {
+                    if (nc_flush_out(st) != 0) {
+                        nc_writer_signal_abort(st);
+                        return NULL;
+                    }
+                }
+            }
+            atomic_store_explicit(&st->tail, t, memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
+            if (atomic_load_explicit(&st->producer_waiting, memory_order_relaxed)) {
+                pthread_mutex_lock(&st->mu);
+                pthread_cond_signal(&st->cv_not_full);
+                pthread_mutex_unlock(&st->mu);
+            }
+            if (st->out_buf.len > 0) {
+                if (nc_flush_out(st) != 0) {
+                    nc_writer_signal_abort(st);
+                    return NULL;
+                }
+            }
+            if (st->tc_state != NC_TC_NONE) {
+                double now_w = nc_mono_sec();
+                if (now_w - st->last_ka_wall >= 1.0) {
+                    if (nc_send_sse_bytes(st->fd, st->chunked, ": keepalive\n\n", 13) != 0) {
+                        nc_writer_signal_abort(st);
+                        return NULL;
+                    }
+                    st->last_ka_wall = now_w;
+                }
+            }
+            continue;
+        }
+
+        if (atomic_load_explicit(&st->done, memory_order_acquire)) {
+            break;
+        }
+
+        double now_w = nc_mono_sec();
+        if (now_w - last_poll_wall >= 0.05) {
+            last_poll_wall = now_w;
+            if (socket_peer_closed(st->fd)) {
+                nc_writer_signal_abort(st);
+                return NULL;
+            }
+        }
+        if (st->tc_state != NC_TC_NONE && now_w - st->last_ka_wall >= 1.0) {
+            if (nc_send_sse_bytes(st->fd, st->chunked, ": keepalive\n\n", 13) != 0) {
+                nc_writer_signal_abort(st);
+                return NULL;
+            }
+            st->last_ka_wall = now_w;
+        }
+
+        pthread_mutex_lock(&st->mu);
+        atomic_store_explicit(&st->writer_asleep, 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_explicit(&st->head, memory_order_acquire) == t &&
+            !atomic_load_explicit(&st->done, memory_order_acquire)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 150000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&st->cv_not_empty, &st->mu, &ts);
+        }
+        atomic_store_explicit(&st->writer_asleep, 0, memory_order_relaxed);
+        pthread_mutex_unlock(&st->mu);
+    }
+
+    if (!st->write_err) {
+        if (st->tc_state != NC_TC_NONE) {
+            nc_finish_tool_call(st);
+        }
+        nc_flush_text_pending(st);
+        if (st->out_buf.len > 0) {
+            nc_flush_out(st);
+        }
+    }
+    return NULL;
+}
+
+static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_len,
+                              int n_gen, double elapsed_sec, void *user_ctx)
+{
+    nc_stream_state_t *st = (nc_stream_state_t *)user_ctx;
+
+    if (!st->writer_started) {
+        if ((n_gen & 63) == 0 && socket_peer_closed(st->fd)) {
+            st->write_err = 1;
+            return 1;
+        }
+        if (st->tc_state != NC_TC_NONE && st->stream) {
+            double now_w = nc_mono_sec();
+            if (now_w - st->last_ka_wall >= 1.0) {
+                if (nc_send_sse_bytes(st->fd, st->chunked, ": keepalive\n\n", 13) != 0) {
+                    st->write_err = 1;
+                    return 1;
+                }
+                st->last_ka_wall = now_w;
+            }
+        }
+        return nc_process_token(st, token_id, piece, piece_len, elapsed_sec);
+    }
+
+    if (atomic_load_explicit(&st->aborted, memory_order_relaxed)) {
+        return 1;
+    }
+
+    uint64_t h = atomic_load_explicit(&st->head, memory_order_relaxed);
+    uint64_t t = atomic_load_explicit(&st->tail, memory_order_acquire);
+    if (h - t >= NC_RING_CAP) {
+        pthread_mutex_lock(&st->mu);
+        atomic_store_explicit(&st->producer_waiting, 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_seq_cst);
+        while ((h - atomic_load_explicit(&st->tail, memory_order_acquire)) >= NC_RING_CAP &&
+               !atomic_load_explicit(&st->aborted, memory_order_acquire)) {
+            pthread_cond_wait(&st->cv_not_full, &st->mu);
+        }
+        atomic_store_explicit(&st->producer_waiting, 0, memory_order_relaxed);
+        pthread_mutex_unlock(&st->mu);
+        if (atomic_load_explicit(&st->aborted, memory_order_acquire)) {
+            return 1;
+        }
+    }
+
+    nc_tok_item_t *slot = &st->ring[h & NC_RING_MASK];
+    slot->token_id = token_id;
+    slot->n_gen = n_gen;
+    slot->elapsed_sec = elapsed_sec;
+    atomic_store_explicit(&st->head, h + 1, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&st->writer_asleep, memory_order_relaxed)) {
+        pthread_mutex_lock(&st->mu);
+        pthread_cond_signal(&st->cv_not_empty);
+        pthread_mutex_unlock(&st->mu);
+    }
+    return 0;
+}
+
+static int nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body, int keep_alive)
 {
     chat_req_t req;
     if (parse_chat_req(body, &req) != 0) {
         const char *err = "{\"error\":{\"message\":\"Invalid JSON request body\"}}";
-        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        int wr = nc_send_http_resp(fd, keep_alive, 400, "Bad Request", "application/json", err, strlen(err));
         chat_req_free(&req);
-        return;
+        return wr;
     }
 
     nc_gen_params_t gp = {0};
@@ -3274,55 +3540,116 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
     int32_t *prompt_ids = malloc((size_t)max_ctx * sizeof(int32_t));
     if (!prompt_ids) {
         const char *err = "{\"error\":{\"message\":\"Out of memory\"}}";
-        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+        int wr = nc_send_http_resp(fd, keep_alive, 500, "Internal Server Error", "application/json", err, strlen(err));
         chat_req_free(&req);
-        return;
+        return wr;
     }
     size_t n_prompt = tokenize_nemochonk_prompt(srv->eng, &req, prompt_ids, max_ctx);
     if (n_prompt == 0 || n_prompt + 4 >= max_ctx) {
         free(prompt_ids);
         const char *err = "{\"error\":{\"message\":\"Prompt exceeds context window or is empty\"}}";
-        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        int wr = nc_send_http_resp(fd, keep_alive, 400, "Bad Request", "application/json", err, strlen(err));
         chat_req_free(&req);
-        return;
+        return wr;
     }
 
     nc_stream_state_t st;
     memset(&st, 0, sizeof(st));
+    st.eng = srv->eng;
     st.fd = fd;
     st.stream = req.stream;
+    st.chunked = (req.stream && keep_alive) ? 1 : 0;
     st.has_tools = (req.n_tools > 0);
     st.created = (long)time(NULL);
+    st.last_ka_wall = nc_mono_sec();
     snprintf(st.req_id, sizeof(st.req_id), "chatcmpl-%lx",
              (unsigned long)st.created ^ (unsigned long)(uintptr_t)&st);
     snprintf(st.model, sizeof(st.model), "%s", "nemochonk-nano");
-    sb_init(&st.acc_think, 512);
-    sb_init(&st.acc_content, 2048);
+    st.sse_prefix_len = nc_clamp_snprintf(snprintf(st.sse_prefix, sizeof(st.sse_prefix),
+        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"delta\":{",
+        st.req_id, st.created, st.model), sizeof(st.sse_prefix));
+    sb_init(&st.batch_buf, 256);
     sb_init(&st.tc_name, 64);
     sb_init(&st.tc_id, 32);
     sb_init(&st.tc_args, 256);
-    sb_init(&st.acc_tool_calls_json, 256);
+    if (req.stream) {
+        sb_init(&st.out_buf, 8192);
+    } else {
+        sb_init(&st.acc_think, 512);
+        sb_init(&st.acc_content, 2048);
+        sb_init(&st.acc_tool_calls_json, 256);
+    }
 
     if (req.stream) {
-        const char *sse_hdr =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/event-stream; charset=utf-8\r\n"
-            "Cache-Control: no-cache\r\n"
-            "X-Accel-Buffering: no\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "Connection: close\r\n\r\n";
-        send_all(fd, sse_hdr, strlen(sse_hdr));
+        const char *sse_hdr = st.chunked
+            ? "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream; charset=utf-8\r\n"
+              "Cache-Control: no-cache\r\n"
+              "X-Accel-Buffering: no\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Transfer-Encoding: chunked\r\n"
+              "Connection: keep-alive\r\n\r\n"
+            : "HTTP/1.1 200 OK\r\n"
+              "Content-Type: text/event-stream; charset=utf-8\r\n"
+              "Cache-Control: no-cache\r\n"
+              "X-Accel-Buffering: no\r\n"
+              "Access-Control-Allow-Origin: *\r\n"
+              "Connection: close\r\n\r\n";
+        if (send_all(fd, sse_hdr, strlen(sse_hdr)) != 0) {
+            st.write_err = 1;
+        }
+        if (!st.write_err) {
+            st.ring = malloc(NC_RING_CAP * sizeof(nc_tok_item_t));
+            if (st.ring) {
+                atomic_init(&st.head, 0);
+                atomic_init(&st.tail, 0);
+                atomic_init(&st.done, 0);
+                atomic_init(&st.aborted, 0);
+                atomic_init(&st.writer_asleep, 0);
+                atomic_init(&st.producer_waiting, 0);
+                pthread_mutex_init(&st.mu, NULL);
+                pthread_cond_init(&st.cv_not_empty, NULL);
+                pthread_cond_init(&st.cv_not_full, NULL);
+                if (pthread_create(&st.writer_th, NULL, nc_writer_thread, &st) == 0) {
+                    st.writer_started = 1;
+                } else {
+                    pthread_cond_destroy(&st.cv_not_full);
+                    pthread_cond_destroy(&st.cv_not_empty);
+                    pthread_mutex_destroy(&st.mu);
+                    free(st.ring);
+                    st.ring = NULL;
+                }
+            }
+        }
     }
 
     nc_gen_stats_t gs = {0};
-    int rc = nc_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, nc_stream_token_cb, &st, &gs);
+    int rc = 0;
+    if (!st.write_err) {
+        rc = nc_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, nc_stream_token_cb, &st, &gs);
+    }
     free(prompt_ids);
 
-    if (!st.write_err) {
+    if (st.writer_started) {
+        pthread_mutex_lock(&st.mu);
+        atomic_store_explicit(&st.done, 1, memory_order_release);
+        pthread_cond_signal(&st.cv_not_empty);
+        pthread_mutex_unlock(&st.mu);
+        pthread_join(st.writer_th, NULL);
+        pthread_cond_destroy(&st.cv_not_full);
+        pthread_cond_destroy(&st.cv_not_empty);
+        pthread_mutex_destroy(&st.mu);
+        free(st.ring);
+        st.ring = NULL;
+    } else if (!st.write_err) {
         if (st.tc_state != NC_TC_NONE) {
             nc_finish_tool_call(&st);
         }
         nc_flush_text_pending(&st);
+        if (st.stream && !st.write_err) {
+            nc_flush_out(&st);
+        }
     }
 
     pthread_mutex_lock(&srv->stats_mu);
@@ -3345,10 +3672,12 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
 
     if (rc != 0 && !req.stream) {
         const char *err = "{\"error\":{\"message\":\"Inference engine error\"}}";
-        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+        if (nc_send_http_resp(fd, keep_alive, 500, "Internal Server Error", "application/json", err, strlen(err)) != 0) {
+            st.write_err = 1;
+        }
     } else if (req.stream && !st.write_err) {
         char tail[768];
-        snprintf(tail, sizeof(tail),
+        size_t tlen = nc_clamp_snprintf(snprintf(tail, sizeof(tail),
             "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
             "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
             "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
@@ -3360,8 +3689,21 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
             gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
             gs.cached_tokens,
             gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens,
-            gs.prefill_tps, gs.decode_tps, gs.accept_rate);
-        send_all(fd, tail, strlen(tail));
+            gs.prefill_tps, gs.decode_tps, gs.accept_rate), sizeof(tail));
+        if (st.chunked) {
+            char chdr[32];
+            size_t hl = nc_clamp_snprintf(snprintf(chdr, sizeof(chdr), "%zx\r\n", tlen), sizeof(chdr));
+            struct iovec iov[3];
+            iov[0].iov_base = chdr;
+            iov[0].iov_len = hl;
+            iov[1].iov_base = tail;
+            iov[1].iov_len = tlen;
+            iov[2].iov_base = (void *)"\r\n0\r\n\r\n";
+            iov[2].iov_len = 7;
+            if (writev_all(fd, iov, 3) != 0) st.write_err = 1;
+        } else {
+            if (send_all(fd, tail, tlen) != 0) st.write_err = 1;
+        }
     } else if (!req.stream) {
         sbuf_t resp;
         sb_init(&resp, st.acc_content.len + st.acc_think.len + st.acc_tool_calls_json.len + 1024);
@@ -3397,10 +3739,15 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
             gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens,
             gs.prefill_tps, gs.decode_tps, gs.accept_rate);
         sb_append(&resp, t);
-        send_http_resp(fd, 200, "OK", "application/json", resp.data, resp.len);
+        if (nc_send_http_resp(fd, keep_alive, 200, "OK", "application/json", resp.data, resp.len) != 0) {
+            st.write_err = 1;
+        }
         sb_free(&resp);
     }
 
+    int ret = st.write_err ? -1 : 0;
+    sb_free(&st.out_buf);
+    sb_free(&st.batch_buf);
     sb_free(&st.acc_think);
     sb_free(&st.acc_content);
     sb_free(&st.tc_name);
@@ -3408,12 +3755,23 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
     sb_free(&st.tc_args);
     sb_free(&st.acc_tool_calls_json);
     chat_req_free(&req);
+    return ret;
 }
 
 typedef struct {
     nc_srv_ctx_t *srv;
     int           fd;
 } nc_conn_arg_t;
+
+static int nc_hdr_contains_ci(const char *start, const char *end, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || (size_t)(end - start) < nlen) return 0;
+    for (const char *p = start; p + nlen <= end; p++) {
+        if (strncasecmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
 
 static void *nc_conn_thread(void *arg)
 {
@@ -3424,117 +3782,165 @@ static void *nc_conn_thread(void *arg)
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
     size_t cap = 65536, len = 0;
     char *buf = malloc(cap);
     if (!buf) { close(fd); return NULL; }
+    buf[0] = '\0';
 
-    char *hdr_end = NULL;
-    while (!hdr_end) {
-        if (len + 4096 >= cap) {
-            if (cap >= 1024 * 1024) break;
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) break;
-            buf = nb;
+    for (;;) {
+        char *hdr_end = len > 0 ? strstr(buf, "\r\n\r\n") : NULL;
+        while (!hdr_end) {
+            if (len == 0) {
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr;
+                do {
+                    pr = poll(&pfd, 1, 60000);
+                } while (pr < 0 && errno == EINTR);
+                if (pr <= 0) goto conn_done;
+            }
+            if (len + 4096 >= cap) {
+                if (cap >= 1024 * 1024) goto conn_done;
+                cap *= 2;
+                char *nb = realloc(buf, cap);
+                if (!nb) goto conn_done;
+                buf = nb;
+            }
+            ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                goto conn_done;
+            }
+            if (n == 0) goto conn_done;
+            len += (size_t)n;
+            buf[len] = '\0';
+            hdr_end = strstr(buf, "\r\n\r\n");
         }
-        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
-        if (n <= 0) break;
-        len += (size_t)n;
-        buf[len] = '\0';
-        hdr_end = strstr(buf, "\r\n\r\n");
-    }
-    if (!hdr_end) { free(buf); close(fd); return NULL; }
 
-    size_t hdr_len = (size_t)(hdr_end - buf) + 4;
-    size_t content_len = 0;
-    const char *cl = buf;
-    while (cl < hdr_end) {
-        if (strncasecmp(cl, "Content-Length:", 15) == 0) {
-            content_len = (size_t)strtoull(cl + 15, NULL, 10);
-            break;
+        size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+        size_t content_len = 0;
+        int has_conn_close = 0;
+        int has_conn_ka = 0;
+        int expect_100 = 0;
+        const char *cl = buf;
+        while (cl < hdr_end) {
+            const char *nl = memchr(cl, '\n', (size_t)(hdr_end - cl));
+            const char *line_end = nl ? nl : hdr_end;
+            if (strncasecmp(cl, "Content-Length:", 15) == 0) {
+                content_len = (size_t)strtoull(cl + 15, NULL, 10);
+            } else if (strncasecmp(cl, "Connection:", 11) == 0) {
+                if (nc_hdr_contains_ci(cl + 11, line_end, "close")) has_conn_close = 1;
+                if (nc_hdr_contains_ci(cl + 11, line_end, "keep-alive")) has_conn_ka = 1;
+            } else if (strncasecmp(cl, "Expect:", 7) == 0) {
+                if (nc_hdr_contains_ci(cl + 7, line_end, "100-continue")) expect_100 = 1;
+            }
+            if (!nl) break;
+            cl = nl + 1;
         }
-        const char *nl = strchr(cl, '\n');
-        if (!nl) break;
-        cl = nl + 1;
-    }
-    if (content_len > 16 * 1024 * 1024) {
-        const char *e = "{\"error\":\"Payload too large\"}";
-        send_http_resp(fd, 413, "Payload Too Large", "application/json", e, strlen(e));
-        free(buf); close(fd); return NULL;
+        if (content_len > 16 * 1024 * 1024) {
+            const char *e = "{\"error\":\"Payload too large\"}";
+            nc_send_http_resp(fd, 0, 413, "Payload Too Large", "application/json", e, strlen(e));
+            goto conn_done;
+        }
+
+        if (expect_100) {
+            const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
+            if (send_all(fd, c100, strlen(c100)) != 0) goto conn_done;
+        }
+
+        size_t total_need = hdr_len + content_len;
+        if (total_need + 1 > cap) {
+            char *nb = realloc(buf, total_need + 1);
+            if (!nb) goto conn_done;
+            buf = nb; cap = total_need + 1;
+        }
+        while (len < total_need) {
+            ssize_t n = recv(fd, buf + len, total_need - len, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                goto conn_done;
+            }
+            if (n == 0) goto conn_done;
+            len += (size_t)n;
+        }
+        char saved_ch = buf[total_need];
+        buf[total_need] = '\0';
+
+        char method[16] = {0}, path[256] = {0}, proto[16] = {0};
+        sscanf(buf, "%15s %255s %15s", method, path, proto);
+        char *qmark = strchr(path, '?');
+        if (qmark) *qmark = '\0';
+        int is_http11 = (strcmp(proto, "HTTP/1.1") == 0);
+        int keep_alive = is_http11 ? !has_conn_close : has_conn_ka;
+
+        int io_rc = 0;
+        if (strcmp(method, "OPTIONS") == 0) {
+            io_rc = nc_send_http_resp(fd, keep_alive, 204, "No Content", "text/plain", "", 0);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+            char out[512];
+            size_t ol = nc_clamp_snprintf(snprintf(out, sizeof(out),
+                "{\"status\":\"ok\",\"engine\":\"mlx-asm\",\"model\":\"nemochonk-nano\","
+                "\"quant\":\"%s\",\"mtp\":%s,\"n_draft\":%d,"
+                "\"max_ctx\":%u,\"device\":\"%s\"}",
+                nc_engine_quant_name(srv->eng),
+                nc_engine_use_mtp(srv->eng) ? "true" : "false",
+                nc_engine_n_draft(srv->eng),
+                nc_engine_max_ctx(srv->eng),
+                nc_engine_device_name(srv->eng)), sizeof(out));
+            io_rc = nc_send_http_resp(fd, keep_alive, 200, "OK", "application/json", out, ol);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+            char out[512];
+            size_t ol = nc_clamp_snprintf(snprintf(out, sizeof(out),
+                "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-nano\",\"object\":\"model\","
+                "\"owned_by\":\"mlx-asm\",\"meta\":{\"n_ctx\":%u,\"quant\":\"%s\",\"mtp_draft\":%d}}]}",
+                nc_engine_max_ctx(srv->eng),
+                nc_engine_quant_name(srv->eng),
+                nc_engine_n_draft(srv->eng)), sizeof(out));
+            io_rc = nc_send_http_resp(fd, keep_alive, 200, "OK", "application/json", out, ol);
+        } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
+            char out[512];
+            pthread_mutex_lock(&srv->stats_mu);
+            size_t ol = nc_clamp_snprintf(snprintf(out, sizeof(out),
+                "mlxasm_requests_total %llu\n"
+                "mlxasm_prompt_tokens_total %llu\n"
+                "mlxasm_cached_tokens_total %llu\n"
+                "mlxasm_generated_tokens_total %llu\n"
+                "mlxasm_last_prefill_tps %.2f\n"
+                "mlxasm_last_decode_tps %.2f\n",
+                (unsigned long long)srv->req_count,
+                (unsigned long long)srv->total_prompt_toks,
+                (unsigned long long)srv->total_cached_toks,
+                (unsigned long long)srv->total_gen_toks,
+                srv->last_prefill_tps, srv->last_decode_tps), sizeof(out));
+            pthread_mutex_unlock(&srv->stats_mu);
+            io_rc = nc_send_http_resp(fd, keep_alive, 200, "OK", "text/plain; charset=utf-8", out, ol);
+        } else if (strcmp(method, "POST") == 0 &&
+                   (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
+            io_rc = nc_handle_generation(srv, fd, buf + hdr_len, keep_alive);
+        } else {
+            const char *nf = "{\"error\":\"Not Found\"}";
+            io_rc = nc_send_http_resp(fd, keep_alive, 404, "Not Found", "application/json", nf, strlen(nf));
+        }
+
+        buf[total_need] = saved_ch;
+        if (!keep_alive || io_rc != 0) break;
+        if (len > total_need) {
+            memmove(buf, buf + total_need, len - total_need);
+            len -= total_need;
+            buf[len] = '\0';
+        } else {
+            len = 0;
+            buf[0] = '\0';
+        }
     }
 
-    if (strstr(buf, "100-continue") && strstr(buf, "100-continue") < hdr_end) {
-        const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
-        send_all(fd, c100, strlen(c100));
-    }
-
-    size_t total_need = hdr_len + content_len;
-    if (total_need + 1 > cap) {
-        char *nb = realloc(buf, total_need + 1);
-        if (!nb) { free(buf); close(fd); return NULL; }
-        buf = nb; cap = total_need + 1;
-    }
-    while (len < total_need) {
-        ssize_t n = recv(fd, buf + len, total_need - len, 0);
-        if (n <= 0) break;
-        len += (size_t)n;
-    }
-    buf[len] = '\0';
-
-    char method[16] = {0}, path[256] = {0};
-    sscanf(buf, "%15s %255s", method, path);
-    char *qmark = strchr(path, '?');
-    if (qmark) *qmark = '\0';
-
-    if (strcmp(method, "OPTIONS") == 0) {
-        send_http_resp(fd, 204, "No Content", "text/plain", "", 0);
-    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
-        char out[512];
-        snprintf(out, sizeof(out),
-            "{\"status\":\"ok\",\"engine\":\"mlx-asm\",\"model\":\"nemochonk-nano\","
-            "\"quant\":\"%s\",\"mtp\":%s,\"n_draft\":%d,"
-            "\"max_ctx\":%u,\"device\":\"%s\"}",
-            nc_engine_quant_name(srv->eng),
-            nc_engine_use_mtp(srv->eng) ? "true" : "false",
-            nc_engine_n_draft(srv->eng),
-            nc_engine_max_ctx(srv->eng),
-            nc_engine_device_name(srv->eng));
-        send_http_resp(fd, 200, "OK", "application/json", out, strlen(out));
-    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
-        char out[512];
-        snprintf(out, sizeof(out),
-            "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-nano\",\"object\":\"model\","
-            "\"owned_by\":\"mlx-asm\",\"meta\":{\"n_ctx\":%u,\"quant\":\"%s\",\"mtp_draft\":%d}}]}",
-            nc_engine_max_ctx(srv->eng),
-            nc_engine_quant_name(srv->eng),
-            nc_engine_n_draft(srv->eng));
-        send_http_resp(fd, 200, "OK", "application/json", out, strlen(out));
-    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
-        char out[512];
-        pthread_mutex_lock(&srv->stats_mu);
-        snprintf(out, sizeof(out),
-            "mlxasm_requests_total %llu\n"
-            "mlxasm_prompt_tokens_total %llu\n"
-            "mlxasm_cached_tokens_total %llu\n"
-            "mlxasm_generated_tokens_total %llu\n"
-            "mlxasm_last_prefill_tps %.2f\n"
-            "mlxasm_last_decode_tps %.2f\n",
-            (unsigned long long)srv->req_count,
-            (unsigned long long)srv->total_prompt_toks,
-            (unsigned long long)srv->total_cached_toks,
-            (unsigned long long)srv->total_gen_toks,
-            srv->last_prefill_tps, srv->last_decode_tps);
-        pthread_mutex_unlock(&srv->stats_mu);
-        send_http_resp(fd, 200, "OK", "text/plain; charset=utf-8", out, strlen(out));
-    } else if (strcmp(method, "POST") == 0 &&
-               (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
-        nc_handle_generation(srv, fd, buf + hdr_len);
-    } else {
-        const char *nf = "{\"error\":\"Not Found\"}";
-        send_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
-    }
-
+conn_done:
     free(buf);
     close(fd);
     return NULL;
@@ -3569,7 +3975,7 @@ int mlxasm_serve_nemochonk(const char *model_dir, const char *shader_path,
         perror("bind");
         close(sfd); nc_engine_destroy(eng); return -1;
     }
-    if (listen(sfd, 64) != 0) {
+    if (listen(sfd, 128) != 0) {
         perror("listen");
         close(sfd); nc_engine_destroy(eng); return -1;
     }
