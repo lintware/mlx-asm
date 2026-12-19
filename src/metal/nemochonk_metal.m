@@ -596,7 +596,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
                    uint32_t max_ctx, int n_draft)
 {
     c->max_ctx = max_ctx < 2048 ? 2048 : max_ctx;
-    c->pf_chunk = 512;
+    c->pf_chunk = 1024;
     c->page_size = (size_t)getpagesize();
     c->cb_splits = 1;
     const char *pf_env = getenv("MLXASM_PF_CHUNK");
@@ -860,7 +860,18 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
         if (nc_load_layer_experts_prefix(c, ml, "mtp_layers.0") != 0) return -1;
     }
 
-    size_t C = c->pf_chunk;
+    nc_reset_states(c);
+    const char *qname = c->qmode == NC_Q_BF16 ? "BF16+MXFP4" : (c->qmode == NC_Q_Q8 ? "Q8+MXFP4" : "Q4A+MXFP4");
+    fprintf(stderr, "Loaded NemoChonk-Nano-95B on %s [%s%s] (%u shards, %u tensors, small=%.1fMB, %.2fs)\n",
+            c->dev.name.UTF8String, qname, c->use_mtp ? "+MTP3" : "", c->st.n_shards, c->st.n_tensors,
+            (double)c->small_pos / 1e6, nc_now() - t0);
+    return 0;
+}
+
+static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
+{
+    if (C < 64) C = 64;
+    if (C > c->pf_chunk) C = c->pf_chunk;
     c->b_streams = [c->dev newBufferWithLength:C * 3 * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
     c->b_h_final = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
     if (c->use_mtp) {
@@ -903,13 +914,6 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->b_part_v = [c->dev newBufferWithLength:4 * 256 * sizeof(float) options:MTLResourceStorageModeShared];
     c->b_part_i = [c->dev newBufferWithLength:4 * 256 * sizeof(int32_t) options:MTLResourceStorageModeShared];
     c->b_argmax_out = [c->dev newBufferWithLength:4 * sizeof(int32_t) options:MTLResourceStorageModeShared];
-
-    nc_reset_states(c);
-    const char *qname = c->qmode == NC_Q_BF16 ? "BF16+MXFP4" : (c->qmode == NC_Q_Q8 ? "Q8+MXFP4" : "Q4A+MXFP4");
-    fprintf(stderr, "Loaded NemoChonk-Nano-95B on %s [%s%s] (%u shards, %u tensors, small=%.1fMB, %.2fs)\n",
-            c->dev.name.UTF8String, qname, c->use_mtp ? "+MTP3" : "", c->st.n_shards, c->st.n_tensors,
-            (double)c->small_pos / 1e6, nc_now() - t0);
-    return 0;
 }
 
 static void nc_fill_embed_cpu(nc_ctx_t *c, const int32_t *ids, uint32_t T)
@@ -1791,6 +1795,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
             free(fmt);
         }
         fprintf(stderr, "Prompt tokens: %zu | Max new: %d\n", n_prompt, max_new);
+        nc_alloc_scratch(&c, n_prompt);
 
         if (c.profile) {
             nc_reset_states(&c);
