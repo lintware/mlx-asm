@@ -10,6 +10,11 @@
 #include "nemochonk.h"
 #include "safetensors.h"
 #include "tekken.h"
+#include "gguf.h"
+
+#define NC_DF_MAX_LAYERS 8
+#define NC_DF_MAX_DRAFT 15
+#define NC_DF_N_TAPS 5
 
 #define NC_DIM 3072
 #define NC_NLAYERS 72
@@ -94,6 +99,34 @@ typedef struct {
 } nc_layer_t;
 
 typedef struct {
+    uint64_t off;
+    uint32_t ggml_type;
+    uint32_t ne0;
+    uint32_t ne1;
+    int valid;
+} nc_df_tensor_t;
+
+typedef struct {
+    nc_df_tensor_t attn_norm;
+    nc_df_tensor_t attn_conv_proj;
+    nc_df_tensor_t attn_conv_base;
+    nc_df_tensor_t attn_q;
+    nc_df_tensor_t attn_k;
+    nc_df_tensor_t attn_v;
+    nc_df_tensor_t attn_q_norm;
+    nc_df_tensor_t attn_k_norm;
+    nc_df_tensor_t attn_output;
+    nc_df_tensor_t ffn_norm;
+    nc_df_tensor_t ffn_conv_proj;
+    nc_df_tensor_t ffn_conv_base;
+    nc_df_tensor_t ffn_gate;
+    nc_df_tensor_t ffn_up;
+    nc_df_tensor_t ffn_down;
+    id<MTLBuffer> k_cache;
+    id<MTLBuffer> v_cache;
+} nc_df_layer_t;
+
+typedef struct {
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
     id<MTLLibrary> lib;
@@ -146,6 +179,15 @@ typedef struct {
     id<MTLComputePipelineState> p_add_rms_norm;
     id<MTLComputePipelineState> p_add2_rms_norm;
     id<MTLComputePipelineState> p_copy_buf;
+    id<MTLComputePipelineState> p_df_tap_hidden;
+    id<MTLComputePipelineState> p_df_matvec;
+    id<MTLComputePipelineState> p_df_rms_norm;
+    id<MTLComputePipelineState> p_df_add_rms_norm;
+    id<MTLComputePipelineState> p_df_conv;
+    id<MTLComputePipelineState> p_df_qk_rope_norm;
+    id<MTLComputePipelineState> p_df_kv_inject;
+    id<MTLComputePipelineState> p_df_gqa;
+    id<MTLComputePipelineState> p_df_swiglu;
 
     st_model_t st;
     tekken_t tk;
@@ -155,9 +197,30 @@ typedef struct {
     int cb_splits;
     size_t page_size;
     int use_mtp;
+    int use_dflash;
     int n_draft;
+    int spec_slots;
     int gdp_layers[32];
     int n_gdp;
+
+    gguf_file_t df_gguf;
+    id<MTLBuffer> df_buf;
+    uint32_t df_n_layers;
+    uint32_t df_dim;
+    uint32_t df_n_q_heads;
+    uint32_t df_n_kv_heads;
+    uint32_t df_head_dim;
+    uint32_t df_ffn_dim;
+    uint32_t df_conv_dim;
+    int df_has_conv;
+    float df_rope_theta;
+    float df_rms_eps;
+    int32_t df_mask_id;
+    int df_target_layers[NC_DF_N_TAPS];
+    nc_df_tensor_t df_fc;
+    nc_df_tensor_t df_enc_norm;
+    nc_df_tensor_t df_out_norm;
+    nc_df_layer_t df_layers[NC_DF_MAX_LAYERS];
 
     const st_tensor_t *tok_emb_t;
     id<MTLBuffer> b_small;
@@ -211,6 +274,21 @@ typedef struct {
     id<MTLBuffer> b_part_v;
     id<MTLBuffer> b_part_i;
     id<MTLBuffer> b_argmax_out;
+    id<MTLBuffer> b_df_feats;
+    id<MTLBuffer> b_df_fc;
+    id<MTLBuffer> b_df_fc_norm;
+    id<MTLBuffer> b_df_h;
+    id<MTLBuffer> b_df_norm;
+    id<MTLBuffer> b_df_dyn;
+    id<MTLBuffer> b_df_conv;
+    id<MTLBuffer> b_df_q;
+    id<MTLBuffer> b_df_k;
+    id<MTLBuffer> b_df_v;
+    id<MTLBuffer> b_df_attn;
+    id<MTLBuffer> b_df_o;
+    id<MTLBuffer> b_df_ffn_g;
+    id<MTLBuffer> b_df_ffn_u;
+    id<MTLBuffer> b_df_ffn_act;
 
     int debug;
     int profile;
@@ -594,8 +672,106 @@ static int nc_load_layer_experts_prefix(nc_ctx_t *c, nc_layer_t *ly, const char 
     return 0;
 }
 
+static nc_df_tensor_t nc_df_bind_tensor(const gguf_file_t *g, const char *name, int required)
+{
+    nc_df_tensor_t t = {0};
+    const gguf_tensor_t *gt = gguf_find_tensor(g, name);
+    if (!gt) {
+        if (required) fprintf(stderr, "nemochonk: dflash2 missing tensor %s\n", name);
+        return t;
+    }
+    t.off = (uint64_t)g->data_offset + gt->offset;
+    t.ggml_type = gt->ggml_type;
+    t.ne0 = (uint32_t)gt->dims[0];
+    t.ne1 = (gt->ndims > 1) ? (uint32_t)gt->dims[1] : 1u;
+    t.valid = 1;
+    return t;
+}
+
+static int nc_df_load(nc_ctx_t *c, const char *draft_path, int n_draft)
+{
+    if (gguf_open(&c->df_gguf, draft_path) != 0) {
+        fprintf(stderr, "nemochonk: failed to open dflash2 gguf %s\n", draft_path);
+        return -1;
+    }
+    size_t pg = c->page_size;
+    size_t aligned_sz = ((c->df_gguf.mmap_size + pg - 1) / pg) * pg;
+    c->df_buf = [c->dev newBufferWithBytesNoCopy:c->df_gguf.mmap_base
+                                          length:aligned_sz
+                                         options:MTLResourceStorageModeShared
+                                     deallocator:nil];
+    if (!c->df_buf) {
+        fprintf(stderr, "nemochonk: failed to wrap dflash2 gguf in Metal buffer\n");
+        gguf_close(&c->df_gguf);
+        return -1;
+    }
+    c->df_fc = nc_df_bind_tensor(&c->df_gguf, "fc.weight", 1);
+    c->df_enc_norm = nc_df_bind_tensor(&c->df_gguf, "enc.output_norm.weight", 1);
+    c->df_out_norm = nc_df_bind_tensor(&c->df_gguf, "output_norm.weight", 1);
+    if (!c->df_fc.valid || !c->df_enc_norm.valid || !c->df_out_norm.valid) {
+        gguf_close(&c->df_gguf);
+        return -1;
+    }
+    uint32_t nl = c->df_gguf.n_layers ? c->df_gguf.n_layers : 5u;
+    if (nl > NC_DF_MAX_LAYERS) nl = NC_DF_MAX_LAYERS;
+    c->df_n_layers = nl;
+    c->df_dim = c->df_out_norm.ne0 ? c->df_out_norm.ne0 : NC_DIM;
+    c->df_rope_theta = c->df_gguf.rope_theta > 0.0f ? c->df_gguf.rope_theta : 1000000.0f;
+    c->df_rms_eps = c->df_gguf.rms_eps > 0.0f ? c->df_gguf.rms_eps : 1e-6f;
+    c->df_target_layers[0] = 30;
+    c->df_target_layers[1] = 39;
+    c->df_target_layers[2] = 48;
+    c->df_target_layers[3] = 57;
+    c->df_target_layers[4] = 64;
+    c->df_mask_id = 0;
+    const char *mask_env = getenv("MLXASM_DF_MASK_ID");
+    if (mask_env && atoi(mask_env) >= 0) c->df_mask_id = atoi(mask_env);
+
+    char nm[128];
+    for (uint32_t il = 0; il < nl; il++) {
+        nc_df_layer_t *D = &c->df_layers[il];
+        snprintf(nm, sizeof(nm), "blk.%u.attn_norm.weight", il);      D->attn_norm      = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_conv_proj.weight", il); D->attn_conv_proj = nc_df_bind_tensor(&c->df_gguf, nm, 0);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_conv_base", il);        D->attn_conv_base = nc_df_bind_tensor(&c->df_gguf, nm, 0);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", il);         D->attn_q         = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_k.weight", il);         D->attn_k         = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_v.weight", il);         D->attn_v         = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_q_norm.weight", il);    D->attn_q_norm    = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_k_norm.weight", il);    D->attn_k_norm    = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.attn_output.weight", il);    D->attn_output    = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_norm.weight", il);       D->ffn_norm       = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_conv_proj.weight", il);  D->ffn_conv_proj  = nc_df_bind_tensor(&c->df_gguf, nm, 0);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_conv_base", il);         D->ffn_conv_base  = nc_df_bind_tensor(&c->df_gguf, nm, 0);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_gate.weight", il);       D->ffn_gate       = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_up.weight", il);         D->ffn_up         = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_down.weight", il);       D->ffn_down       = nc_df_bind_tensor(&c->df_gguf, nm, 1);
+        if (!D->attn_norm.valid || !D->attn_q.valid || !D->attn_k.valid || !D->attn_v.valid ||
+            !D->attn_q_norm.valid || !D->attn_k_norm.valid || !D->attn_output.valid ||
+            !D->ffn_norm.valid || !D->ffn_gate.valid || !D->ffn_up.valid || !D->ffn_down.valid) {
+            gguf_close(&c->df_gguf);
+            return -1;
+        }
+    }
+    c->df_head_dim = c->df_layers[0].attn_q_norm.ne0;
+    c->df_n_q_heads = c->df_layers[0].attn_q.ne1 / c->df_head_dim;
+    c->df_n_kv_heads = c->df_layers[0].attn_k.ne1 / c->df_head_dim;
+    c->df_ffn_dim = c->df_layers[0].ffn_gate.ne1;
+    c->df_has_conv = (c->df_layers[0].attn_conv_proj.valid && c->df_layers[0].attn_conv_base.valid);
+    c->df_conv_dim = c->df_has_conv ? c->df_layers[0].attn_conv_proj.ne1 : 0u;
+    size_t kv_bytes = (size_t)c->max_ctx * c->df_n_kv_heads * c->df_head_dim * sizeof(uint16_t);
+    for (uint32_t il = 0; il < nl; il++) {
+        c->df_layers[il].k_cache = [c->dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+        c->df_layers[il].v_cache = [c->dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
+    }
+    c->use_dflash = 1;
+    c->n_draft = (n_draft > 0) ? n_draft : 7;
+    if (c->n_draft > NC_DF_MAX_DRAFT) c->n_draft = NC_DF_MAX_DRAFT;
+    c->spec_slots = NC_DF_MAX_DRAFT;
+    return 0;
+}
+
 static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
-                   uint32_t max_ctx, int n_draft)
+                   const char *draft_path, uint32_t max_ctx, int n_draft)
 {
     c->max_ctx = max_ctx < 2048 ? 2048 : max_ctx;
     c->pf_chunk = 1024;
@@ -698,6 +874,15 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_add_rms_norm = nc_make_pso(c, "nc_add_rms_norm");
     c->p_add2_rms_norm = nc_make_pso(c, "nc_add2_rms_norm");
     c->p_copy_buf = nc_make_pso(c, "nc_copy_buf");
+    c->p_df_tap_hidden = nc_make_pso(c, "nc_df_tap_hidden");
+    c->p_df_matvec = nc_make_pso(c, "nc_df_matvec");
+    c->p_df_rms_norm = nc_make_pso(c, "nc_df_rms_norm");
+    c->p_df_add_rms_norm = nc_make_pso(c, "nc_df_add_rms_norm");
+    c->p_df_conv = nc_make_pso(c, "nc_df_conv");
+    c->p_df_qk_rope_norm = nc_make_pso(c, "nc_df_qk_rope_norm");
+    c->p_df_kv_inject = nc_make_pso(c, "nc_df_kv_inject");
+    c->p_df_gqa = nc_make_pso(c, "nc_df_gqa");
+    c->p_df_swiglu = nc_make_pso(c, "nc_df_swiglu");
 
     c->b_small = [c->dev newBufferWithLength:(16 * 1024 * 1024)
                                      options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
@@ -825,10 +1010,17 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
         }
     }
 
-    c->n_draft = n_draft;
-    if (c->n_draft < 0) c->n_draft = 0;
-    if (c->n_draft > 3) c->n_draft = 3;
-    c->use_mtp = (c->n_draft > 0 && st_find(&c->st, "mtp_linear.weight") != NULL);
+    c->use_dflash = 0;
+    c->use_mtp = 0;
+    c->spec_slots = 3;
+    if (draft_path && draft_path[0]) {
+        if (nc_df_load(c, draft_path, n_draft) != 0) return -1;
+    } else {
+        c->n_draft = n_draft;
+        if (c->n_draft < 0) c->n_draft = 0;
+        if (c->n_draft > 3) c->n_draft = 3;
+        c->use_mtp = (c->n_draft > 0 && st_find(&c->st, "mtp_linear.weight") != NULL);
+    }
     if (c->use_mtp) {
         nc_qmode_t mtp_q = (c->qmode == NC_Q_BF16) ? NC_Q_BF16 : NC_Q_Q8;
         c->mtp_norm_e = nc_pack_small(c, "mtp_norm_e.weight");
@@ -864,8 +1056,9 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
 
     nc_reset_states(c);
     const char *qname = c->qmode == NC_Q_BF16 ? "BF16+MXFP4" : (c->qmode == NC_Q_Q8 ? "Q8+MXFP4" : "Q4A+MXFP4");
+    const char *sname = c->use_dflash ? "+DFlash2" : (c->use_mtp ? "+MTP3" : "");
     fprintf(stderr, "Loaded NemoChonk-Nano-95B on %s [%s%s] (%u shards, %u tensors, small=%.1fMB, %.2fs)\n",
-            c->dev.name.UTF8String, qname, c->use_mtp ? "+MTP3" : "", c->st.n_shards, c->st.n_tensors,
+            c->dev.name.UTF8String, qname, sname, c->st.n_shards, c->st.n_tensors,
             (double)c->small_pos / 1e6, nc_now() - t0);
     return 0;
 }
@@ -884,10 +1077,35 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
         c->b_mtp_res = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         c->b_mtp_h = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
         c->b_mtp_h_prev = [c->dev newBufferWithLength:NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
-        c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * 3 * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
+    }
+    if (c->use_mtp || c->use_dflash) {
+        size_t sl = (size_t)c->spec_slots;
+        c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * sl * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
                                          options:MTLResourceStorageModeShared];
-        c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * 3 * NC_GDP_QKV_C * 3 * sizeof(float)
+        c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * sl * NC_GDP_QKV_C * 3 * sizeof(float)
                                             options:MTLResourceStorageModeShared];
+    }
+    if (c->use_dflash) {
+        size_t df_b = NC_DF_MAX_DRAFT + 1;
+        size_t df_qdim = (size_t)c->df_n_q_heads * c->df_head_dim;
+        size_t df_kvdim = (size_t)c->df_n_kv_heads * c->df_head_dim;
+        c->b_df_feats = [c->dev newBufferWithLength:C * NC_DF_N_TAPS * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_fc = [c->dev newBufferWithLength:C * c->df_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_fc_norm = [c->dev newBufferWithLength:C * c->df_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_h = [c->dev newBufferWithLength:df_b * c->df_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_norm = [c->dev newBufferWithLength:df_b * c->df_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        if (c->df_has_conv) {
+            c->b_df_dyn = [c->dev newBufferWithLength:df_b * c->df_conv_dim * sizeof(float) options:MTLResourceStorageModeShared];
+            c->b_df_conv = [c->dev newBufferWithLength:df_b * c->df_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        }
+        c->b_df_q = [c->dev newBufferWithLength:df_b * df_qdim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_k = [c->dev newBufferWithLength:C * df_kvdim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_v = [c->dev newBufferWithLength:C * df_kvdim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_attn = [c->dev newBufferWithLength:df_b * df_qdim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_o = [c->dev newBufferWithLength:df_b * c->df_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_ffn_g = [c->dev newBufferWithLength:df_b * c->df_ffn_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_ffn_u = [c->dev newBufferWithLength:df_b * c->df_ffn_dim * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_df_ffn_act = [c->dev newBufferWithLength:df_b * c->df_ffn_dim * sizeof(float) options:MTLResourceStorageModeShared];
     }
     c->b_norm_a = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
     c->b_norm_b = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:MTLResourceStorageModeShared];
@@ -914,10 +1132,11 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
     c->b_lat_norm = [c->dev newBufferWithLength:C * NC_MOE_LAT * sizeof(float) options:MTLResourceStorageModeShared];
     c->b_moe_hid = [c->dev newBufferWithLength:C * NC_MOE_K * NC_MOE_HID * sizeof(uint16_t) options:MTLResourceStorageModeShared];
     c->b_pair_out = [c->dev newBufferWithLength:C * NC_MOE_K * NC_MOE_LAT * sizeof(float) options:MTLResourceStorageModeShared];
-    c->b_logits = [c->dev newBufferWithLength:4 * NC_VOCAB * sizeof(float) options:MTLResourceStorageModeShared];
-    c->b_part_v = [c->dev newBufferWithLength:4 * 256 * sizeof(float) options:MTLResourceStorageModeShared];
-    c->b_part_i = [c->dev newBufferWithLength:4 * 256 * sizeof(int32_t) options:MTLResourceStorageModeShared];
-    c->b_argmax_out = [c->dev newBufferWithLength:4 * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    size_t max_lm = c->use_dflash ? (NC_DF_MAX_DRAFT + 1) : 4;
+    c->b_logits = [c->dev newBufferWithLength:max_lm * NC_VOCAB * sizeof(float) options:MTLResourceStorageModeShared];
+    c->b_part_v = [c->dev newBufferWithLength:max_lm * 256 * sizeof(float) options:MTLResourceStorageModeShared];
+    c->b_part_i = [c->dev newBufferWithLength:max_lm * 256 * sizeof(int32_t) options:MTLResourceStorageModeShared];
+    c->b_argmax_out = [c->dev newBufferWithLength:max_lm * sizeof(int32_t) options:MTLResourceStorageModeShared];
 }
 
 static void nc_fill_embed_cpu(nc_ctx_t *c, const int32_t *ids, uint32_t T)
@@ -1076,10 +1295,29 @@ static void nc_encode_moe(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, const n
     nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
 }
 
+static void nc_df_maybe_tap(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li, uint32_t T)
+{
+    if (!c->use_dflash) return;
+    for (int ti = 0; ti < NC_DF_N_TAPS; ti++) {
+        if (c->df_target_layers[ti] == li) {
+            uint32_t tcfg[4] = { NC_DIM, T, (uint32_t)ti, 0 };
+            [enc setComputePipelineState:c->p_df_tap_hidden];
+            [enc setBytes:tcfg length:sizeof(tcfg) atIndex:0];
+            [enc setBuffer:c->b_streams offset:0 atIndex:1];
+            [enc setBuffer:c->b_df_feats offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(NC_DIM, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+    }
+}
+
 static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li, uint32_t T, uint32_t pos0, int save_spec)
 {
     nc_layer_t *ly = &c->layers[li];
-    if (ly->kind == 'E') return;
+    if (ly->kind == 'E') {
+        nc_df_maybe_tap(c, enc, li, T);
+        return;
+    }
 
     if (ly->kind == '-') {
         uint32_t cfg[4] = { NC_DIM, T, 0, 0 };
@@ -1103,6 +1341,7 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
         [enc setBuffer:ly->ffn_w_logit.buf offset:ly->ffn_w_logit.off atIndex:4];
         [enc setBuffer:ly->ffn_ret_logit.buf offset:ly->ffn_ret_logit.off atIndex:5];
         [enc dispatchThreads:MTLSizeMake(NC_DIM, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        nc_df_maybe_tap(c, enc, li, T);
         return;
     }
 
@@ -1143,7 +1382,7 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
             [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
             [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
             [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
-            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * 3 * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
+            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * (size_t)c->spec_slots * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
         } else {
             [enc setComputePipelineState:c->p_gdp_conv];
             [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
@@ -1166,7 +1405,7 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
             [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
             [enc setBuffer:ly->gdp_S offset:0 atIndex:5];
             [enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
-            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * 3 * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
+            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * (size_t)c->spec_slots * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
         } else {
             [enc setComputePipelineState:c->p_gdp_rec];
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
@@ -1250,6 +1489,7 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
         [enc setBuffer:ly->ffn_ret_logit.buf offset:ly->ffn_ret_logit.off atIndex:5];
         [enc dispatchThreads:MTLSizeMake(NC_DIM, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
+    nc_df_maybe_tap(c, enc, li, T);
 }
 
 static void nc_encode_gdp_rollback(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int slot)
@@ -1258,16 +1498,17 @@ static void nc_encode_gdp_rollback(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc
     uint32_t c_cnt = NC_GDP_QKV_C * 3;
     uint32_t scfg[4] = { s_cnt, 0, 0, 0 };
     uint32_t ccfg[4] = { c_cnt, 0, 0, 0 };
+    size_t sl = (size_t)c->spec_slots;
     [enc setComputePipelineState:c->p_copy_buf];
     for (int g = 0; g < c->n_gdp; g++) {
         nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
         [enc setBytes:scfg length:sizeof(scfg) atIndex:0];
-        [enc setBuffer:c->b_spec_S offset:((size_t)g * 3 + (size_t)slot) * s_cnt * sizeof(float) atIndex:1];
+        [enc setBuffer:c->b_spec_S offset:((size_t)g * sl + (size_t)slot) * s_cnt * sizeof(float) atIndex:1];
         [enc setBuffer:ly->gdp_S offset:0 atIndex:2];
         [enc dispatchThreads:MTLSizeMake(s_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
-        [enc setBuffer:c->b_spec_conv offset:((size_t)g * 3 + (size_t)slot) * c_cnt * sizeof(float) atIndex:1];
+        [enc setBuffer:c->b_spec_conv offset:((size_t)g * sl + (size_t)slot) * c_cnt * sizeof(float) atIndex:1];
         [enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
         [enc dispatchThreads:MTLSizeMake(c_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
@@ -1414,6 +1655,233 @@ static int32_t nc_mtp_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t
     }
     if (!compute_logits) return -1;
     return *(const int32_t *)c->b_argmax_out.contents;
+}
+
+static uint32_t nc_f32_bits(float v)
+{
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static void nc_df_enc_matvec(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                             nc_df_tensor_t w, id<MTLBuffer> x, uint64_t x_off,
+                             id<MTLBuffer> y, uint64_t y_off, uint32_t K, uint32_t N, uint32_t B)
+{
+    uint32_t cfg[4] = { K, N, B, w.ggml_type };
+    [enc setComputePipelineState:c->p_df_matvec];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:c->df_buf offset:w.off atIndex:1];
+    [enc setBuffer:x offset:x_off atIndex:2];
+    [enc setBuffer:y offset:y_off atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void nc_df_enc_rms_norm(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                               id<MTLBuffer> x, uint64_t x_off, nc_df_tensor_t w,
+                               id<MTLBuffer> y, uint64_t y_off, uint32_t D, uint32_t B)
+{
+    uint32_t cfg[4] = { D, B, nc_f32_bits(c->df_rms_eps), w.ggml_type };
+    [enc setComputePipelineState:c->p_df_rms_norm];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:x offset:x_off atIndex:1];
+    [enc setBuffer:c->df_buf offset:w.off atIndex:2];
+    [enc setBuffer:y offset:y_off atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void nc_df_enc_add_rms_norm(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                   id<MTLBuffer> h, id<MTLBuffer> r, nc_df_tensor_t w,
+                                   id<MTLBuffer> y, uint32_t D, uint32_t B)
+{
+    uint32_t cfg[4] = { D, B, nc_f32_bits(c->df_rms_eps), w.ggml_type };
+    [enc setComputePipelineState:c->p_df_add_rms_norm];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:h offset:0 atIndex:1];
+    [enc setBuffer:r offset:0 atIndex:2];
+    [enc setBuffer:c->df_buf offset:w.off atIndex:3];
+    [enc setBuffer:y offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void nc_dflash_inject_kv(nc_ctx_t *c, uint32_t T, uint32_t pos0,
+                                int gdp_rollback_slot, double *out_gpu_sec)
+{
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (gdp_rollback_slot >= 0) {
+            nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+        }
+        nc_df_enc_matvec(c, enc, c->df_fc, c->b_df_feats, 0, c->b_df_fc, 0,
+                         NC_DF_N_TAPS * NC_DIM, c->df_dim, T);
+        nc_df_enc_rms_norm(c, enc, c->b_df_fc, 0, c->df_enc_norm, c->b_df_fc_norm, 0,
+                           c->df_dim, T);
+        uint32_t kv_dim = c->df_n_kv_heads * c->df_head_dim;
+        for (uint32_t il = 0; il < c->df_n_layers; il++) {
+            nc_df_layer_t *D = &c->df_layers[il];
+            nc_df_enc_matvec(c, enc, D->attn_k, c->b_df_fc_norm, 0, c->b_df_k, 0,
+                             c->df_dim, kv_dim, T);
+            nc_df_enc_matvec(c, enc, D->attn_v, c->b_df_fc_norm, 0, c->b_df_v, 0,
+                             c->df_dim, kv_dim, T);
+            uint32_t icfg[8] = {
+                c->df_n_kv_heads, c->df_head_dim, pos0, T,
+                nc_f32_bits(c->df_rope_theta), D->attn_k_norm.ggml_type, 0, 0
+            };
+            [enc setComputePipelineState:c->p_df_kv_inject];
+            [enc setBytes:icfg length:sizeof(icfg) atIndex:0];
+            [enc setBuffer:c->b_df_k offset:0 atIndex:1];
+            [enc setBuffer:c->b_df_v offset:0 atIndex:2];
+            [enc setBuffer:c->df_buf offset:D->attn_k_norm.off atIndex:3];
+            [enc setBuffer:D->k_cache offset:0 atIndex:4];
+            [enc setBuffer:D->v_cache offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(c->df_n_kv_heads, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            fprintf(stderr, "METAL ERROR dflash_inject: %s\n", cb.error.localizedDescription.UTF8String);
+        }
+        if (out_gpu_sec) {
+            double dt = cb.GPUEndTime - cb.GPUStartTime;
+            if (dt > 0.0) *out_gpu_sec += dt;
+        }
+    }
+}
+
+static void nc_dflash_draft(nc_ctx_t *c, int32_t cur_tok, uint32_t pos, int n_draft,
+                            int32_t *out_draft, double *out_gpu_sec)
+{
+    uint32_t B = (uint32_t)(n_draft + 1);
+    const uint16_t *emb = (const uint16_t *)st_tensor_ptr(&c->st, c->tok_emb_t);
+    float *hdst = (float *)c->b_df_h.contents;
+    for (uint32_t b = 0; b < B; b++) {
+        int32_t tid = (b == 0) ? cur_tok : c->df_mask_id;
+        const uint16_t *row = emb + (size_t)tid * NC_DIM;
+        float *dst = hdst + (size_t)b * c->df_dim;
+        for (uint32_t d = 0; d < c->df_dim; d++) dst[d] = nc_bf16_f32(row[d]);
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        uint32_t q_dim = c->df_n_q_heads * c->df_head_dim;
+        uint32_t kv_dim = c->df_n_kv_heads * c->df_head_dim;
+        nc_df_enc_rms_norm(c, enc, c->b_df_h, 0, c->df_layers[0].attn_norm, c->b_df_norm, 0, c->df_dim, B);
+        for (uint32_t il = 0; il < c->df_n_layers; il++) {
+            nc_df_layer_t *D = &c->df_layers[il];
+            id<MTLBuffer> attn_in = c->b_df_norm;
+            if (c->df_has_conv) {
+                nc_df_enc_matvec(c, enc, D->attn_conv_proj, c->b_df_norm, 0, c->b_df_dyn, 0,
+                                 c->df_dim, c->df_conv_dim, B);
+                uint32_t ccfg[4] = { c->df_dim, B, c->df_conv_dim, 0u };
+                [enc setComputePipelineState:c->p_df_conv];
+                [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+                [enc setBuffer:c->b_df_norm offset:0 atIndex:1];
+                [enc setBuffer:c->b_df_dyn offset:0 atIndex:2];
+                [enc setBuffer:c->df_buf offset:D->attn_conv_base.off atIndex:3];
+                [enc setBuffer:c->b_df_conv offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(c->df_dim, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                attn_in = c->b_df_conv;
+            }
+            nc_df_enc_matvec(c, enc, D->attn_q, attn_in, 0, c->b_df_q, 0, c->df_dim, q_dim, B);
+            nc_df_enc_matvec(c, enc, D->attn_k, attn_in, 0, c->b_df_k, 0, c->df_dim, kv_dim, B);
+            nc_df_enc_matvec(c, enc, D->attn_v, attn_in, 0, c->b_df_v, 0, c->df_dim, kv_dim, B);
+
+            uint32_t rcfg[8] = {
+                c->df_n_q_heads, c->df_n_kv_heads, c->df_head_dim, pos,
+                B, nc_f32_bits(c->df_rope_theta), D->attn_q_norm.ggml_type, D->attn_k_norm.ggml_type
+            };
+            [enc setComputePipelineState:c->p_df_qk_rope_norm];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [enc setBuffer:c->b_df_q offset:0 atIndex:1];
+            [enc setBuffer:c->b_df_k offset:0 atIndex:2];
+            [enc setBuffer:c->df_buf offset:D->attn_q_norm.off atIndex:3];
+            [enc setBuffer:c->df_buf offset:D->attn_k_norm.off atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(c->df_n_q_heads + c->df_n_kv_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            uint32_t gcfg[8] = { c->df_n_q_heads, c->df_n_kv_heads, c->df_head_dim, pos, B, 0, 0, 0 };
+            [enc setComputePipelineState:c->p_df_gqa];
+            [enc setBytes:gcfg length:sizeof(gcfg) atIndex:0];
+            [enc setBuffer:c->b_df_q offset:0 atIndex:1];
+            [enc setBuffer:D->k_cache offset:0 atIndex:2];
+            [enc setBuffer:D->v_cache offset:0 atIndex:3];
+            [enc setBuffer:c->b_df_k offset:0 atIndex:4];
+            [enc setBuffer:c->b_df_v offset:0 atIndex:5];
+            [enc setBuffer:c->b_df_attn offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(c->df_n_q_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            nc_df_enc_matvec(c, enc, D->attn_output, c->b_df_attn, 0, c->b_df_o, 0, q_dim, c->df_dim, B);
+            if (c->df_has_conv) {
+                uint32_t ccfg1[4] = { c->df_dim, B, c->df_conv_dim, 1u };
+                [enc setComputePipelineState:c->p_df_conv];
+                [enc setBytes:ccfg1 length:sizeof(ccfg1) atIndex:0];
+                [enc setBuffer:c->b_df_o offset:0 atIndex:1];
+                [enc setBuffer:c->b_df_dyn offset:0 atIndex:2];
+                [enc setBuffer:c->df_buf offset:D->attn_conv_base.off atIndex:3];
+                [enc setBuffer:c->b_df_h offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(c->df_dim, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                nc_df_enc_rms_norm(c, enc, c->b_df_h, 0, D->ffn_norm, c->b_df_norm, 0, c->df_dim, B);
+            } else {
+                nc_df_enc_add_rms_norm(c, enc, c->b_df_h, c->b_df_o, D->ffn_norm, c->b_df_norm, c->df_dim, B);
+            }
+
+            id<MTLBuffer> ffn_in = c->b_df_norm;
+            if (c->df_has_conv) {
+                nc_df_enc_matvec(c, enc, D->ffn_conv_proj, c->b_df_norm, 0, c->b_df_dyn, 0,
+                                 c->df_dim, c->df_conv_dim, B);
+                uint32_t ccfg[4] = { c->df_dim, B, c->df_conv_dim, 0u };
+                [enc setComputePipelineState:c->p_df_conv];
+                [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+                [enc setBuffer:c->b_df_norm offset:0 atIndex:1];
+                [enc setBuffer:c->b_df_dyn offset:0 atIndex:2];
+                [enc setBuffer:c->df_buf offset:D->ffn_conv_base.off atIndex:3];
+                [enc setBuffer:c->b_df_conv offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(c->df_dim, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ffn_in = c->b_df_conv;
+            }
+            nc_df_enc_matvec(c, enc, D->ffn_gate, ffn_in, 0, c->b_df_ffn_g, 0, c->df_dim, c->df_ffn_dim, B);
+            nc_df_enc_matvec(c, enc, D->ffn_up, ffn_in, 0, c->b_df_ffn_u, 0, c->df_dim, c->df_ffn_dim, B);
+            uint32_t scfg[4] = { B * c->df_ffn_dim, 0, 0, 0 };
+            [enc setComputePipelineState:c->p_df_swiglu];
+            [enc setBytes:scfg length:sizeof(scfg) atIndex:0];
+            [enc setBuffer:c->b_df_ffn_g offset:0 atIndex:1];
+            [enc setBuffer:c->b_df_ffn_u offset:0 atIndex:2];
+            [enc setBuffer:c->b_df_ffn_act offset:0 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(B * c->df_ffn_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            nc_df_enc_matvec(c, enc, D->ffn_down, c->b_df_ffn_act, 0, c->b_df_o, 0, c->df_ffn_dim, c->df_dim, B);
+
+            nc_df_tensor_t next_norm = (il + 1u < c->df_n_layers) ? c->df_layers[il + 1u].attn_norm : c->df_out_norm;
+            if (c->df_has_conv) {
+                uint32_t ccfg1[4] = { c->df_dim, B, c->df_conv_dim, 1u };
+                [enc setComputePipelineState:c->p_df_conv];
+                [enc setBytes:ccfg1 length:sizeof(ccfg1) atIndex:0];
+                [enc setBuffer:c->b_df_o offset:0 atIndex:1];
+                [enc setBuffer:c->b_df_dyn offset:0 atIndex:2];
+                [enc setBuffer:c->df_buf offset:D->ffn_conv_base.off atIndex:3];
+                [enc setBuffer:c->b_df_h offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(c->df_dim, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                nc_df_enc_rms_norm(c, enc, c->b_df_h, 0, next_norm, c->b_df_norm, 0, c->df_dim, B);
+            } else {
+                nc_df_enc_add_rms_norm(c, enc, c->b_df_h, c->b_df_o, next_norm, c->b_df_norm, c->df_dim, B);
+            }
+        }
+        nc_encode_lm_head_buf(c, enc, c->b_df_norm, (uint64_t)c->df_dim * sizeof(float), (uint32_t)n_draft);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            fprintf(stderr, "METAL ERROR dflash_draft: %s\n", cb.error.localizedDescription.UTF8String);
+        }
+        if (out_gpu_sec) {
+            double dt = cb.GPUEndTime - cb.GPUStartTime;
+            if (dt > 0.0) *out_gpu_sec += dt;
+        }
+    }
+    memcpy(out_draft, c->b_argmax_out.contents, (size_t)n_draft * sizeof(int32_t));
 }
 
 static void nc_forward_verify(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
@@ -1763,6 +2231,7 @@ static void nc_profile_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_
 
 static void nc_destroy(nc_ctx_t *c)
 {
+    if (c->use_dflash) gguf_close(&c->df_gguf);
     tekken_free(&c->tk);
     st_model_close(&c->st);
 }
@@ -2006,14 +2475,14 @@ static void nc_restore_ckpt(nc_engine_t *eng, nc_ctx_t *c, int slot)
 }
 
 nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
-                              uint32_t max_ctx, int n_draft)
+                              const char *draft_path, uint32_t max_ctx, int n_draft)
 {
     @autoreleasepool {
         NCEngineBox *box = [NCEngineBox new];
         if (!box) return NULL;
         const char *dbg_env = getenv("MLXASM_NC_DEBUG");
         int eff_draft = (dbg_env && atoi(dbg_env) > 0) ? 0 : n_draft;
-        if (nc_init(&box->c, model_dir, shader_path, max_ctx, eff_draft) != 0) {
+        if (nc_init(&box->c, model_dir, shader_path, draft_path, max_ctx, eff_draft) != 0) {
             nc_destroy(&box->c);
             return NULL;
         }
@@ -2164,7 +2633,8 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         double t_pf0 = nc_now();
         double gpu_pf = 0.0;
         int32_t next = -1;
-        int32_t draft[4] = { 0, 0, 0, 0 };
+        int32_t draft[NC_DF_MAX_DRAFT];
+        memset(draft, 0, sizeof(draft));
         uint32_t pos = (uint32_t)cached_prefix;
         int32_t *mtp_ids = c->use_mtp ? malloc(c->pf_chunk * sizeof(int32_t)) : NULL;
         while (pos < n_prompt) {
@@ -2177,7 +2647,9 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 nc_build_dist((const float *)c->b_logits.contents, temp, top_p, &d0);
                 next = nc_sample_dist(&d0, &rng);
             }
-            if (c->use_mtp) {
+            if (c->use_dflash) {
+                nc_dflash_inject_kv(c, chunk, pos, -1, &gpu_pf);
+            } else if (c->use_mtp) {
                 for (uint32_t i = 0; i < chunk; i++) {
                     size_t g = (size_t)pos + i + 1;
                     mtp_ids[i] = (g < n_prompt) ? prompt_ids[g] : next;
@@ -2209,7 +2681,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         int stop_reason = 0;
         char piece[256];
 
-        if (!c->use_mtp) {
+        if (!c->use_mtp && !c->use_dflash) {
             for (int step = 0; step < max_new; step++) {
                 if (next < 0 || next == c->tk.eos_id) { stop_reason = 1; break; }
                 size_t bl = tekken_decode(&c->tk, next, piece, sizeof(piece));
@@ -2270,13 +2742,17 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         }
                         break;
                     }
-                    for (int d = 1; d < cur_d; d++) {
-                        draft[d] = nc_mtp_step(c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
-                                               c->b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
-                        memcpy(c->b_mtp_h_prev.contents, c->b_mtp_h.contents, NC_DIM * sizeof(float));
+                    if (c->use_dflash) {
+                        nc_dflash_draft(c, cur_tok, pos, cur_d, draft, &gpu_mtp);
+                    } else {
+                        for (int d = 1; d < cur_d; d++) {
+                            draft[d] = nc_mtp_step(c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
+                                                   c->b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
+                            memcpy(c->b_mtp_h_prev.contents, c->b_mtp_h.contents, NC_DIM * sizeof(float));
+                        }
                     }
-                    int32_t v_ids[4];
-                    int32_t v_pred[4];
+                    int32_t v_ids[NC_DF_MAX_DRAFT + 1];
+                    int32_t v_pred[NC_DF_MAX_DRAFT + 1];
                     v_ids[0] = cur_tok;
                     for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
                     uint32_t T_v = (uint32_t)(cur_d + 1);
@@ -2327,10 +2803,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
 
                     int rollback_slot = (k < cur_d) ? k : -1;
                     uint32_t n_acc = (uint32_t)(k + 1);
-                    draft[0] = nc_mtp_step(c, v_pred, n_acc, pos, c->b_h_final, 0, 1, rollback_slot, &gpu_mtp);
-                    memcpy(c->b_mtp_h_prev.contents,
-                           (const float *)c->b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
-                           NC_DIM * sizeof(float));
+                    if (c->use_dflash) {
+                        nc_dflash_inject_kv(c, n_acc, pos, rollback_slot, &gpu_mtp);
+                    } else {
+                        draft[0] = nc_mtp_step(c, v_pred, n_acc, pos, c->b_h_final, 0, 1, rollback_slot, &gpu_mtp);
+                        memcpy(c->b_mtp_h_prev.contents,
+                               (const float *)c->b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
+                               NC_DIM * sizeof(float));
+                    }
                     if (eng->live_ids) {
                         for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
                             eng->live_ids[pos + j] = v_ids[j];
@@ -2369,14 +2849,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
 }
 
 int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
-                         const char *prompt, int max_new, int raw,
+                         const char *draft_path, const char *prompt, int max_new, int raw,
                          int n_draft, uint32_t max_ctx)
 {
     @autoreleasepool {
         nc_ctx_t c = {0};
         const char *dbg_env = getenv("MLXASM_NC_DEBUG");
         int eff_draft = (dbg_env && atoi(dbg_env) > 0) ? 0 : n_draft;
-        if (nc_init(&c, model_dir, shader_path, max_ctx, eff_draft) != 0) return -1;
+        if (nc_init(&c, model_dir, shader_path, draft_path, max_ctx, eff_draft) != 0) return -1;
 
         size_t max_prompt_tok = 65536;
         int32_t *prompt_ids = malloc(max_prompt_tok * sizeof(int32_t));
@@ -2423,7 +2903,8 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         double t_pf0 = nc_now();
         double gpu_pf = 0.0;
         int32_t next = -1;
-        int32_t draft[4] = { 0, 0, 0, 0 };
+        int32_t draft[NC_DF_MAX_DRAFT];
+        memset(draft, 0, sizeof(draft));
         uint32_t pos = 0;
         int32_t *mtp_ids = c.use_mtp ? malloc(c.pf_chunk * sizeof(int32_t)) : NULL;
         while (pos < n_prompt) {
@@ -2431,7 +2912,9 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
             if (chunk > c.pf_chunk) chunk = c.pf_chunk;
             int is_last = (pos + chunk == n_prompt);
             next = nc_forward_chunk(&c, prompt_ids + pos, chunk, pos, is_last, c.use_mtp, &gpu_pf);
-            if (c.use_mtp) {
+            if (c.use_dflash) {
+                nc_dflash_inject_kv(&c, chunk, pos, -1, &gpu_pf);
+            } else if (c.use_mtp) {
                 for (uint32_t i = 0; i < chunk; i++) {
                     size_t g = (size_t)pos + i + 1;
                     mtp_ids[i] = (g < n_prompt) ? prompt_ids[g] : next;
@@ -2460,7 +2943,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         int total_accepted = 0;
         char piece[256];
 
-        if (!c.use_mtp) {
+        if (!c.use_mtp && !c.use_dflash) {
             for (int step = 0; step < max_new; step++) {
                 if (next < 0 || next == c.tk.eos_id) break;
                 size_t bl = tekken_decode(&c.tk, next, piece, sizeof(piece));
@@ -2494,13 +2977,17 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                         cur_tok = nt;
                         break;
                     }
-                    for (int d = 1; d < cur_d; d++) {
-                        draft[d] = nc_mtp_step(&c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
-                                               c.b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
-                        memcpy(c.b_mtp_h_prev.contents, c.b_mtp_h.contents, NC_DIM * sizeof(float));
+                    if (c.use_dflash) {
+                        nc_dflash_draft(&c, cur_tok, pos, cur_d, draft, &gpu_mtp);
+                    } else {
+                        for (int d = 1; d < cur_d; d++) {
+                            draft[d] = nc_mtp_step(&c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
+                                                   c.b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
+                            memcpy(c.b_mtp_h_prev.contents, c.b_mtp_h.contents, NC_DIM * sizeof(float));
+                        }
                     }
-                    int32_t v_ids[4];
-                    int32_t v_pred[4];
+                    int32_t v_ids[NC_DF_MAX_DRAFT + 1];
+                    int32_t v_pred[NC_DF_MAX_DRAFT + 1];
                     v_ids[0] = cur_tok;
                     for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
                     uint32_t T_v = (uint32_t)(cur_d + 1);
@@ -2530,10 +3017,14 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
 
                     int rollback_slot = (k < cur_d) ? k : -1;
                     uint32_t n_acc = (uint32_t)(k + 1);
-                    draft[0] = nc_mtp_step(&c, v_pred, n_acc, pos, c.b_h_final, 0, 1, rollback_slot, &gpu_mtp);
-                    memcpy(c.b_mtp_h_prev.contents,
-                           (const float *)c.b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
-                           NC_DIM * sizeof(float));
+                    if (c.use_dflash) {
+                        nc_dflash_inject_kv(&c, n_acc, pos, rollback_slot, &gpu_mtp);
+                    } else {
+                        draft[0] = nc_mtp_step(&c, v_pred, n_acc, pos, c.b_h_final, 0, 1, rollback_slot, &gpu_mtp);
+                        memcpy(c.b_mtp_h_prev.contents,
+                               (const float *)c.b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
+                               NC_DIM * sizeof(float));
+                    }
                     pos += n_acc;
                     cur_tok = v_pred[k];
                 }

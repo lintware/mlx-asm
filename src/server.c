@@ -2985,11 +2985,11 @@ static void *nc_conn_thread(void *arg)
 }
 
 int mlxasm_serve_nemochonk(const char *model_dir, const char *shader_path,
-                           const char *host, int port,
+                           const char *draft_path, const char *host, int port,
                            uint32_t max_ctx, int n_draft)
 {
     signal(SIGPIPE, SIG_IGN);
-    nc_engine_t *eng = nc_engine_create(model_dir, shader_path, max_ctx, n_draft);
+    nc_engine_t *eng = nc_engine_create(model_dir, shader_path, draft_path, max_ctx, n_draft);
     if (!eng) {
         fprintf(stderr, "mlx-asm serve: failed to initialize NemoChonk engine\n");
         return -1;

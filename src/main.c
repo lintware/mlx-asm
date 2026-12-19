@@ -205,10 +205,10 @@ int main(int argc, char **argv)
             uint32_t nc_ctx = max_ctx == 500000 ? 8192 : max_ctx;
             if (serve) {
                 return mlxasm_serve_nemochonk(model_path, "src/metal/nemochonk.metal",
-                                              host, port, nc_ctx, n_draft) == 0 ? 0 : 1;
+                                              draft_path, host, port, nc_ctx, n_draft) == 0 ? 0 : 1;
             }
             return mlxasm_run_nemochonk(model_path, "src/metal/nemochonk.metal",
-                                        prompt, max_new, raw, n_draft, nc_ctx) == 0 ? 0 : 1;
+                                        draft_path, prompt, max_new, raw, n_draft, nc_ctx) == 0 ? 0 : 1;
         }
     }
 #endif
