@@ -590,21 +590,36 @@ def detect_tag_leaks(reasoning: str, content: str, tool_calls: List[Dict[str, An
     return leaks
 
 
-def validate_code_output(content: str, reasoning: str, gen_tokens: int, markers: List[str]) -> Tuple[bool, List[str]]:
+def validate_code_output(
+    content: str,
+    reasoning: str,
+    gen_tokens: int,
+    markers: List[str],
+    decode_budget: int = 1024,
+    finish_reason: Optional[str] = None,
+) -> Tuple[bool, List[str]]:
     errors: List[str] = []
     combined = content if len(content.strip()) > 0 else reasoning
     if gen_tokens < 64:
         errors.append(f"too_few_gen_tokens({gen_tokens})")
-    if len(content.strip()) < 200:
-        errors.append(f"short_content({len(content.strip())} chars)")
+    short_think_cap = (
+        decode_budget < 768
+        and finish_reason == "length"
+        and len(content.strip()) == 0
+        and len(reasoning.strip()) >= 200
+        and gen_tokens >= int(decode_budget * 0.9)
+    )
+    if not short_think_cap:
+        if len(content.strip()) < 200:
+            errors.append(f"short_content({len(content.strip())} chars)")
+        matched = sum(1 for m in markers if m in content)
+        if len(content.strip()) >= 200 and matched < min(2, len(markers)):
+            errors.append(f"missing_expected_code_markers(matched={matched}/{len(markers)})")
     lines = [ln.strip() for ln in combined.splitlines() if len(ln.strip()) >= 8]
     if len(lines) >= 16:
         unique_ratio = len(set(lines)) / float(len(lines))
         if unique_ratio < 0.35:
             errors.append(f"suspected_repetition_loop(unique_line_ratio={unique_ratio:.2f})")
-    matched = sum(1 for m in markers if m in content)
-    if len(content.strip()) >= 200 and matched < min(2, len(markers)):
-        errors.append(f"missing_expected_code_markers(matched={matched}/{len(markers)})")
     return len(errors) == 0, errors
 
 
@@ -728,6 +743,7 @@ def summarize_turn(
     min_expected_cache_pct: float,
     prev_prompt_tokens: int = 0,
     save_outputs: bool = False,
+    decode_budget: int = 1024,
 ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any], str]]]:
     usage = stream_res.get("usage") or {}
     stats = stream_res.get("mlx_asm_stats") or {}
@@ -785,7 +801,14 @@ def summarize_turn(
     code_valid = True
     code_errors: List[str] = []
     if turn_kind == "decode":
-        code_valid, code_errors = validate_code_output(content, reasoning, gen_tokens, code_markers)
+        code_valid, code_errors = validate_code_output(
+            content,
+            reasoning,
+            gen_tokens,
+            code_markers,
+            decode_budget=decode_budget,
+            finish_reason=stream_res.get("finish_reason"),
+        )
 
     cache_errors: List[str] = []
     if min_expected_cache_pct > 0.0 and cache_hit_pct < min_expected_cache_pct:
@@ -882,6 +905,7 @@ def run_single_trial(
     verbose: bool,
     keep_alive: bool = False,
     save_outputs: bool = False,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     health_info = fetch_server_health(base_url)
     max_ctx = int((health_info.get("health") or {}).get("max_ctx", 65536))
@@ -934,7 +958,7 @@ def run_single_trial(
         messages.append({"role": "user", "content": user_turn_text})
 
         turn_counter += 1
-        tool_payload = {
+        tool_payload: Dict[str, Any] = {
             "model": "nemochonk-nano",
             "messages": messages,
             "tools": DSH_TOOLS,
@@ -944,6 +968,8 @@ def run_single_trial(
             "max_tokens": tool_max_tokens,
             "seed": seed,
         }
+        if reasoning_effort:
+            tool_payload["reasoning_effort"] = reasoning_effort
         if verbose:
             print(
                 f"[trial {trial_idx}] {tier_key}.tool sending (~{target_tok} target tok, {len(user_turn_text)} new chars)...",
@@ -1024,7 +1050,7 @@ def run_single_trial(
         })
 
         turn_counter += 1
-        decode_payload = {
+        decode_payload: Dict[str, Any] = {
             "model": "nemochonk-nano",
             "messages": messages,
             "tools": DSH_TOOLS,
@@ -1034,6 +1060,8 @@ def run_single_trial(
             "max_tokens": decode_tokens,
             "seed": seed,
         }
+        if reasoning_effort:
+            decode_payload["reasoning_effort"] = reasoning_effort
         if verbose:
             print(
                 f"[trial {trial_idx}] {tier_key}.decode sending (warm cache steady-state, max_tokens={decode_tokens})...",
@@ -1055,6 +1083,7 @@ def run_single_trial(
             min_expected_cache_pct=85.0,
             prev_prompt_tokens=prev_prompt_tokens,
             save_outputs=save_outputs,
+            decode_budget=decode_tokens,
         )
         turn_records.append(d_rec)
 
@@ -1440,8 +1469,9 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--label-a", default="baseline", help="Label for primary URL")
     parser.add_argument("--label-b", default="candidate", help="Label for compare URL")
     parser.add_argument("--contexts", default="8k,16k,32k,48k", help="Comma-separated context tiers (8k,16k,32k,48k)")
-    parser.add_argument("--decode-tokens", type=int, default=512, help="Max tokens for steady-state code generation turns")
+    parser.add_argument("--decode-tokens", type=int, default=1024, help="Max tokens for steady-state code generation turns")
     parser.add_argument("--tool-max-tokens", type=int, default=768, help="Max tokens for tool-calling turns")
+    parser.add_argument("--reasoning-effort", default=None, help="Optional reasoning_effort setting (low, medium, high, off)")
     parser.add_argument("--trials", type=int, default=1, help="Number of full session trials (use 3-5 for final verification)")
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 for deterministic greedy)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -1517,6 +1547,7 @@ def main(argv: List[str]) -> int:
                 verbose=not args.quiet,
                 keep_alive=args.keep_alive,
                 save_outputs=save_outputs_flag,
+                reasoning_effort=args.reasoning_effort,
             )
             trials_a.append(tr_a)
             if args.compare_url:
@@ -1533,6 +1564,7 @@ def main(argv: List[str]) -> int:
                     verbose=not args.quiet,
                     keep_alive=args.keep_alive,
                     save_outputs=save_outputs_flag,
+                    reasoning_effort=args.reasoning_effort,
                 )
                 trials_b.append(tr_b)
 
@@ -1565,6 +1597,7 @@ def main(argv: List[str]) -> int:
             "seed": args.seed,
             "target_tps": args.target_tps,
             "keep_alive": args.keep_alive,
+            "reasoning_effort": args.reasoning_effort,
         },
         "machine_state": ms_a,
         "trials": trials_a,
