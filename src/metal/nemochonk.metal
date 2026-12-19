@@ -283,6 +283,137 @@ kernel void nc_quant_bf16_to_q4a(
     }
 }
 
+kernel void nc_quant_bf16_to_q4s(
+    constant uint *cfg [[buffer(0)]],
+    device const ushort *W_bf16 [[buffer(1)]],
+    device uchar *W_qs [[buffer(2)]],
+    device half2 *W_sb [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint K = cfg[0], N = cfg[1];
+    uint nb = K >> 6;
+    uint K2 = K >> 1;
+    uint b = gid.x;
+    uint row = gid.y;
+    if (b >= nb || row >= N) return;
+    device const ushort *src = W_bf16 + ulong(row) * K + b * 64;
+    float vals[64];
+    float vmin = bf16_to_f32(src[0]);
+    float vmax = vmin;
+    for (uint i = 0; i < 64; ++i) {
+        float v = bf16_to_f32(src[i]);
+        vals[i] = v;
+        vmin = min(vmin, v);
+        vmax = max(vmax, v);
+    }
+    float scale = (vmax - vmin) / 15.0f;
+    float inv_s = scale > 0.0f ? (15.0f / (vmax - vmin)) : 0.0f;
+    W_sb[ulong(row) * nb + b] = half2(half(scale), half(vmin));
+    device uchar *dst = W_qs + ulong(row) * K2 + b * 32;
+    for (uint i = 0; i < 32; ++i) {
+        uint q0 = uint(clamp(int(rint((vals[2 * i] - vmin) * inv_s)), 0, 15));
+        uint q1 = uint(clamp(int(rint((vals[2 * i + 1] - vmin) * inv_s)), 0, 15));
+        dst[i] = uchar(q0 | (q1 << 4));
+    }
+}
+
+kernel void nc_matvec_q4s_4r(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *W_qs [[buffer(1)]],
+    device const half2 *W_sb [[buffer(2)]],
+    device const float *X [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    uint K = cfg[0], N = cfg[1], act = cfg[3];
+    uint nb = K >> 6;
+    uint K2 = K >> 1;
+    uint row0 = (tgpig * 4 + sg) * 4;
+    if (row0 >= N) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint b_idx = lane >> 3, p_off = (lane & 7u) * 4;
+    for (uint b = b_idx; b < nb; b += 4) {
+        uint ko = b * 64 + p_off * 2;
+        uint qoff = b * 32 + p_off;
+        device const float4 *xp = (device const float4 *)(X + ko);
+        float4 x0 = xp[0], x1 = xp[1];
+        float sx = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            uint rr = min(row0 + r, N - 1);
+            uchar4 q = *(device const uchar4 *)(W_qs + ulong(rr) * K2 + qoff);
+            half2 sb = W_sb[ulong(rr) * nb + b];
+            float4 f0 = float4(q.x & 15u, q.x >> 4, q.y & 15u, q.y >> 4);
+            float4 f1 = float4(q.z & 15u, q.z >> 4, q.w & 15u, q.w >> 4);
+            float v = (dot(f0, x0) + dot(f1, x1)) * float(sb.x) + sx * float(sb.y);
+            if (r == 0) a0 += v; else if (r == 1) a1 += v; else if (r == 2) a2 += v; else a3 += v;
+        }
+    }
+    a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
+    if (lane == 0) {
+        if (act == 1) {
+            a0 = nc_clamped_relu2(a0); a1 = nc_clamped_relu2(a1);
+            a2 = nc_clamped_relu2(a2); a3 = nc_clamped_relu2(a3);
+        }
+        Y[row0] = a0;
+        if (row0 + 1 < N) Y[row0 + 1] = a1;
+        if (row0 + 2 < N) Y[row0 + 2] = a2;
+        if (row0 + 3 < N) Y[row0 + 3] = a3;
+    }
+}
+
+kernel void nc_matvec_q4s_2r(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *W_qs [[buffer(1)]],
+    device const half2 *W_sb [[buffer(2)]],
+    device const float *X [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    uint K = cfg[0], N = cfg[1], act = cfg[3];
+    uint nb = K >> 6;
+    uint K2 = K >> 1;
+    uint row0 = (tgpig * 4 + sg) * 2;
+    if (row0 >= N) return;
+    bool has1 = (row0 + 1 < N);
+    device const uchar *q0 = W_qs + ulong(row0) * K2;
+    device const uchar *q1 = has1 ? (q0 + K2) : q0;
+    device const half2 *s0 = W_sb + ulong(row0) * nb;
+    device const half2 *s1 = has1 ? (s0 + nb) : s0;
+    float a0 = 0.0f, a1 = 0.0f;
+    uint b_idx = lane >> 3, p_off = (lane & 7u) * 4;
+    for (uint b = b_idx; b < nb; b += 4) {
+        uint ko = b * 64 + p_off * 2;
+        uint qoff = b * 32 + p_off;
+        device const float4 *xp = (device const float4 *)(X + ko);
+        float4 x0 = xp[0], x1 = xp[1];
+        float sx = x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+        {
+            uchar4 q = *(device const uchar4 *)(q0 + qoff);
+            half2 sb = s0[b];
+            float4 f0 = float4(q.x & 15u, q.x >> 4, q.y & 15u, q.y >> 4);
+            float4 f1 = float4(q.z & 15u, q.z >> 4, q.w & 15u, q.w >> 4);
+            a0 += (dot(f0, x0) + dot(f1, x1)) * float(sb.x) + sx * float(sb.y);
+        }
+        if (has1) {
+            uchar4 q = *(device const uchar4 *)(q1 + qoff);
+            half2 sb = s1[b];
+            float4 f0 = float4(q.x & 15u, q.x >> 4, q.y & 15u, q.y >> 4);
+            float4 f1 = float4(q.z & 15u, q.z >> 4, q.w & 15u, q.w >> 4);
+            a1 += (dot(f0, x0) + dot(f1, x1)) * float(sb.x) + sx * float(sb.y);
+        }
+    }
+    a0 = simd_sum(a0); if (has1) a1 = simd_sum(a1);
+    if (lane == 0) {
+        if (act == 1) { a0 = nc_clamped_relu2(a0); if (has1) a1 = nc_clamped_relu2(a1); }
+        Y[row0] = a0; if (has1) Y[row0 + 1] = a1;
+    }
+}
+
 kernel void nc_embed_init(
     constant uint *cfg [[buffer(0)]],
     device const int *tok_ids [[buffer(1)]],
