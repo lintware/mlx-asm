@@ -1634,7 +1634,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     }
 
     if (c->use_mtp) {
-        int draft_q8 = 2;
+        int draft_q8 = 1;
         const char *dq8_env = getenv("MLXASM_MTP_DRAFT_Q8");
         if (dq8_env && dq8_env[0] != '\0') draft_q8 = atoi(dq8_env);
         nc_qmode_t mtp_q = (c->qmode == NC_Q_BF16) ? NC_Q_BF16 : NC_Q_Q8;
@@ -1739,11 +1739,11 @@ static void nc_ensure_gdp_replay(nc_ctx_t *c, uint32_t min_t)
     }
 }
 
-static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
+static void nc_alloc_scratch_resize(nc_ctx_t *c, size_t C)
 {
     if (C < 64) C = 64;
     if (C > c->pf_chunk) C = c->pf_chunk;
-    if (C <= c->scratch_cap) return;
+    if (C == c->scratch_cap) return;
     if (c->scratch_cap > 0) nc_residency_update_scratch(c, 0);
     c->scratch_cap = C;
     MTLResourceOptions uopts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
@@ -1753,17 +1753,25 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
         c->b_mtp_emb = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_cat = [c->dev newBufferWithLength:C * 2 * NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_res = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
-        c->b_mtp_h = [c->dev newBufferWithLength:NC_MAX_SPEC_T * NC_DIM * sizeof(float) options:uopts];
-        c->b_mtp_h_prev = [c->dev newBufferWithLength:NC_DIM * sizeof(float) options:uopts];
-        c->b_mtp_h_tree = [c->dev newBufferWithLength:NC_DRAFT_TREE_H_CAP * NC_DIM * sizeof(float) options:uopts];
-        if (c->use_ngram) {
+        if (!c->b_mtp_h) {
+            c->b_mtp_h = [c->dev newBufferWithLength:NC_MAX_SPEC_T * NC_DIM * sizeof(float) options:uopts];
+        }
+        if (!c->b_mtp_h_prev) {
+            c->b_mtp_h_prev = [c->dev newBufferWithLength:NC_DIM * sizeof(float) options:uopts];
+        }
+        if (!c->b_mtp_h_tree) {
+            c->b_mtp_h_tree = [c->dev newBufferWithLength:NC_DRAFT_TREE_H_CAP * NC_DIM * sizeof(float) options:uopts];
+        }
+        if (c->use_ngram && !c->b_mtp_pending_h) {
             c->b_mtp_pending_h = [c->dev newBufferWithLength:(size_t)NC_MTP_PENDING_CAP * NC_DIM * sizeof(float) options:uopts];
         }
         if (c->gdn_mode == 0) {
-            c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
-                                             options:uopts];
-            c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float)
-                                                options:uopts];
+            if (!c->b_spec_S) {
+                c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
+                                                 options:uopts];
+                c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float)
+                                                    options:uopts];
+            }
         } else {
             nc_ensure_gdp_replay(c, 8u);
         }
@@ -1788,13 +1796,15 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
     c->b_router_logits = [c->dev newBufferWithLength:C * NC_MOE_E * sizeof(float) options:uopts];
     c->b_topk_ids = [c->dev newBufferWithLength:C * NC_MOE_K * sizeof(int32_t) options:uopts];
     c->b_topk_w = [c->dev newBufferWithLength:C * NC_MOE_K * sizeof(float) options:uopts];
-    c->b_exp_offs = [c->dev newBufferWithLength:(NC_MOE_E + 1) * sizeof(uint32_t) options:uopts];
+    if (!c->b_exp_offs) {
+        c->b_exp_offs = [c->dev newBufferWithLength:(NC_MOE_E + 1) * sizeof(uint32_t) options:uopts];
+    }
     c->b_sorted_pairs = [c->dev newBufferWithLength:C * NC_MOE_K * sizeof(uint32_t) options:uopts];
     size_t tiles_bytes = (NC_MOE_E + C * NC_MOE_K / 16 + 64) * 16;
     if (tiles_bytes < NC_MOE_E * 40) tiles_bytes = NC_MOE_E * 40;
     c->b_moe_tiles = [c->dev newBufferWithLength:tiles_bytes options:uopts];
-    c->b_ind_w1 = [c->dev newBufferWithLength:16 options:uopts];
-    c->b_ind_w2 = [c->dev newBufferWithLength:16 options:uopts];
+    if (!c->b_ind_w1) c->b_ind_w1 = [c->dev newBufferWithLength:16 options:uopts];
+    if (!c->b_ind_w2) c->b_ind_w2 = [c->dev newBufferWithLength:16 options:uopts];
     c->b_lat_sorted = [c->dev newBufferWithLength:C * NC_MOE_K * NC_MOE_LAT * sizeof(uint16_t) options:uopts];
     c->b_lat_in = [c->dev newBufferWithLength:C * NC_MOE_LAT * sizeof(float) options:uopts];
     c->b_lat_out = [c->dev newBufferWithLength:C * NC_MOE_LAT * sizeof(float) options:uopts];
@@ -1807,18 +1817,33 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
     } else {
         c->b_logits = [c->dev newBufferWithLength:logits_bytes options:uopts];
     }
-    c->b_part_v = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 256 * 8 * sizeof(float) options:uopts];
-    c->b_part_i = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 256 * 8 * sizeof(int32_t) options:uopts];
-    c->b_topk_vals = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_DRAFT_TOPK_SAMPLE * sizeof(float) options:uopts];
-    c->b_topk_toks = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_DRAFT_TOPK_SAMPLE * sizeof(int32_t) options:uopts];
-    c->b_argmax_out = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(int32_t) options:uopts];
-    c->b_argmax_max = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(float) options:uopts];
-    c->b_cand_cnt = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(uint32_t) options:uopts];
-    c->b_cand_v = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 1024 * sizeof(float) options:uopts];
-    c->b_cand_i = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 1024 * sizeof(int32_t) options:uopts];
+    if (!c->b_part_v) {
+        c->b_part_v = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 256 * 8 * sizeof(float) options:uopts];
+        c->b_part_i = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 256 * 8 * sizeof(int32_t) options:uopts];
+        c->b_topk_vals = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_DRAFT_TOPK_SAMPLE * sizeof(float) options:uopts];
+        c->b_topk_toks = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_DRAFT_TOPK_SAMPLE * sizeof(int32_t) options:uopts];
+        c->b_argmax_out = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(int32_t) options:uopts];
+        c->b_argmax_max = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(float) options:uopts];
+        c->b_cand_cnt = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(uint32_t) options:uopts];
+        c->b_cand_v = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 1024 * sizeof(float) options:uopts];
+        c->b_cand_i = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 1024 * sizeof(int32_t) options:uopts];
+    }
     c->b_v_ids = [c->dev newBufferWithLength:C * sizeof(int32_t) options:uopts];
     c->b_mtp_in_ids = [c->dev newBufferWithLength:C * sizeof(int32_t) options:uopts];
     nc_residency_register_scratch(c);
+}
+
+static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
+{
+    if (C < 64) C = 64;
+    if (C > c->pf_chunk) C = c->pf_chunk;
+    if (C <= c->scratch_cap) return;
+    nc_alloc_scratch_resize(c, C);
+}
+
+static void nc_shrink_scratch_for_decode(nc_ctx_t *c)
+{
+    if (c->scratch_cap > 64) nc_alloc_scratch_resize(c, 64);
 }
 
 static void nc_fill_embed_cpu(nc_ctx_t *c, const int32_t *ids, uint32_t T)
@@ -6067,7 +6092,7 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
             nc_destroy(&box->c);
             return NULL;
         }
-        nc_alloc_scratch(&box->c, 1024);
+        nc_alloc_scratch(&box->c, 64);
         nc_engine_t *eng = calloc(1, sizeof(nc_engine_t));
         if (!eng) {
             nc_destroy(&box->c);
@@ -6274,6 +6299,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 nc_reset_states(c);
                 nc_radix_mark_gdn_dirty(eng->radix);
                 cached_prefix = 0;
+                nc_alloc_scratch(c, n_prompt);
             } else {
                 c->gdp_rep_parity = 0;
                 c->gdp_pending_n = 0;
@@ -6397,6 +6423,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         if (rmatch.best_node) {
             nc_radix_unpin_path(rmatch.best_node);
         }
+        nc_shrink_scratch_for_decode(c);
         double t_pf = nc_now() - t_pf0;
 
         double t_dec0 = nc_now();
@@ -7007,6 +7034,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         }
         double t_pf = nc_now() - t_pf0;
         free(mtp_ids);
+        nc_shrink_scratch_for_decode(&c);
 
         nc_hybrid_spec_t sst;
         memset(&sst, 0, sizeof(sst));
