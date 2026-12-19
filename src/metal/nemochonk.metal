@@ -2137,6 +2137,56 @@ kernel void nc_matvec_q8_regmma_s8_1t(
     }
 }
 
+kernel void nc_matvec_q8_regmma_s8_1t_t16(
+    constant uint *cfg [[buffer(0)]],
+    device const uint4 *W_qs [[buffer(1)]],
+    device const half *W_sc [[buffer(2)]],
+    device const float *X [[buffer(3)]],
+    device float *Y [[buffer(4)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint K = cfg[0], N = cfg[1], T = cfg[2], act = cfg[3];
+    uint nb = K >> 5u, ng = K >> 6u, t0 = tgpig.y * 16u;
+    ushort fr = nc_mma_fm(lane), fc = nc_mma_fn(lane);
+    uint cc = fc >> 1u;
+    uint row0 = tgpig.x * 8u + fr;
+    uint i0 = min(row0, N - 1u);
+    device const uint4 *wq0 = W_qs + ulong(i0) * ng * 4u;
+    device const half *wd0 = W_sc + ulong(i0) * nb;
+    simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = sg; g < ng; g += 8u) {
+        uint4 qu = wq0[g * 4u + cc];
+        half d = wd0[g * 2u + (cc >> 1u)];
+        simdgroup_half8x8 Xm[8];
+        nc_load_xm_k64(X, K, T, t0, g * 64u, fr, fc, Xm);
+        nc_q8_nosmem_mma8(qu, d, Xm, mc0);
+        nc_load_xm_k64(X, K, T, t0 + 8u, g * 64u, fr, fc, Xm);
+        nc_q8_nosmem_mma8(qu, d, Xm, mc1);
+    }
+    threadgroup float red[2 * 8 * 64];
+    red[(0 * 8 + sg) * 64u + lane * 2u + 0u] = mc0.thread_elements()[0];
+    red[(0 * 8 + sg) * 64u + lane * 2u + 1u] = mc0.thread_elements()[1];
+    red[(1 * 8 + sg) * 64u + lane * 2u + 0u] = mc1.thread_elements()[0];
+    red[(1 * 8 + sg) * 64u + lane * 2u + 1u] = mc1.thread_elements()[1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 2u && row0 < N) {
+        uint base = sg * 512u + lane * 2u;
+        float s0 = 0.0f, s1 = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 8u; ++k) {
+            s0 += red[base + k * 64u];
+            s1 += red[base + k * 64u + 1u];
+        }
+        if (act == 1u) { s0 = nc_clamped_relu2(s0); s1 = nc_clamped_relu2(s1); }
+        uint ta = t0 + sg * 8u + fc, tb = ta + 1u;
+        if (ta < T) Y[ulong(ta) * N + row0] = s0;
+        if (tb < T) Y[ulong(tb) * N + row0] = s1;
+    }
+}
+
 kernel void nc_matvec_q4a_1r(
     constant uint *cfg [[buffer(0)]],
     device const nc_block_q4a *W [[buffer(1)]],

@@ -571,14 +571,142 @@ static size_t bpe_encode_chunk(const tekken_t *tk, const uint8_t *chunk, size_t 
     return w;
 }
 
+static int is_ascii_upper(unsigned char c)
+{
+    return c >= 'A' && c <= 'Z';
+}
+
+static int is_ascii_lower_or_utf8(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || c >= 0x80;
+}
+
 static int is_ascii_letter(unsigned char c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80;
+    return is_ascii_upper(c) || is_ascii_lower_or_utf8(c);
 }
 
 static int is_ascii_digit(unsigned char c)
 {
     return c >= '0' && c <= '9';
+}
+
+static int is_ascii_nl(unsigned char c)
+{
+    return c == '\r' || c == '\n';
+}
+
+static int is_ascii_ws(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+
+static size_t encode_canonical_plain(const tekken_t *tk, const uint8_t *s, size_t len,
+                                     int32_t *out, size_t max_out)
+{
+    size_t pos = 0;
+    size_t n_out = 0;
+    while (pos < len && n_out < max_out) {
+        size_t start = pos;
+        size_t end = pos;
+        unsigned char c = s[pos];
+        int has_prefix = (!is_ascii_nl(c) && !is_ascii_letter(c) && !is_ascii_digit(c));
+        size_t p1 = has_prefix ? (pos + 1) : pos;
+
+        if (p1 < len && is_ascii_letter(s[p1])) {
+            size_t q = p1;
+            while (q < len && is_ascii_upper(s[q])) q++;
+            if (q < len && is_ascii_lower_or_utf8(s[q])) {
+                while (q < len && is_ascii_lower_or_utf8(s[q])) q++;
+                end = q;
+            } else if (q > p1) {
+                end = q;
+            }
+        }
+
+        if (end == pos) {
+            if (is_ascii_digit(c)) {
+                size_t q = pos;
+                while (q < len && is_ascii_digit(s[q])) q++;
+                size_t rem = q - pos;
+                size_t take = rem % 3;
+                if (take == 0) take = 3;
+                end = pos + take;
+            } else if ((c == ' ' && pos + 1 < len && !is_ascii_ws(s[pos + 1]) &&
+                        !is_ascii_letter(s[pos + 1]) && !is_ascii_digit(s[pos + 1])) ||
+                       (!is_ascii_ws(c) && !is_ascii_letter(c) && !is_ascii_digit(c))) {
+                size_t q = (c == ' ') ? (pos + 1) : pos;
+                while (q < len && !is_ascii_ws(s[q]) && !is_ascii_letter(s[q]) && !is_ascii_digit(s[q])) q++;
+                while (q < len && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                end = q;
+            } else if (is_ascii_ws(c)) {
+                size_t q = pos;
+                size_t last_nl_end = pos;
+                while (q < len && is_ascii_ws(s[q])) {
+                    if (is_ascii_nl(s[q])) last_nl_end = q + 1;
+                    q++;
+                }
+                if (last_nl_end > pos) {
+                    end = last_nl_end;
+                } else if (q < len && q - pos > 1) {
+                    end = q - 1;
+                } else {
+                    end = q;
+                }
+            } else {
+                end = pos + 1;
+            }
+        }
+
+        n_out += bpe_encode_chunk(tk, s + start, end - start, out + n_out, max_out - n_out);
+        pos = end;
+    }
+    return n_out;
+}
+
+size_t tekken_encode_canonical(const tekken_t *tk, const char *text, size_t len,
+                               int32_t *out_ids, size_t max_out)
+{
+    if (!tk || !text || len == 0 || !out_ids || max_out == 0) return 0;
+    return encode_canonical_plain(tk, (const uint8_t *)text, len, out_ids, max_out);
+}
+
+size_t tekken_canonicalize_ids(const tekken_t *tk, const int32_t *in_ids, size_t n_in,
+                               int32_t *out_ids, size_t max_out)
+{
+    if (!tk || !in_ids || n_in == 0 || !out_ids || max_out == 0) return 0;
+    size_t max_bytes = 0;
+    for (size_t i = 0; i < n_in; i++) {
+        int32_t id = in_ids[i];
+        if (id >= 0 && (uint32_t)id < tk->vocab_size && !tk->entries[id].is_special) {
+            max_bytes += tk->entries[id].len;
+        }
+    }
+    uint8_t *buf = max_bytes > 0 ? malloc(max_bytes) : NULL;
+    if (max_bytes > 0 && !buf) return 0;
+    size_t n_out = 0;
+    size_t bpos = 0;
+    for (size_t i = 0; i < n_in && n_out < max_out; i++) {
+        int32_t id = in_ids[i];
+        if (id >= 0 && (uint32_t)id < tk->vocab_size && !tk->entries[id].is_special) {
+            const tekken_entry_t *e = &tk->entries[id];
+            if (e->bytes && e->len > 0) {
+                memcpy(buf + bpos, e->bytes, e->len);
+                bpos += e->len;
+            }
+        } else {
+            if (bpos > 0) {
+                n_out += encode_canonical_plain(tk, buf, bpos, out_ids + n_out, max_out - n_out);
+                bpos = 0;
+            }
+            if (n_out < max_out) out_ids[n_out++] = id;
+        }
+    }
+    if (bpos > 0 && n_out < max_out) {
+        n_out += encode_canonical_plain(tk, buf, bpos, out_ids + n_out, max_out - n_out);
+    }
+    free(buf);
+    return n_out;
 }
 
 static size_t encode_plain(const tekken_t *tk, const uint8_t *s, size_t len,

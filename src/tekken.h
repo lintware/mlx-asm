@@ -34,6 +34,10 @@ int tekken_load(tekken_t *tk, const char *path);
 void tekken_free(tekken_t *tk);
 size_t tekken_encode(const tekken_t *tk, const char *text, size_t len,
                      int32_t *out_ids, size_t max_out, int allow_special);
+size_t tekken_encode_canonical(const tekken_t *tk, const char *text, size_t len,
+                               int32_t *out_ids, size_t max_out);
+size_t tekken_canonicalize_ids(const tekken_t *tk, const int32_t *in_ids, size_t n_in,
+                               int32_t *out_ids, size_t max_out);
 size_t tekken_decode(const tekken_t *tk, int32_t id, char *buf, size_t cap);
 
 #endif
