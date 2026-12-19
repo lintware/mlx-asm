@@ -2042,15 +2042,27 @@ kernel void nc_moe_mxfp4_w1_multi(
 
     nc_small_exp g = groups[tgpig.y];
     uint cnt = g.count;
-    uint ps[4] = { g.p0, g.p1, g.p2, g.p3 };
+    uint p0 = g.p0, p1 = g.p1, p2 = g.p2, p3 = g.p3;
 
-    threadgroup half2 lx[4][384];
-    for (uint m = 0; m < cnt; ++m) {
-        uint tok = ps[m] / 10u;
-        device const float *xp = lat_in + ulong(tok) * 768;
-        for (uint i = tid; i < 384; i += 128) {
-            lx[m][i] = half2(xp[2 * i], xp[2 * i + 1]);
-        }
+    threadgroup half2 lx0[384];
+    threadgroup half2 lx1[384];
+    threadgroup half2 lx2[384];
+    threadgroup half2 lx3[384];
+    {
+        device const float *xp = lat_in + ulong(p0 / 10u) * 768;
+        for (uint i = tid; i < 384; i += 128) lx0[i] = half2(xp[2 * i], xp[2 * i + 1]);
+    }
+    if (cnt > 1) {
+        device const float *xp = lat_in + ulong(p1 / 10u) * 768;
+        for (uint i = tid; i < 384; i += 128) lx1[i] = half2(xp[2 * i], xp[2 * i + 1]);
+    }
+    if (cnt > 2) {
+        device const float *xp = lat_in + ulong(p2 / 10u) * 768;
+        for (uint i = tid; i < 384; i += 128) lx2[i] = half2(xp[2 * i], xp[2 * i + 1]);
+    }
+    if (cnt > 3) {
+        device const float *xp = lat_in + ulong(p3 / 10u) * 768;
+        for (uint i = tid; i < 384; i += 128) lx3[i] = half2(xp[2 * i], xp[2 * i + 1]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2058,11 +2070,12 @@ kernel void nc_moe_mxfp4_w1_multi(
     device const uchar *wb = (ed.w1_shard == 0 ? s0 : s1) + ed.w1_off;
     device const uchar *sb = (ed.w1s_shard == 0 ? s0 : s1) + ed.w1s_off;
 
-    float a0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    float a1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
     uint b_start = lane >> 1;
     uint half_b = (lane & 1u) * 8;
     for (uint b = b_start; b < 24; b += 16) {
+        uint xoff = b * 16 + half_b;
         {
             float sc = e8m0_to_f32(sb[ulong(row0) * 24 + b]);
             device const ushort *wp = (device const ushort *)(wb + ulong(row0) * 384 + b * 16 + half_b);
@@ -2072,11 +2085,29 @@ kernel void nc_moe_mxfp4_w1_multi(
             half2 w2 = E2M1_BYTE_LUT[b1.x], w3 = E2M1_BYTE_LUT[b1.y];
             half2 w4 = E2M1_BYTE_LUT[b2.x], w5 = E2M1_BYTE_LUT[b2.y];
             half2 w6 = E2M1_BYTE_LUT[b3.x], w7 = E2M1_BYTE_LUT[b3.y];
-            for (uint m = 0; m < cnt; ++m) {
-                threadgroup const half2 *xb = lx[m] + b * 16 + half_b;
+            {
+                threadgroup const half2 *xb = lx0 + xoff;
                 half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
                         + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
-                a0[m] += float(d.x + d.y) * sc;
+                a00 += float(d.x + d.y) * sc;
+            }
+            if (cnt > 1) {
+                threadgroup const half2 *xb = lx1 + xoff;
+                half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                        + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+                a01 += float(d.x + d.y) * sc;
+            }
+            if (cnt > 2) {
+                threadgroup const half2 *xb = lx2 + xoff;
+                half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                        + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+                a02 += float(d.x + d.y) * sc;
+            }
+            if (cnt > 3) {
+                threadgroup const half2 *xb = lx3 + xoff;
+                half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                        + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+                a03 += float(d.x + d.y) * sc;
             }
         }
         {
@@ -2088,21 +2119,60 @@ kernel void nc_moe_mxfp4_w1_multi(
             half2 w2 = E2M1_BYTE_LUT[b1.x], w3 = E2M1_BYTE_LUT[b1.y];
             half2 w4 = E2M1_BYTE_LUT[b2.x], w5 = E2M1_BYTE_LUT[b2.y];
             half2 w6 = E2M1_BYTE_LUT[b3.x], w7 = E2M1_BYTE_LUT[b3.y];
-            for (uint m = 0; m < cnt; ++m) {
-                threadgroup const half2 *xb = lx[m] + b * 16 + half_b;
+            {
+                threadgroup const half2 *xb = lx0 + xoff;
                 half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
                         + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
-                a1[m] += float(d.x + d.y) * sc;
+                a10 += float(d.x + d.y) * sc;
+            }
+            if (cnt > 1) {
+                threadgroup const half2 *xb = lx1 + xoff;
+                half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                        + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+                a11 += float(d.x + d.y) * sc;
+            }
+            if (cnt > 2) {
+                threadgroup const half2 *xb = lx2 + xoff;
+                half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                        + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+                a12 += float(d.x + d.y) * sc;
+            }
+            if (cnt > 3) {
+                threadgroup const half2 *xb = lx3 + xoff;
+                half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                        + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+                a13 += float(d.x + d.y) * sc;
             }
         }
     }
-    for (uint m = 0; m < cnt; ++m) {
-        float v0 = simd_sum(a0[m]);
-        float v1 = simd_sum(a1[m]);
+    a00 = simd_sum(a00); a10 = simd_sum(a10);
+    if (lane == 0) {
+        ulong dst = ulong(p0) * 4096 + row0;
+        moe_hid[dst + 0] = half(nc_clamped_relu2(a00));
+        moe_hid[dst + 1] = half(nc_clamped_relu2(a10));
+    }
+    if (cnt > 1) {
+        a01 = simd_sum(a01); a11 = simd_sum(a11);
         if (lane == 0) {
-            ulong dst = ulong(ps[m]) * 4096 + row0;
-            moe_hid[dst + 0] = half(nc_clamped_relu2(v0));
-            moe_hid[dst + 1] = half(nc_clamped_relu2(v1));
+            ulong dst = ulong(p1) * 4096 + row0;
+            moe_hid[dst + 0] = half(nc_clamped_relu2(a01));
+            moe_hid[dst + 1] = half(nc_clamped_relu2(a11));
+        }
+    }
+    if (cnt > 2) {
+        a02 = simd_sum(a02); a12 = simd_sum(a12);
+        if (lane == 0) {
+            ulong dst = ulong(p2) * 4096 + row0;
+            moe_hid[dst + 0] = half(nc_clamped_relu2(a02));
+            moe_hid[dst + 1] = half(nc_clamped_relu2(a12));
+        }
+    }
+    if (cnt > 3) {
+        a03 = simd_sum(a03); a13 = simd_sum(a13);
+        if (lane == 0) {
+            ulong dst = ulong(p3) * 4096 + row0;
+            moe_hid[dst + 0] = half(nc_clamped_relu2(a03));
+            moe_hid[dst + 1] = half(nc_clamped_relu2(a13));
         }
     }
 }
@@ -2126,15 +2196,20 @@ kernel void nc_moe_mxfp4_w2_multi(
 
     nc_small_exp g = groups[tgpig.y];
     uint cnt = g.count;
-    uint ps[4] = { g.p0, g.p1, g.p2, g.p3 };
+    uint p0 = g.p0, p1 = g.p1, p2 = g.p2, p3 = g.p3;
     nc_expert_desc ed = descs[g.exp_id];
     device const uchar *wb = (ed.w2_shard == 0 ? s0 : s1) + ed.w2_off;
     device const uchar *sb = (ed.w2s_shard == 0 ? s0 : s1) + ed.w2s_off;
+    device const half2 *xp0 = (device const half2 *)(moe_hid + ulong(p0) * 4096);
+    device const half2 *xp1 = (device const half2 *)(moe_hid + ulong(p1) * 4096);
+    device const half2 *xp2 = (device const half2 *)(moe_hid + ulong(p2) * 4096);
+    device const half2 *xp3 = (device const half2 *)(moe_hid + ulong(p3) * 4096);
 
-    float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     uint b_start = lane >> 1;
     uint half_b = (lane & 1u) * 8;
     for (uint b = b_start; b < 128; b += 16) {
+        uint xoff = b * 16 + half_b;
         float sc = e8m0_to_f32(sb[ulong(row) * 128 + b]);
         device const ushort *wp = (device const ushort *)(wb + ulong(row) * 2048 + b * 16 + half_b);
         uchar2 b0 = as_type<uchar2>(wp[0]), b1 = as_type<uchar2>(wp[1]);
@@ -2143,18 +2218,44 @@ kernel void nc_moe_mxfp4_w2_multi(
         half2 w2 = E2M1_BYTE_LUT[b1.x], w3 = E2M1_BYTE_LUT[b1.y];
         half2 w4 = E2M1_BYTE_LUT[b2.x], w5 = E2M1_BYTE_LUT[b2.y];
         half2 w6 = E2M1_BYTE_LUT[b3.x], w7 = E2M1_BYTE_LUT[b3.y];
-        for (uint m = 0; m < cnt; ++m) {
-            device const half2 *xb = (device const half2 *)(moe_hid + ulong(ps[m]) * 4096) + b * 16 + half_b;
+        {
+            device const half2 *xb = xp0 + xoff;
             half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
                     + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
-            a[m] += float(d.x + d.y) * sc;
+            a0 += float(d.x + d.y) * sc;
+        }
+        if (cnt > 1) {
+            device const half2 *xb = xp1 + xoff;
+            half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                    + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+            a1 += float(d.x + d.y) * sc;
+        }
+        if (cnt > 2) {
+            device const half2 *xb = xp2 + xoff;
+            half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                    + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+            a2 += float(d.x + d.y) * sc;
+        }
+        if (cnt > 3) {
+            device const half2 *xb = xp3 + xoff;
+            half2 d = w0 * xb[0] + w1 * xb[1] + w2 * xb[2] + w3 * xb[3]
+                    + w4 * xb[4] + w5 * xb[5] + w6 * xb[6] + w7 * xb[7];
+            a3 += float(d.x + d.y) * sc;
         }
     }
-    for (uint m = 0; m < cnt; ++m) {
-        float v = simd_sum(a[m]) * topk_w[ps[m]];
-        if (lane == 0) {
-            pair_out[ulong(ps[m]) * 768 + row] = v;
-        }
+    a0 = simd_sum(a0) * topk_w[p0];
+    if (lane == 0) pair_out[ulong(p0) * 768 + row] = a0;
+    if (cnt > 1) {
+        a1 = simd_sum(a1) * topk_w[p1];
+        if (lane == 0) pair_out[ulong(p1) * 768 + row] = a1;
+    }
+    if (cnt > 2) {
+        a2 = simd_sum(a2) * topk_w[p2];
+        if (lane == 0) pair_out[ulong(p2) * 768 + row] = a2;
+    }
+    if (cnt > 3) {
+        a3 = simd_sum(a3) * topk_w[p3];
+        if (lane == 0) pair_out[ulong(p3) * 768 + row] = a3;
     }
 }
 

@@ -464,7 +464,7 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                 [enc dispatchThreadgroups:MTLSizeMake((w->N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else if (w->qmode == NC_Q_Q8) {
-            int r2 = (w->N >= 4096);
+            int r2 = (w->N >= 768);
             [enc setComputePipelineState:(r2 ? c->p_matvec_q8_multi_2r : c->p_matvec_q8_multi)];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:w->buf offset:w->off atIndex:1];
@@ -474,7 +474,7 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             uint32_t gx = r2 ? ((w->N + 7) / 8) : ((w->N + 3) / 4);
             [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            int r2 = (w->N >= 4096);
+            int r2 = (w->N >= 768);
             [enc setComputePipelineState:(r2 ? c->p_matvec_q4a_multi_2r : c->p_matvec_q4a_multi)];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:w->buf offset:w->off atIndex:1];
