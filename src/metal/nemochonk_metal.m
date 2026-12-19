@@ -1919,12 +1919,91 @@ static int32_t nc_spec_accept_or_sample(const nc_dist_t *d, int32_t draft_id,
 @implementation NCEngineBox
 @end
 
+#define NC_MAX_CKPTS 16
+
+typedef struct {
+    size_t   len;
+    uint64_t stamp;
+    int32_t *tokens;
+    void    *gdp_S;
+    void    *gdp_conv;
+} nc_ckpt_t;
+
 struct nc_engine {
     void *box;
     pthread_mutex_t mu;
     char dev_name[128];
     char quant_name[32];
+    int32_t *live_ids;
+    size_t live_len;
+    size_t live_cap;
+    size_t gdp_s_bytes;
+    size_t gdp_c_bytes;
+    uint64_t ckpt_clock;
+    nc_ckpt_t ckpts[NC_MAX_CKPTS];
 };
+
+static void nc_save_ckpt(nc_engine_t *eng, nc_ctx_t *c, size_t len)
+{
+    if (!eng || !eng->live_ids || len < 16 || len >= c->max_ctx || c->n_gdp <= 0) return;
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < NC_MAX_CKPTS; i++) {
+        if (eng->ckpts[i].len == len && eng->ckpts[i].tokens &&
+            memcmp(eng->ckpts[i].tokens, eng->live_ids, len * sizeof(int32_t)) == 0) {
+            slot = i;
+            break;
+        }
+        if (!eng->ckpts[i].gdp_S) {
+            slot = i;
+            break;
+        }
+        if (eng->ckpts[i].stamp < oldest) {
+            oldest = eng->ckpts[i].stamp;
+            slot = i;
+        }
+    }
+    if (slot < 0) return;
+    nc_ckpt_t *cp = &eng->ckpts[slot];
+    if (!cp->gdp_S) {
+        cp->gdp_S = malloc((size_t)c->n_gdp * eng->gdp_s_bytes);
+        cp->gdp_conv = malloc((size_t)c->n_gdp * eng->gdp_c_bytes);
+        if (!cp->gdp_S || !cp->gdp_conv) {
+            free(cp->gdp_S);
+            free(cp->gdp_conv);
+            cp->gdp_S = NULL;
+            cp->gdp_conv = NULL;
+            return;
+        }
+    }
+    int32_t *ntoks = malloc(len * sizeof(int32_t));
+    if (!ntoks) return;
+    memcpy(ntoks, eng->live_ids, len * sizeof(int32_t));
+    free(cp->tokens);
+    cp->tokens = ntoks;
+    cp->len = len;
+    cp->stamp = ++eng->ckpt_clock;
+    for (int g = 0; g < c->n_gdp; g++) {
+        nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
+        memcpy((uint8_t *)cp->gdp_S + (size_t)g * eng->gdp_s_bytes,
+               ly->gdp_S.contents, eng->gdp_s_bytes);
+        memcpy((uint8_t *)cp->gdp_conv + (size_t)g * eng->gdp_c_bytes,
+               ly->gdp_conv.contents, eng->gdp_c_bytes);
+    }
+}
+
+static void nc_restore_ckpt(nc_engine_t *eng, nc_ctx_t *c, int slot)
+{
+    nc_ckpt_t *cp = &eng->ckpts[slot];
+    cp->stamp = ++eng->ckpt_clock;
+    for (int g = 0; g < c->n_gdp; g++) {
+        nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
+        memcpy(ly->gdp_S.contents,
+               (uint8_t *)cp->gdp_S + (size_t)g * eng->gdp_s_bytes, eng->gdp_s_bytes);
+        memcpy(ly->gdp_conv.contents,
+               (uint8_t *)cp->gdp_conv + (size_t)g * eng->gdp_c_bytes, eng->gdp_c_bytes);
+    }
+}
 
 nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
                               uint32_t max_ctx, int n_draft)
@@ -1950,6 +2029,10 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
         const char *qn = box->c.qmode == NC_Q_BF16 ? "BF16+MXFP4"
                        : (box->c.qmode == NC_Q_Q8 ? "Q8+MXFP4" : "Q4A+MXFP4");
         snprintf(eng->quant_name, sizeof(eng->quant_name), "%s", qn);
+        eng->live_cap = box->c.max_ctx;
+        eng->live_ids = malloc(eng->live_cap * sizeof(int32_t));
+        eng->gdp_s_bytes = (size_t)NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float);
+        eng->gdp_c_bytes = (size_t)NC_GDP_QKV_C * 3 * sizeof(float);
         return eng;
     }
 }
@@ -1957,6 +2040,12 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
 void nc_engine_destroy(nc_engine_t *eng)
 {
     if (!eng) return;
+    for (int i = 0; i < NC_MAX_CKPTS; i++) {
+        free(eng->ckpts[i].tokens);
+        free(eng->ckpts[i].gdp_S);
+        free(eng->ckpts[i].gdp_conv);
+    }
+    free(eng->live_ids);
     @autoreleasepool {
         if (eng->box) {
             NCEngineBox *box = (__bridge_transfer NCEngineBox *)eng->box;
@@ -2040,14 +2129,43 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
             if (rng == 0) rng = 0x9e3779b97f4a7c15ULL;
         }
 
-        nc_reset_states(c);
-        nc_alloc_scratch(c, n_prompt);
+        size_t live_lcp = 0;
+        size_t max_cmp = eng->live_len < n_prompt ? eng->live_len : n_prompt;
+        if (eng->live_ids) {
+            while (live_lcp < max_cmp && eng->live_ids[live_lcp] == prompt_ids[live_lcp]) {
+                live_lcp++;
+            }
+        }
+        size_t cached_prefix = 0;
+        int best_cp = -1;
+        for (int i = 0; i < NC_MAX_CKPTS; i++) {
+            size_t L = eng->ckpts[i].len;
+            if (L > cached_prefix && L < n_prompt && L <= live_lcp &&
+                eng->ckpts[i].tokens &&
+                memcmp(eng->ckpts[i].tokens, prompt_ids, L * sizeof(int32_t)) == 0) {
+                cached_prefix = L;
+                best_cp = i;
+            }
+        }
+        if (best_cp >= 0) {
+            nc_restore_ckpt(eng, c, best_cp);
+        } else {
+            nc_reset_states(c);
+            cached_prefix = 0;
+        }
+        if (eng->live_ids) {
+            memcpy(eng->live_ids + cached_prefix, prompt_ids + cached_prefix,
+                   (n_prompt - cached_prefix) * sizeof(int32_t));
+            eng->live_len = n_prompt;
+        }
+        size_t new_prefill = n_prompt - cached_prefix;
+        nc_alloc_scratch(c, new_prefill);
 
         double t_pf0 = nc_now();
         double gpu_pf = 0.0;
         int32_t next = -1;
         int32_t draft[4] = { 0, 0, 0, 0 };
-        uint32_t pos = 0;
+        uint32_t pos = (uint32_t)cached_prefix;
         int32_t *mtp_ids = c->use_mtp ? malloc(c->pf_chunk * sizeof(int32_t)) : NULL;
         while (pos < n_prompt) {
             uint32_t chunk = (uint32_t)(n_prompt - pos);
@@ -2073,7 +2191,11 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 }
             }
             pos += chunk;
+            if (!is_last && (pos % 1024u == 0u)) {
+                nc_save_ckpt(eng, c, pos);
+            }
         }
+        nc_save_ckpt(eng, c, n_prompt);
         double t_pf = nc_now() - t_pf0;
         free(mtp_ids);
 
@@ -2097,13 +2219,21 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     break;
                 }
                 if (step + 1 >= max_new || pos >= c->max_ctx) break;
-                next = nc_forward_chunk(c, &next, 1, pos, 1, 0, &gpu_dec);
+                int32_t feed_tok = next;
+                next = nc_forward_chunk(c, &feed_tok, 1, pos, 1, 0, &gpu_dec);
+                if (eng->live_ids && pos < eng->live_cap) {
+                    eng->live_ids[pos] = feed_tok;
+                    eng->live_len = (size_t)pos + 1;
+                }
                 if (do_sample) {
                     nc_dist_t dn;
                     nc_build_dist((const float *)c->b_logits.contents, temp, top_p, &dn);
                     next = nc_sample_dist(&dn, &rng);
                 }
                 pos++;
+            }
+            if (eng->live_len > n_prompt) {
+                nc_save_ckpt(eng, c, eng->live_len);
             }
         } else {
             if (next < 0 || next == c->tk.eos_id) {
@@ -2122,6 +2252,10 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     if (pos + (uint32_t)cur_d >= c->max_ctx) cur_d = (int)(c->max_ctx - pos) - 1;
                     if (cur_d <= 0) {
                         int32_t nt = nc_forward_chunk(c, &cur_tok, 1, pos, 1, 0, &gpu_ver);
+                        if (eng->live_ids && pos < eng->live_cap) {
+                            eng->live_ids[pos] = cur_tok;
+                            eng->live_len = (size_t)pos + 1;
+                        }
                         if (do_sample) {
                             nc_dist_t dn;
                             nc_build_dist((const float *)c->b_logits.contents, temp, top_p, &dn);
@@ -2197,6 +2331,12 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     memcpy(c->b_mtp_h_prev.contents,
                            (const float *)c->b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
                            NC_DIM * sizeof(float));
+                    if (eng->live_ids) {
+                        for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
+                            eng->live_ids[pos + j] = v_ids[j];
+                        }
+                        eng->live_len = (size_t)pos + n_acc;
+                    }
                     pos += n_acc;
                     cur_tok = v_pred[k];
                 }
@@ -2205,14 +2345,20 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         }
         double t_dec = nc_now() - t_dec0;
 
+        int dec_steps = n_gen > 1 ? (n_gen - 1) : 1;
+        double pf_tps = (double)new_prefill / (t_pf > 0.0 ? t_pf : 1e-9);
+        double dec_tps = (double)dec_steps / (t_dec > 0.0 ? t_dec : 1e-9);
+        fprintf(stderr, "[nemochonk] prefill: %zu cached + %zu new = %zu total (%.1f ms, %.1f tok/s) | decode: %d tok (%.1f tok/s)\n",
+                cached_prefix, new_prefill, n_prompt, t_pf * 1e3, pf_tps, n_gen, dec_tps);
+
         if (out_stats) {
-            int dec_steps = n_gen > 1 ? (n_gen - 1) : 1;
             out_stats->prompt_tokens = n_prompt;
+            out_stats->cached_tokens = cached_prefix;
             out_stats->gen_tokens = n_gen;
             out_stats->prefill_sec = t_pf;
             out_stats->decode_sec = t_dec;
-            out_stats->prefill_tps = (double)n_prompt / (t_pf > 0.0 ? t_pf : 1e-9);
-            out_stats->decode_tps = (double)dec_steps / (t_dec > 0.0 ? t_dec : 1e-9);
+            out_stats->prefill_tps = pf_tps;
+            out_stats->decode_tps = dec_tps;
             out_stats->gpu_decode_tps = (double)dec_steps / (gpu_dec > 0.0 ? gpu_dec : 1e-9);
             out_stats->accept_rate = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
             out_stats->stop_reason = stop_reason;
