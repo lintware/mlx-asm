@@ -117,6 +117,11 @@ typedef struct {
     id<MTLComputePipelineState> p_matvec_bf16_multi;
     id<MTLComputePipelineState> p_matvec_q8;
     id<MTLComputePipelineState> p_matvec_q8_1r;
+    id<MTLComputePipelineState> p_matvec_q8_u4_1r;
+    id<MTLComputePipelineState> p_matvec_q8_regmma_s4_1t;
+    id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t;
+    id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t_pipe;
+    id<MTLComputePipelineState> p_matvec_q8_regmma_s8_1t;
     id<MTLComputePipelineState> p_matvec_q8_multi;
     id<MTLComputePipelineState> p_matvec_q8_multi_2r;
     id<MTLComputePipelineState> p_matvec_q4a;
@@ -519,14 +524,24 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                 [enc dispatchThreadgroups:MTLSizeMake((w->N + 7) / 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else if (w->qmode == NC_Q_Q8) {
-            int r1 = (w->N <= 3072);
-            [enc setComputePipelineState:(r1 ? c->p_matvec_q8_1r : c->p_matvec_q8)];
+            id<MTLComputePipelineState> pso;
+            uint32_t gx;
+            if ((w->K % 512 == 0) && w->N <= 1024) {
+                pso = c->p_matvec_q8_u4_1r;
+                gx = (w->N + 3) / 4;
+            } else if (w->N <= 3072 || w->N >= 8192) {
+                pso = c->p_matvec_q8_1r;
+                gx = (w->N + 3) / 4;
+            } else {
+                pso = c->p_matvec_q8;
+                gx = (w->N + 7) / 8;
+            }
+            [enc setComputePipelineState:pso];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:w->buf offset:w->off atIndex:1];
             [enc setBuffer:w->buf offset:w->sc_off atIndex:2];
             [enc setBuffer:X offset:x_off atIndex:3];
             [enc setBuffer:Y offset:y_off atIndex:4];
-            uint32_t gx = r1 ? ((w->N + 3) / 4) : ((w->N + 7) / 8);
             [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             int r1 = (w->N <= 3072);
@@ -538,24 +553,50 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             uint32_t gx = r1 ? ((w->N + 3) / 4) : ((w->N + 7) / 8);
             [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    } else if (w->qmode == NC_Q_Q8 && T <= 16 && (w->K % 64 == 0)) {
+        uint32_t gy = (T + 7) / 8;
+        id<MTLComputePipelineState> pso;
+        uint32_t gx, tg = 128;
+        if (w->N <= 1024) {
+            pso = c->p_matvec_q8_regmma_s8_1t;
+            gx = (w->N + 7) / 8;
+            tg = 256;
+        } else if (w->N >= 16384 && T <= 8) {
+            pso = c->p_matvec_q8_regmma_s4_2t_pipe;
+            gx = (w->N + 15) / 16;
+        } else if (w->N <= 3072 && T <= 8) {
+            pso = c->p_matvec_q8_regmma_s4_1t;
+            gx = (w->N + 7) / 8;
+        } else {
+            pso = c->p_matvec_q8_regmma_s4_2t;
+            gx = (w->N + 15) / 16;
+        }
+        [enc setComputePipelineState:pso];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+        [enc setBuffer:w->buf offset:w->off atIndex:1];
+        [enc setBuffer:w->buf offset:w->sc_off atIndex:2];
+        [enc setBuffer:X offset:x_off atIndex:3];
+        [enc setBuffer:Y offset:y_off atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    } else if (w->qmode == NC_Q_BF16 && T <= 8) {
+        uint32_t gy = (T + 3) / 4;
+        if (w->N <= 512) {
+            [enc setComputePipelineState:c->p_matvec_bf16_1r_multi];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:w->buf offset:w->off atIndex:1];
+            [enc setBuffer:X offset:x_off atIndex:2];
+            [enc setBuffer:Y offset:y_off atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(w->N, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:c->p_matvec_bf16_multi];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:w->buf offset:w->off atIndex:1];
+            [enc setBuffer:X offset:x_off atIndex:2];
+            [enc setBuffer:Y offset:y_off atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((w->N + 3) / 4, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else if (T <= 4) {
-        if (w->qmode == NC_Q_BF16) {
-            if (w->N <= 512) {
-                [enc setComputePipelineState:c->p_matvec_bf16_1r_multi];
-                [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
-                [enc setBuffer:w->buf offset:w->off atIndex:1];
-                [enc setBuffer:X offset:x_off atIndex:2];
-                [enc setBuffer:Y offset:y_off atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(w->N, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            } else {
-                [enc setComputePipelineState:c->p_matvec_bf16_multi];
-                [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
-                [enc setBuffer:w->buf offset:w->off atIndex:1];
-                [enc setBuffer:X offset:x_off atIndex:2];
-                [enc setBuffer:Y offset:y_off atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((w->N + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
-        } else if (w->qmode == NC_Q_Q8) {
+        if (w->qmode == NC_Q_Q8) {
             int r2 = (w->N >= 768);
             [enc setComputePipelineState:(r2 ? c->p_matvec_q8_multi_2r : c->p_matvec_q8_multi)];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
@@ -849,6 +890,11 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_matvec_bf16_multi = nc_make_pso(c, "nc_matvec_bf16_multi");
     c->p_matvec_q8 = nc_make_pso(c, "nc_matvec_q8");
     c->p_matvec_q8_1r = nc_make_pso(c, "nc_matvec_q8_1r");
+    c->p_matvec_q8_u4_1r = nc_make_pso(c, "nc_matvec_q8_u4_1r");
+    c->p_matvec_q8_regmma_s4_1t = nc_make_pso(c, "nc_matvec_q8_regmma_s4_1t");
+    c->p_matvec_q8_regmma_s4_2t = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t");
+    c->p_matvec_q8_regmma_s4_2t_pipe = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t_pipe");
+    c->p_matvec_q8_regmma_s8_1t = nc_make_pso(c, "nc_matvec_q8_regmma_s8_1t");
     c->p_matvec_q8_multi = nc_make_pso(c, "nc_matvec_q8_multi");
     c->p_matvec_q8_multi_2r = nc_make_pso(c, "nc_matvec_q8_multi_2r");
     c->p_matvec_q4a = nc_make_pso(c, "nc_matvec_q4a");
@@ -1174,7 +1220,7 @@ static void nc_fill_mtp_emb_cpu(nc_ctx_t *c, const int32_t *ids, uint32_t T)
 static void nc_enc_router_step(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, const nc_layer_t *ly, uint32_t T)
 {
     if (T >= 2 && T <= 4) {
-        uint32_t rcfg[4] = { NC_MOE_E, T, NC_MOE_HID / 8, NC_MOE_LAT / 4 };
+        uint32_t rcfg[4] = { NC_MOE_E, T, NC_MOE_HID / 64, NC_MOE_LAT / 16 };
         [enc setComputePipelineState:c->p_moe_router_group_small];
         [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
         [enc setBuffer:c->b_router_logits offset:0 atIndex:1];
@@ -1237,7 +1283,7 @@ static void nc_enc_moe_w1_step(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, co
         [enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
         [enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
         [enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
-        [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 16, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 8, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else if (T <= 4) {
         [enc setComputePipelineState:c->p_moe_w1_multi];
         [enc setBytes:m1cfg length:sizeof(m1cfg) atIndex:0];
@@ -2586,31 +2632,67 @@ static void nc_profile_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_
             [_enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         });
         NC_TIME_OP("lat_down", nc_enc_linear(c, _enc, &ly->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, T, 0));
-        NC_TIME_OP("moe_w1", {
-            uint32_t m1cfg[4] = { NC_MOE_HID, 0, 0, 0 };
-            [_enc setComputePipelineState:c->p_moe_w1_dec];
-            [_enc setBytes:m1cfg length:sizeof(m1cfg) atIndex:0];
-            [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
-            [_enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
-            [_enc setBuffer:c->b_lat_in offset:0 atIndex:3];
-            [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
-            [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
-            [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
-            [_enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 16, NC_MOE_K, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        });
-        NC_TIME_OP("moe_w2", {
-            uint32_t m2cfg[4] = { NC_MOE_LAT, 0, 0, 0 };
-            [_enc setComputePipelineState:c->p_moe_w2_dec];
-            [_enc setBytes:m2cfg length:sizeof(m2cfg) atIndex:0];
-            [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
-            [_enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
-            [_enc setBuffer:c->b_topk_w offset:0 atIndex:3];
-            [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
-            [_enc setBuffer:c->b_pair_out offset:0 atIndex:5];
-            [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:6];
-            [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:7];
-            [_enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 8, NC_MOE_K, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        });
+        if (T == 1) {
+            NC_TIME_OP("moe_w1", {
+                uint32_t m1cfg[4] = { NC_MOE_HID, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_moe_w1_dec];
+                [_enc setBytes:m1cfg length:sizeof(m1cfg) atIndex:0];
+                [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
+                [_enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
+                [_enc setBuffer:c->b_lat_in offset:0 atIndex:3];
+                [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
+                [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
+                [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
+                [_enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 8, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+            NC_TIME_OP("moe_w2", {
+                uint32_t m2cfg[4] = { NC_MOE_LAT, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_moe_w2_dec];
+                [_enc setBytes:m2cfg length:sizeof(m2cfg) atIndex:0];
+                [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
+                [_enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
+                [_enc setBuffer:c->b_topk_w offset:0 atIndex:3];
+                [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
+                [_enc setBuffer:c->b_pair_out offset:0 atIndex:5];
+                [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:6];
+                [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:7];
+                [_enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 8, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+        } else {
+            NC_TIME_OP("moe_grp+w1", {
+                uint32_t gcfg[4] = { T * NC_MOE_K, NC_MOE_HID / 64, NC_MOE_LAT / 16, 0 };
+                [_enc setComputePipelineState:c->p_moe_group_small];
+                [_enc setBytes:gcfg length:sizeof(gcfg) atIndex:0];
+                [_enc setBuffer:c->b_topk_ids offset:0 atIndex:1];
+                [_enc setBuffer:c->b_moe_tiles offset:0 atIndex:2];
+                [_enc setBuffer:c->b_ind_w1 offset:0 atIndex:3];
+                [_enc setBuffer:c->b_ind_w2 offset:0 atIndex:4];
+                [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                uint32_t m1cfg[4] = { NC_MOE_HID, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_moe_w1_multi];
+                [_enc setBytes:m1cfg length:sizeof(m1cfg) atIndex:0];
+                [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
+                [_enc setBuffer:c->b_moe_tiles offset:0 atIndex:2];
+                [_enc setBuffer:c->b_lat_in offset:0 atIndex:3];
+                [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
+                [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
+                [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
+                [_enc dispatchThreadgroupsWithIndirectBuffer:c->b_ind_w1 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+            NC_TIME_OP("moe_w2", {
+                uint32_t m2cfg[4] = { NC_MOE_LAT, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_moe_w2_multi];
+                [_enc setBytes:m2cfg length:sizeof(m2cfg) atIndex:0];
+                [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
+                [_enc setBuffer:c->b_moe_tiles offset:0 atIndex:2];
+                [_enc setBuffer:c->b_topk_w offset:0 atIndex:3];
+                [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
+                [_enc setBuffer:c->b_pair_out offset:0 atIndex:5];
+                [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:6];
+                [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:7];
+                [_enc dispatchThreadgroupsWithIndirectBuffer:c->b_ind_w2 indirectBufferOffset:0 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+        }
         NC_TIME_OP("red10_norm", {
             uint32_t redcfg[4] = { NC_MOE_LAT, 0, 0, 0 };
             [_enc setComputePipelineState:c->p_moe_red10];
