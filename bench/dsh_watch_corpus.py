@@ -1874,6 +1874,15 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "and (5) function sampleArReflectanceRgb(cosTheta: number, spec: SapphireOptics): [number, number, number]. "
             "Keep your thinking to 2 sentences and output the full TypeScript code immediately."
         ),
+        "decode_followup_instruction_realistic": (
+            "Tool result received. Now, WITHOUT calling any tool, output the complete "
+            "updated src/watch/pbrMaterials.ts file from our workspace above in a single "
+            "TypeScript code block, applying two upgrades: (1) add `dispersion: 0.018` "
+            "to `sapphireGlass` based on the search result, and (2) export a helper "
+            "`disposeWatchMaterialLibrary(lib: WatchMaterialLibrary): void` that disposes "
+            "all 10 materials cleanly. Keep your thinking brief and output the full file."
+        ),
+        "code_markers_realistic": ["createWatchMaterialLibrary", "0.018", "disposeWatchMaterialLibrary", "MeshPhysicalMaterial"],
         "code_markers": ["export", "interface", "1.77", "function"],
     },
     "16k": {
@@ -1897,6 +1906,15 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "{ center: number; third: number; fourth: number; cage: number }. Keep your "
             "thinking to 2 sentences and output the full TypeScript code immediately."
         ),
+        "decode_followup_instruction_realistic": (
+            "Tool result received. Now, WITHOUT calling any tool, output the complete "
+            "updated src/watch/tourbillonCage.ts file from our workspace above in a single "
+            "TypeScript code block, applying two upgrades: (1) fix "
+            "`computeTorqueDefectBugForReview()` to return `this.params.impulseTorqueNm * 1.0`, "
+            "and (2) add a `reset(amplitudeDeg?: number): void` method on "
+            "`TourbillonKinematicsEngine`. Keep your thinking brief and output the full file."
+        ),
+        "code_markers_realistic": ["TourbillonKinematicsEngine", "impulseTorqueNm", "reset", "EscapementTelemetry"],
         "code_markers": ["class", "export", "Escapement", "function"],
     },
     "32k": {
@@ -1921,6 +1939,14 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "reflection written to gl_FragColor, and (3) function defaultSapphireUniforms(exposure: number). "
             "Keep your thinking to 2 sentences and output the full code immediately."
         ),
+        "decode_followup_instruction_realistic": (
+            "Tool result received. Now, WITHOUT calling any tool, output the complete "
+            "updated src/shaders/guillocheDial.glsl.ts file from our workspace above in a "
+            "single TypeScript code block, applying two upgrades: (1) add a `uniform float uExposure;` "
+            "applied before `gl_FragColor`, and (2) export `createGuillocheUniforms()` returning "
+            "the default Three.js uniform dictionary. Keep your thinking brief and output the full file."
+        ),
+        "code_markers_realistic": ["GUILLOCHE_DIAL_FRAGMENT", "uExposure", "createGuillocheUniforms", "gl_FragColor"],
         "code_markers": ["uniform", "varying", "gl_FragColor", "export"],
     },
     "48k": {
@@ -1944,6 +1970,15 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "{ fpsText: string; beatText: string; powerText: string; chronoText: string } and dispose(): void. "
             "Keep your thinking to 2 sentences and output the full TypeScript code immediately."
         ),
+        "decode_followup_instruction_realistic": (
+            "Tool result received and file written cleanly. Now, WITHOUT calling any tool, "
+            "output the complete updated src/watch/configuratorStore.ts file from our workspace "
+            "above in a single TypeScript code block, applying two upgrades: (1) add a "
+            "`lastSplitLapSec: number` field initialized to `0.0` (add it directly on WatchStore), "
+            "and (2) add a `recordSplitLap: () => void` action saving `chronographElapsedSec` "
+            "into `lastSplitLapSec`. Keep your thinking brief and output the full file."
+        ),
+        "code_markers_realistic": ["useWatchStore", "lastSplitLapSec", "recordSplitLap", "chronographElapsedSec"],
         "code_markers": ["export", "class", "dispose", "interface"],
     },
 }

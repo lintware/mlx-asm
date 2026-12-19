@@ -910,6 +910,7 @@ def run_single_trial(
     save_outputs: bool = False,
     reasoning_effort: Optional[str] = None,
     session_tag: str = "dsh-watch-fixed",
+    workload: str = "realistic",
 ) -> Dict[str, Any]:
     health_info = fetch_server_health(base_url)
     max_ctx = int((health_info.get("health") or {}).get("max_ctx", 65536))
@@ -1049,9 +1050,19 @@ def run_single_trial(
                     "content": f"Tool execution error: malformed tool call recorded for tier {tier_key}.",
                 })
 
+        decode_instr = (
+            spec["decode_followup_instruction_realistic"]
+            if workload == "realistic"
+            else spec["decode_followup_instruction"]
+        )
+        decode_markers = (
+            spec["code_markers_realistic"]
+            if workload == "realistic"
+            else spec["code_markers"]
+        )
         messages.append({
             "role": "user",
-            "content": spec["decode_followup_instruction"],
+            "content": decode_instr,
         })
 
         turn_counter += 1
@@ -1084,7 +1095,7 @@ def run_single_trial(
             stream_res=d_res,
             require_tool=False,
             expected_tools=[],
-            code_markers=spec["code_markers"],
+            code_markers=decode_markers,
             min_expected_cache_pct=85.0,
             prev_prompt_tokens=prev_prompt_tokens,
             save_outputs=save_outputs,
@@ -1352,7 +1363,7 @@ def format_markdown_report(result: Dict[str, Any]) -> str:
         "",
         f"- Target URL: `{result['target_url']}`" + (f" | Ref: `{result['git_ref']}`" if result.get("git_ref") else ""),
         f"- Device / Engine: `{health.get('device', 'unknown')}` | `{health.get('model', 'unknown')}` | `{health.get('quant', 'unknown')}` | MTP={health.get('mtp', 'unknown')} (draft={health.get('n_draft', 'unknown')}) | max_ctx={health.get('max_ctx', 'unknown')}",
-        f"- Trials: {agg['trials_count']} | Temp: {result['config']['temperature']} | Seed: {result['config']['seed']} | Target Steady-State Floor: {agg['target_steady_tps']:.1f} tok/s",
+        f"- Trials: {agg['trials_count']} | Workload: {result['config'].get('workload', 'realistic')} | Temp: {result['config']['temperature']} | Seed: {result['config']['seed']} | Target Steady-State Floor: {agg['target_steady_tps']:.1f} tok/s",
         f"- GPU Contention Detected: {agg['gpu_contention_detected']} | Work Verified: {agg['work_verified']}",
         f"- Gate Verdict: **{agg['gate_verdict']}**",
         f"- Steady-State Decode Floor (all tiers): **{agg['steady_decode_floor_server_tps']:.2f} tok/s** server / **{agg['steady_decode_floor_client_tps']:.2f} tok/s** client (16K-48K floor: **{agg['steady_decode_floor_16k_48k_server_tps']:.2f}** srv / **{agg['steady_decode_floor_16k_48k_client_tps']:.2f}** cli)",
@@ -1478,6 +1489,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--decode-tokens", type=int, default=1024, help="Max tokens for steady-state code generation turns")
     parser.add_argument("--tool-max-tokens", type=int, default=768, help="Max tokens for tool-calling turns")
     parser.add_argument("--reasoning-effort", default="low", help="Optional reasoning_effort setting (low, medium, high, off, none)")
+    parser.add_argument("--workload", default="realistic", choices=["realistic", "greenfield"], help="Decode workload mode: realistic (in-context DSH file upgrade + codegen) or greenfield (from-scratch algorithm design)")
     parser.add_argument("--session-id", default=None, help="Fixed session tag (auto-unique per trial when omitted and not parity-checking)")
     parser.add_argument("--trials", type=int, default=1, help="Number of full session trials (use 3-5 for final verification)")
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 for deterministic greedy)")
@@ -1565,6 +1577,7 @@ def main(argv: List[str]) -> int:
                 save_outputs=save_outputs_flag,
                 reasoning_effort=eff_arg,
                 session_tag=s_tag,
+                workload=args.workload,
             )
             trials_a.append(tr_a)
             if args.compare_url:
@@ -1583,6 +1596,7 @@ def main(argv: List[str]) -> int:
                     save_outputs=save_outputs_flag,
                     reasoning_effort=eff_arg,
                     session_tag=s_tag,
+                    workload=args.workload,
                 )
                 trials_b.append(tr_b)
 
@@ -1616,6 +1630,7 @@ def main(argv: List[str]) -> int:
             "target_tps": args.target_tps,
             "keep_alive": args.keep_alive,
             "reasoning_effort": args.reasoning_effort,
+            "workload": args.workload,
         },
         "machine_state": ms_a,
         "trials": trials_a,

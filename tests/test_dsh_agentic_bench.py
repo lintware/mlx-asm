@@ -206,12 +206,16 @@ def make_handler(state: MockServerState) -> Any:
                 code_chunks = [
                     "import * as THREE from 'three';\n",
                     "export interface EscapementState { readonly angleRad: number; readonly ior: number; }\n",
-                    "export class WatchModuleImpl {\n",
-                    "  public readonly mat = new THREE.MeshPhysicalMaterial({ ior: 1.77, transmission: 0.97 });\n",
-                    "  public uniformGlsl(): string { return 'uniform float uIor; varying vec3 vN; void main() { gl_FragColor = vec4(vN, 1.0); }'; }\n",
+                    "export class TourbillonKinematicsEngine {\n",
+                    "  public readonly mat = new THREE.MeshPhysicalMaterial({ ior: 1.77, dispersion: 0.018 });\n",
+                    "  public readonly GUILLOCHE_DIAL_FRAGMENT = 'uniform float uExposure; varying vec3 vN; void main() { gl_FragColor = vec4(vN, 1.0); }';\n",
+                    "  public reset(): void { void this.mat; }\n",
                     "  public dispose(): void { this.mat.dispose(); }\n",
                     "}\n",
-                    "export function buildEscapementAndMaterial(): WatchModuleImpl { return new WatchModuleImpl(); }\n",
+                    "export function createWatchMaterialLibrary() { return null; }\n",
+                    "export function disposeWatchMaterialLibrary() { return; }\n",
+                    "export function createGuillocheUniforms() { return { uExposure: { value: 1.0 } }; }\n",
+                    "export const useWatchStore = { lastSplitLapSec: 0.0, chronographElapsedSec: 0.0, recordSplitLap: () => {} };\n",
                 ]
                 for ch in code_chunks:
                     time.sleep(0.005)
