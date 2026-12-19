@@ -42,7 +42,7 @@ ifeq ($(UNAME_S),Darwin)
   CFLAGS += -DAI_HAS_METAL=1
   LDFLAGS += -framework Metal -framework Foundation
   METAL_OBJ := $(BUILD)/metal_backend.o
-  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/nemochonk_metal.o $(BUILD)/server.o
+  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/nemochonk_metal.o $(BUILD)/nc_radix_cache.o $(BUILD)/server.o
 endif
 
 ifneq ($(ARCH_DIR),)
@@ -90,7 +90,10 @@ $(BUILD)/metal_model.o: src/metal/metal_model.m src/model.h src/kernels.h | $(BU
 $(BUILD)/qwen4_metal.o: src/metal/qwen4_metal.m src/qwen4.h src/gguf.h src/kernels.h src/tokenizer.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
-$(BUILD)/nemochonk_metal.o: src/metal/nemochonk_metal.m src/nemochonk.h src/safetensors.h src/tekken.h | $(BUILD)
+$(BUILD)/nc_radix_cache.o: src/metal/nc_radix_cache.c src/metal/nc_radix_cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/nemochonk_metal.o: src/metal/nemochonk_metal.m src/nemochonk.h src/safetensors.h src/tekken.h src/metal/nc_radix_cache.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/safetensors.o: src/safetensors.c src/safetensors.h | $(BUILD)

@@ -10,6 +10,7 @@
 #include "nemochonk.h"
 #include "safetensors.h"
 #include "tekken.h"
+#include "nc_radix_cache.h"
 
 #define NC_DIM 3072
 #define NC_NLAYERS 72
@@ -1440,6 +1441,46 @@ static void nc_forward_verify(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint3
     memcpy(out_preds, c->b_argmax_out.contents, (size_t)T * sizeof(int32_t));
 }
 
+static int32_t nc_run_lm_head_only(nc_ctx_t *c, double *out_gpu_sec)
+{
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        nc_encode_lm_head_buf(c, enc, c->b_h_final, 0, 1);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            fprintf(stderr, "METAL ERROR lm_head: %s\n", cb.error.localizedDescription.UTF8String);
+        }
+        if (out_gpu_sec) {
+            double dt = cb.GPUEndTime - cb.GPUStartTime;
+            if (dt > 0.0) *out_gpu_sec += dt;
+        }
+    }
+    return *(const int32_t *)c->b_argmax_out.contents;
+}
+
+static void nc_run_gdp_rollback_only(nc_ctx_t *c, int rollback_slot, double *out_gpu_sec)
+{
+    if (rollback_slot < 0) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        nc_encode_gdp_rollback(c, enc, rollback_slot);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            fprintf(stderr, "METAL ERROR gdp_rb: %s\n", cb.error.localizedDescription.UTF8String);
+        }
+        if (out_gpu_sec) {
+            double dt = cb.GPUEndTime - cb.GPUStartTime;
+            if (dt > 0.0) *out_gpu_sec += dt;
+        }
+    }
+}
+
 static int32_t nc_forward_chunk(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
                                 int compute_logits, int save_all_h, double *out_gpu_sec)
 {
@@ -1522,13 +1563,15 @@ static int32_t nc_forward_chunk(nc_ctx_t *c, const int32_t *ids, uint32_t T, uin
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         for (int li = l0; li < l1; li++) nc_encode_layer(c, enc, li, T, pos0, 0);
         if (l1 == NC_NLAYERS) {
-            if (save_all_h) {
+            if (save_all_h == 1) {
                 nc_encode_final_h(c, enc, T, 1);
                 if (compute_logits) {
                     nc_encode_lm_head_buf(c, enc, c->b_h_final, (size_t)(T - 1) * NC_DIM * sizeof(float), 1);
                 }
             } else if (compute_logits) {
                 nc_encode_lm_head(c, enc, T);
+            } else if (save_all_h == 2) {
+                nc_encode_final_h(c, enc, T, 0);
             }
         }
         [enc endEncoding];
@@ -1919,16 +1962,6 @@ static int32_t nc_spec_accept_or_sample(const nc_dist_t *d, int32_t draft_id,
 @implementation NCEngineBox
 @end
 
-#define NC_MAX_CKPTS 16
-
-typedef struct {
-    size_t   len;
-    uint64_t stamp;
-    int32_t *tokens;
-    void    *gdp_S;
-    void    *gdp_conv;
-} nc_ckpt_t;
-
 struct nc_engine {
     void *box;
     pthread_mutex_t mu;
@@ -1937,72 +1970,31 @@ struct nc_engine {
     int32_t *live_ids;
     size_t live_len;
     size_t live_cap;
-    size_t gdp_s_bytes;
-    size_t gdp_c_bytes;
-    uint64_t ckpt_clock;
-    nc_ckpt_t ckpts[NC_MAX_CKPTS];
+    nc_radix_cache_t *radix;
 };
 
-static void nc_save_ckpt(nc_engine_t *eng, nc_ctx_t *c, size_t len)
+static void nc_find_system_boundaries(const int32_t *ids, size_t n_prompt,
+                                      size_t *out_sys_end, size_t *out_tools_end)
 {
-    if (!eng || !eng->live_ids || len < 16 || len >= c->max_ctx || c->n_gdp <= 0) return;
-    int slot = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < NC_MAX_CKPTS; i++) {
-        if (eng->ckpts[i].len == len && eng->ckpts[i].tokens &&
-            memcmp(eng->ckpts[i].tokens, eng->live_ids, len * sizeof(int32_t)) == 0) {
-            slot = i;
+    size_t hdr_end = 0;
+    size_t sys_end = 0;
+    size_t scan_lim = n_prompt < 16384 ? n_prompt : 16384;
+    for (size_t i = 0; i < scan_lim; i++) {
+        if (ids[i] == 3) {
             break;
         }
-        if (!eng->ckpts[i].gdp_S) {
-            slot = i;
-            break;
+        if (ids[i] == 18 && sys_end == 0) {
+            sys_end = i + 1;
         }
-        if (eng->ckpts[i].stamp < oldest) {
-            oldest = eng->ckpts[i].stamp;
-            slot = i;
+        if (ids[i] == 6 || ids[i] == 37) {
+            hdr_end = i + 1;
         }
     }
-    if (slot < 0) return;
-    nc_ckpt_t *cp = &eng->ckpts[slot];
-    if (!cp->gdp_S) {
-        cp->gdp_S = malloc((size_t)c->n_gdp * eng->gdp_s_bytes);
-        cp->gdp_conv = malloc((size_t)c->n_gdp * eng->gdp_c_bytes);
-        if (!cp->gdp_S || !cp->gdp_conv) {
-            free(cp->gdp_S);
-            free(cp->gdp_conv);
-            cp->gdp_S = NULL;
-            cp->gdp_conv = NULL;
-            return;
-        }
-    }
-    int32_t *ntoks = malloc(len * sizeof(int32_t));
-    if (!ntoks) return;
-    memcpy(ntoks, eng->live_ids, len * sizeof(int32_t));
-    free(cp->tokens);
-    cp->tokens = ntoks;
-    cp->len = len;
-    cp->stamp = ++eng->ckpt_clock;
-    for (int g = 0; g < c->n_gdp; g++) {
-        nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
-        memcpy((uint8_t *)cp->gdp_S + (size_t)g * eng->gdp_s_bytes,
-               ly->gdp_S.contents, eng->gdp_s_bytes);
-        memcpy((uint8_t *)cp->gdp_conv + (size_t)g * eng->gdp_c_bytes,
-               ly->gdp_conv.contents, eng->gdp_c_bytes);
-    }
-}
-
-static void nc_restore_ckpt(nc_engine_t *eng, nc_ctx_t *c, int slot)
-{
-    nc_ckpt_t *cp = &eng->ckpts[slot];
-    cp->stamp = ++eng->ckpt_clock;
-    for (int g = 0; g < c->n_gdp; g++) {
-        nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
-        memcpy(ly->gdp_S.contents,
-               (uint8_t *)cp->gdp_S + (size_t)g * eng->gdp_s_bytes, eng->gdp_s_bytes);
-        memcpy(ly->gdp_conv.contents,
-               (uint8_t *)cp->gdp_conv + (size_t)g * eng->gdp_c_bytes, eng->gdp_c_bytes);
-    }
+    if (sys_end < 32 || sys_end >= n_prompt) sys_end = 0;
+    if (hdr_end < 32 || hdr_end >= n_prompt) hdr_end = 0;
+    if (sys_end > 0 && hdr_end > 0 && (hdr_end - sys_end) < 128) sys_end = 0;
+    *out_sys_end = sys_end;
+    *out_tools_end = hdr_end;
 }
 
 nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
@@ -2031,8 +2023,52 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
         snprintf(eng->quant_name, sizeof(eng->quant_name), "%s", qn);
         eng->live_cap = box->c.max_ctx;
         eng->live_ids = malloc(eng->live_cap * sizeof(int32_t));
-        eng->gdp_s_bytes = (size_t)NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float);
-        eng->gdp_c_bytes = (size_t)NC_GDP_QKV_C * 3 * sizeof(float);
+
+        nc_radix_hw_t rhw;
+        memset(&rhw, 0, sizeof(rhw));
+        rhw.max_ctx = box->c.max_ctx;
+        for (int li = 0; li < NC_NLAYERS; li++) {
+            nc_layer_t *ly = &box->c.layers[li];
+            if (ly->kind == '*' && ly->k_cache && ly->v_cache && rhw.n_kv_bufs + 2 <= NC_RADIX_MAX_KV_BUFS) {
+                rhw.kv_bufs[rhw.n_kv_bufs].ptr = ly->k_cache.contents;
+                rhw.kv_bufs[rhw.n_kv_bufs].stride = ly->k_cache.length / box->c.max_ctx;
+                rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 0;
+                rhw.n_kv_bufs++;
+                rhw.kv_bufs[rhw.n_kv_bufs].ptr = ly->v_cache.contents;
+                rhw.kv_bufs[rhw.n_kv_bufs].stride = ly->v_cache.length / box->c.max_ctx;
+                rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 0;
+                rhw.n_kv_bufs++;
+            }
+        }
+        if (box->c.use_mtp && box->c.mtp_layer.k_cache && box->c.mtp_layer.v_cache &&
+            rhw.n_kv_bufs + 2 <= NC_RADIX_MAX_KV_BUFS) {
+            rhw.kv_bufs[rhw.n_kv_bufs].ptr = box->c.mtp_layer.k_cache.contents;
+            rhw.kv_bufs[rhw.n_kv_bufs].stride = box->c.mtp_layer.k_cache.length / box->c.max_ctx;
+            rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 1;
+            rhw.n_kv_bufs++;
+            rhw.kv_bufs[rhw.n_kv_bufs].ptr = box->c.mtp_layer.v_cache.contents;
+            rhw.kv_bufs[rhw.n_kv_bufs].stride = box->c.mtp_layer.v_cache.length / box->c.max_ctx;
+            rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 1;
+            rhw.n_kv_bufs++;
+        }
+        rhw.n_gdp = box->c.n_gdp;
+        rhw.gdp_s_bytes = (size_t)NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float);
+        rhw.gdp_c_bytes = (size_t)NC_GDP_QKV_C * 3 * sizeof(float);
+        rhw.h_final_bytes = (size_t)NC_DIM * sizeof(float);
+        for (int g = 0; g < box->c.n_gdp; g++) {
+            nc_layer_t *ly = &box->c.layers[box->c.gdp_layers[g]];
+            rhw.gdp_S[g] = ly->gdp_S.contents;
+            rhw.gdp_conv[g] = ly->gdp_conv.contents;
+        }
+        size_t kv_mb = 1024;
+        const char *kv_env = getenv("MLXASM_RADIX_KV_MB");
+        if (kv_env && atoi(kv_env) >= 64) kv_mb = (size_t)atoi(kv_env);
+        rhw.max_kv_bytes = kv_mb * 1024ULL * 1024ULL;
+        int gdn_slots = 32;
+        const char *gdn_env = getenv("MLXASM_RADIX_GDN_SLOTS");
+        if (gdn_env && atoi(gdn_env) >= 4) gdn_slots = atoi(gdn_env);
+        rhw.max_gdn_slots = gdn_slots;
+        eng->radix = nc_radix_create(&rhw);
         return eng;
     }
 }
@@ -2040,11 +2076,8 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
 void nc_engine_destroy(nc_engine_t *eng)
 {
     if (!eng) return;
-    for (int i = 0; i < NC_MAX_CKPTS; i++) {
-        free(eng->ckpts[i].tokens);
-        free(eng->ckpts[i].gdp_S);
-        free(eng->ckpts[i].gdp_conv);
-    }
+    nc_radix_destroy(eng->radix);
+    eng->radix = NULL;
     free(eng->live_ids);
     @autoreleasepool {
         if (eng->box) {
@@ -2129,75 +2162,152 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
             if (rng == 0) rng = 0x9e3779b97f4a7c15ULL;
         }
 
-        size_t live_lcp = 0;
-        size_t max_cmp = eng->live_len < n_prompt ? eng->live_len : n_prompt;
-        if (eng->live_ids) {
-            while (live_lcp < max_cmp && eng->live_ids[live_lcp] == prompt_ids[live_lcp]) {
-                live_lcp++;
-            }
+        nc_radix_match_t rmatch = { NULL, 0, 0 };
+        if (eng->radix) {
+            rmatch = nc_radix_match(eng->radix, prompt_ids, n_prompt);
         }
-        size_t cached_prefix = 0;
-        int best_cp = -1;
-        for (int i = 0; i < NC_MAX_CKPTS; i++) {
-            size_t L = eng->ckpts[i].len;
-            if (L > cached_prefix && L < n_prompt && L <= live_lcp &&
-                eng->ckpts[i].tokens &&
-                memcmp(eng->ckpts[i].tokens, prompt_ids, L * sizeof(int32_t)) == 0) {
-                cached_prefix = L;
-                best_cp = i;
-            }
+        size_t cached_prefix = rmatch.cached_len;
+        nc_radix_restore_stats_t rstats = {0};
+        if (rmatch.best_node) {
+            nc_radix_pin_path(rmatch.best_node);
         }
-        if (best_cp >= 0) {
-            nc_restore_ckpt(eng, c, best_cp);
-        } else {
-            nc_reset_states(c);
-            cached_prefix = 0;
-        }
-        if (eng->live_ids) {
-            memcpy(eng->live_ids + cached_prefix, prompt_ids + cached_prefix,
-                   (n_prompt - cached_prefix) * sizeof(int32_t));
-            eng->live_len = n_prompt;
-        }
-        size_t new_prefill = n_prompt - cached_prefix;
-        nc_alloc_scratch(c, new_prefill);
 
         double t_pf0 = nc_now();
         double gpu_pf = 0.0;
         int32_t next = -1;
         int32_t draft[4] = { 0, 0, 0, 0 };
+
+        if (rmatch.best_node && cached_prefix > 0) {
+            nc_alloc_scratch(c, (n_prompt > cached_prefix) ? (n_prompt - cached_prefix) : 64);
+            if (nc_radix_restore(eng->radix, rmatch.best_node, (float *)c->b_h_final.contents, &rstats) != 0) {
+                nc_reset_states(c);
+                nc_radix_mark_gdn_dirty(eng->radix);
+                cached_prefix = 0;
+            }
+        } else {
+            nc_reset_states(c);
+            if (eng->radix) nc_radix_mark_gdn_dirty(eng->radix);
+            cached_prefix = 0;
+            nc_alloc_scratch(c, n_prompt);
+        }
+
+        if (eng->live_ids) {
+            memcpy(eng->live_ids, prompt_ids, n_prompt * sizeof(int32_t));
+            eng->live_len = n_prompt;
+        }
+        size_t new_prefill = n_prompt - cached_prefix;
         uint32_t pos = (uint32_t)cached_prefix;
-        int32_t *mtp_ids = c->use_mtp ? malloc(c->pf_chunk * sizeof(int32_t)) : NULL;
-        while (pos < n_prompt) {
-            uint32_t chunk = (uint32_t)(n_prompt - pos);
-            if (chunk > c->pf_chunk) chunk = c->pf_chunk;
-            int is_last = (pos + chunk == n_prompt);
-            next = nc_forward_chunk(c, prompt_ids + pos, chunk, pos, is_last, c->use_mtp, &gpu_pf);
-            if (is_last && do_sample) {
+
+        if (new_prefill == 0) {
+            next = nc_run_lm_head_only(c, &gpu_pf);
+            if (do_sample) {
                 nc_dist_t d0;
                 nc_build_dist((const float *)c->b_logits.contents, temp, top_p, &d0);
                 next = nc_sample_dist(&d0, &rng);
             }
             if (c->use_mtp) {
-                for (uint32_t i = 0; i < chunk; i++) {
-                    size_t g = (size_t)pos + i + 1;
-                    mtp_ids[i] = (g < n_prompt) ? prompt_ids[g] : next;
+                if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos - 1, 1);
+                draft[0] = nc_mtp_step(c, &next, 1, pos - 1, c->b_h_final, 0, 1, -1, &gpu_pf);
+                memcpy(c->b_mtp_h_prev.contents, c->b_mtp_h.contents, NC_DIM * sizeof(float));
+            }
+        } else {
+            if (c->use_mtp && cached_prefix > 0) {
+                if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos - 1, 1);
+                nc_mtp_step(c, &prompt_ids[pos], 1, pos - 1, c->b_h_final, 0, 0, -1, &gpu_pf);
+            }
+            size_t sys_end = 0, tools_end = 0;
+            nc_find_system_boundaries(prompt_ids, n_prompt, &sys_end, &tools_end);
+            size_t lcp_split = (rmatch.lcp_len > cached_prefix && rmatch.lcp_len < n_prompt) ? rmatch.lcp_len : 0;
+            size_t last_ckpt_pos = cached_prefix;
+            int32_t *mtp_ids = c->use_mtp ? malloc(c->pf_chunk * sizeof(int32_t)) : NULL;
+
+            while (pos < n_prompt) {
+                size_t end = (size_t)pos + c->pf_chunk;
+                if (end > n_prompt) end = n_prompt;
+                int want_ckpt = 0;
+                int ckpt_prio = NC_RADIX_PRIO_STRIDE;
+
+                if (sys_end > (size_t)pos && sys_end <= end && sys_end < n_prompt) {
+                    end = sys_end;
+                    want_ckpt = 1;
+                    ckpt_prio = NC_RADIX_PRIO_SYSTEM;
                 }
-                int32_t d0 = nc_mtp_step(c, mtp_ids, chunk, pos, c->b_h_final, 0, is_last, -1, &gpu_pf);
+                if (tools_end > (size_t)pos && tools_end <= end && tools_end < n_prompt) {
+                    end = tools_end;
+                    want_ckpt = 1;
+                    ckpt_prio = NC_RADIX_PRIO_SYSTEM;
+                }
+                if (lcp_split > (size_t)pos && lcp_split <= end && lcp_split < n_prompt) {
+                    if (lcp_split < end) {
+                        end = lcp_split;
+                        want_ckpt = 1;
+                        ckpt_prio = NC_RADIX_PRIO_BRANCH;
+                    } else {
+                        want_ckpt = 1;
+                        if (ckpt_prio < NC_RADIX_PRIO_BRANCH) ckpt_prio = NC_RADIX_PRIO_BRANCH;
+                    }
+                }
+                if (!want_ckpt && end < n_prompt) {
+                    size_t scan_lo = (size_t)pos + 256;
+                    if (scan_lo < end) {
+                        for (size_t i = end; i > scan_lo; i--) {
+                            int32_t tid = prompt_ids[i - 1];
+                            if (tid == 4 || tid == 8 || tid == 2) {
+                                end = i;
+                                want_ckpt = 1;
+                                ckpt_prio = NC_RADIX_PRIO_BRANCH;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!want_ckpt && end < n_prompt && (end - last_ckpt_pos >= 2048)) {
+                    want_ckpt = 1;
+                    ckpt_prio = NC_RADIX_PRIO_STRIDE;
+                }
+                int is_last = (end == n_prompt);
                 if (is_last) {
-                    draft[0] = d0;
-                    memcpy(c->b_mtp_h_prev.contents,
-                           (const float *)c->b_mtp_h.contents + (size_t)(chunk - 1) * NC_DIM,
-                           NC_DIM * sizeof(float));
+                    want_ckpt = 1;
+                    ckpt_prio = (n_prompt >= 64) ? NC_RADIX_PRIO_PROMPT : NC_RADIX_PRIO_STRIDE;
+                }
+
+                uint32_t chunk = (uint32_t)(end - pos);
+                int save_h_mode = c->use_mtp ? 1 : (want_ckpt ? 2 : 0);
+                if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, chunk);
+                next = nc_forward_chunk(c, prompt_ids + pos, chunk, pos, is_last, save_h_mode, &gpu_pf);
+                if (is_last && do_sample) {
+                    nc_dist_t d0;
+                    nc_build_dist((const float *)c->b_logits.contents, temp, top_p, &d0);
+                    next = nc_sample_dist(&d0, &rng);
+                }
+                if (c->use_mtp) {
+                    for (uint32_t i = 0; i < chunk; i++) {
+                        size_t g = (size_t)pos + i + 1;
+                        mtp_ids[i] = (g < n_prompt) ? prompt_ids[g] : next;
+                    }
+                    if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, chunk);
+                    int32_t d0 = nc_mtp_step(c, mtp_ids, chunk, pos, c->b_h_final, 0, is_last, -1, &gpu_pf);
+                    if (is_last) {
+                        draft[0] = d0;
+                        memcpy(c->b_mtp_h_prev.contents,
+                               (const float *)c->b_mtp_h.contents + (size_t)(chunk - 1) * NC_DIM,
+                               NC_DIM * sizeof(float));
+                    }
+                }
+                pos += chunk;
+                if (want_ckpt && eng->radix) {
+                    const float *h_last = (const float *)c->b_h_final.contents
+                                        + (c->use_mtp ? (size_t)(chunk - 1) * NC_DIM : 0);
+                    nc_radix_insert(eng->radix, prompt_ids, pos, h_last, ckpt_prio);
+                    last_ckpt_pos = pos;
                 }
             }
-            pos += chunk;
-            if (!is_last && (pos % 1024u == 0u)) {
-                nc_save_ckpt(eng, c, pos);
-            }
+            free(mtp_ids);
         }
-        nc_save_ckpt(eng, c, n_prompt);
+        if (rmatch.best_node) {
+            nc_radix_unpin_path(rmatch.best_node);
+        }
         double t_pf = nc_now() - t_pf0;
-        free(mtp_ids);
 
         double t_dec0 = nc_now();
         double gpu_dec = 0.0;
@@ -2207,6 +2317,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         int total_drafted = 0;
         int total_accepted = 0;
         int stop_reason = 0;
+        size_t last_dec_ckpt = n_prompt;
         char piece[256];
 
         if (!c->use_mtp) {
@@ -2220,6 +2331,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 }
                 if (step + 1 >= max_new || pos >= c->max_ctx) break;
                 int32_t feed_tok = next;
+                if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
                 next = nc_forward_chunk(c, &feed_tok, 1, pos, 1, 0, &gpu_dec);
                 if (eng->live_ids && pos < eng->live_cap) {
                     eng->live_ids[pos] = feed_tok;
@@ -2231,9 +2343,17 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     next = nc_sample_dist(&dn, &rng);
                 }
                 pos++;
+                if (eng->radix && eng->live_ids && eng->live_len - last_dec_ckpt >= 1024 &&
+                    eng->live_len <= eng->live_cap) {
+                    nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                    (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
+                    last_dec_ckpt = eng->live_len;
+                }
             }
-            if (eng->live_len > n_prompt) {
-                nc_save_ckpt(eng, c, eng->live_len);
+            if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
+                eng->live_len <= eng->live_cap) {
+                nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
             }
         } else {
             if (next < 0 || next == c->tk.eos_id) {
@@ -2251,6 +2371,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     if (cur_d > rem - 1) cur_d = rem - 1;
                     if (pos + (uint32_t)cur_d >= c->max_ctx) cur_d = (int)(c->max_ctx - pos) - 1;
                     if (cur_d <= 0) {
+                        if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
                         int32_t nt = nc_forward_chunk(c, &cur_tok, 1, pos, 1, 0, &gpu_ver);
                         if (eng->live_ids && pos < eng->live_cap) {
                             eng->live_ids[pos] = cur_tok;
@@ -2262,6 +2383,12 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                             nt = nc_sample_dist(&dn, &rng);
                         }
                         pos++;
+                        if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
+                            eng->live_len <= eng->live_cap) {
+                            nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                            (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
+                            last_dec_ckpt = eng->live_len;
+                        }
                         if (nt < 0 || nt == c->tk.eos_id) { stop_reason = 1; break; }
                         size_t bl2 = tekken_decode(&c->tk, nt, piece, sizeof(piece));
                         n_gen++;
@@ -2271,6 +2398,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         break;
                     }
                     for (int d = 1; d < cur_d; d++) {
+                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos + (uint32_t)(d - 1), 1);
                         draft[d] = nc_mtp_step(c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
                                                c->b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
                         memcpy(c->b_mtp_h_prev.contents, c->b_mtp_h.contents, NC_DIM * sizeof(float));
@@ -2280,6 +2408,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     v_ids[0] = cur_tok;
                     for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
                     uint32_t T_v = (uint32_t)(cur_d + 1);
+                    if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, T_v);
                     nc_forward_verify(c, v_ids, T_v, pos, v_pred, &gpu_ver);
                     total_drafted += cur_d;
 
@@ -2310,6 +2439,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     total_accepted += k;
 
                     int stop = 0;
+                    int emitted = 0;
                     int emit_cnt = k + 1;
                     for (int j = 0; j < emit_cnt; j++) {
                         int32_t tid = v_pred[j];
@@ -2321,12 +2451,39 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                             stop = 1;
                             break;
                         }
+                        emitted++;
                         if (n_gen >= max_new) { stop = 1; break; }
                     }
-                    if (stop) break;
+                    if (stop) {
+                        uint32_t m_acc = (uint32_t)((emitted + 1 <= k + 1) ? (emitted + 1) : (k + 1));
+                        int rb_slot = ((int)m_acc - 1 < cur_d) ? ((int)m_acc - 1) : -1;
+                        if (m_acc > 1) {
+                            if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, m_acc - 1);
+                            nc_mtp_step(c, v_ids + 1, m_acc - 1, pos, c->b_h_final, 0, 0, rb_slot, &gpu_mtp);
+                        } else if (rb_slot >= 0) {
+                            nc_run_gdp_rollback_only(c, rb_slot, &gpu_mtp);
+                        }
+                        if (eng->live_ids) {
+                            for (uint32_t j = 0; j < m_acc && pos + j < eng->live_cap; j++) {
+                                eng->live_ids[pos + j] = v_ids[j];
+                            }
+                            eng->live_len = (size_t)pos + m_acc;
+                        }
+                        pos += m_acc;
+                        if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
+                            eng->live_len <= eng->live_cap) {
+                            const float *h_last = (const float *)c->b_h_final.contents
+                                                + (size_t)(m_acc - 1) * NC_DIM;
+                            nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                            h_last, NC_RADIX_PRIO_DECODE);
+                            last_dec_ckpt = eng->live_len;
+                        }
+                        break;
+                    }
 
                     int rollback_slot = (k < cur_d) ? k : -1;
                     uint32_t n_acc = (uint32_t)(k + 1);
+                    if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, n_acc);
                     draft[0] = nc_mtp_step(c, v_pred, n_acc, pos, c->b_h_final, 0, 1, rollback_slot, &gpu_mtp);
                     memcpy(c->b_mtp_h_prev.contents,
                            (const float *)c->b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
@@ -2339,6 +2496,15 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     }
                     pos += n_acc;
                     cur_tok = v_pred[k];
+                    if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
+                        (eng->live_len - last_dec_ckpt >= 1024 ||
+                         (n_acc > 0 && v_ids[n_acc - 1] == 35 && eng->live_len > last_dec_ckpt + 32))) {
+                        const float *h_last = (const float *)c->b_h_final.contents
+                                            + (size_t)(n_acc - 1) * NC_DIM;
+                        nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                        h_last, NC_RADIX_PRIO_DECODE);
+                        last_dec_ckpt = eng->live_len;
+                    }
                 }
             }
             gpu_dec = gpu_ver + gpu_mtp;
@@ -2348,8 +2514,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         int dec_steps = n_gen > 1 ? (n_gen - 1) : 1;
         double pf_tps = (double)new_prefill / (t_pf > 0.0 ? t_pf : 1e-9);
         double dec_tps = (double)dec_steps / (t_dec > 0.0 ? t_dec : 1e-9);
-        fprintf(stderr, "[nemochonk] prefill: %zu cached + %zu new = %zu total (%.1f ms, %.1f tok/s) | decode: %d tok (%.1f tok/s)\n",
-                cached_prefix, new_prefill, n_prompt, t_pf * 1e3, pf_tps, n_gen, dec_tps);
+        if (cached_prefix > 0) {
+            fprintf(stderr, "[nemochonk] prefill: %zu cached + %zu new = %zu total (%.1f ms, %.1f tok/s, restore=%.2f ms kv=%zu/%zu) | decode: %d tok (%.1f tok/s)\n",
+                    cached_prefix, new_prefill, n_prompt, t_pf * 1e3, pf_tps,
+                    rstats.restore_sec * 1e3, rstats.copied_kv_tokens, cached_prefix, n_gen, dec_tps);
+        } else {
+            fprintf(stderr, "[nemochonk] prefill: %zu cached + %zu new = %zu total (%.1f ms, %.1f tok/s) | decode: %d tok (%.1f tok/s)\n",
+                    cached_prefix, new_prefill, n_prompt, t_pf * 1e3, pf_tps, n_gen, dec_tps);
+        }
 
         if (out_stats) {
             out_stats->prompt_tokens = n_prompt;
