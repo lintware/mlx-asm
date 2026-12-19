@@ -540,11 +540,11 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path, 
     c->p_mqa_attn = nc_make_pso(c, "nc_mqa_attn");
     c->p_moe_router = nc_make_pso(c, "nc_moe_router_top10");
     c->p_moe_w1_dec = nc_make_pso(c, "nc_moe_mxfp4_w1_relu2");
-    c->p_moe_w2_dec = nc_make_pso(c, "nc_moe_mxfp4_w2_accum");
+    c->p_moe_w2_dec = nc_make_pso(c, "nc_moe_mxfp4_w2_split");
     c->p_moe_sort = nc_make_pso(c, "nc_moe_group_sort");
     c->p_moe_w1_grp = nc_make_pso(c, "nc_moe_mxfp4_w1_grouped");
     c->p_moe_w2_grp = nc_make_pso(c, "nc_moe_mxfp4_w2_grouped");
-    c->p_moe_red10 = nc_make_pso(c, "nc_moe_reduce10");
+    c->p_moe_red10 = nc_make_pso(c, "nc_moe_reduce10_norm");
     c->p_argmax1 = nc_make_pso(c, "nc_argmax_stage1");
     c->p_argmax2 = nc_make_pso(c, "nc_argmax_stage2");
 
@@ -868,7 +868,7 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
             [enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
             [enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
             [enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 8, NC_MOE_K, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 16, NC_MOE_K, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
             uint32_t m2cfg[4] = { NC_MOE_LAT, 0, 0, 0 };
             [enc setComputePipelineState:c->p_moe_w2_dec];
@@ -877,10 +877,10 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
             [enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
             [enc setBuffer:c->b_topk_w offset:0 atIndex:3];
             [enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
-            [enc setBuffer:c->b_lat_out offset:0 atIndex:5];
+            [enc setBuffer:c->b_pair_out offset:0 atIndex:5];
             [enc setBuffer:ly->exp_buf0 offset:0 atIndex:6];
             [enc setBuffer:ly->exp_buf1 offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 4, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 8, NC_MOE_K, T) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             uint32_t scfg[4] = { T * NC_MOE_K, 0, 0, 0 };
             [enc setComputePipelineState:c->p_moe_sort];
@@ -914,19 +914,12 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
             [enc setBuffer:ly->exp_buf0 offset:0 atIndex:7];
             [enc setBuffer:ly->exp_buf1 offset:0 atIndex:8];
             [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 4, NC_MOE_E, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            uint32_t redcfg[4] = { NC_MOE_LAT, T, 0, 0 };
-            [enc setComputePipelineState:c->p_moe_red10];
-            [enc setBytes:redcfg length:sizeof(redcfg) atIndex:0];
-            [enc setBuffer:c->b_pair_out offset:0 atIndex:1];
-            [enc setBuffer:c->b_lat_out offset:0 atIndex:2];
-            [enc dispatchThreads:MTLSizeMake(NC_MOE_LAT, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        uint32_t ncfg[4] = { NC_MOE_LAT, 0, 0, 0 };
-        [enc setComputePipelineState:c->p_rms_norm];
-        [enc setBytes:ncfg length:sizeof(ncfg) atIndex:0];
-        [enc setBuffer:c->b_lat_out offset:0 atIndex:1];
+        uint32_t redcfg[4] = { NC_MOE_LAT, 0, 0, 0 };
+        [enc setComputePipelineState:c->p_moe_red10];
+        [enc setBytes:redcfg length:sizeof(redcfg) atIndex:0];
+        [enc setBuffer:c->b_pair_out offset:0 atIndex:1];
         [enc setBuffer:ly->lat_norm.buf offset:ly->lat_norm.off atIndex:2];
         [enc setBuffer:c->b_lat_norm offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];

@@ -6,6 +6,25 @@ constant float E2M1_LUT[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
+constant half2 E2M1_BYTE_LUT[256] = {
+    half2(0.0h,0.0h), half2(0.5h,0.0h), half2(1.0h,0.0h), half2(1.5h,0.0h), half2(2.0h,0.0h), half2(3.0h,0.0h), half2(4.0h,0.0h), half2(6.0h,0.0h), half2(-0.0h,0.0h), half2(-0.5h,0.0h), half2(-1.0h,0.0h), half2(-1.5h,0.0h), half2(-2.0h,0.0h), half2(-3.0h,0.0h), half2(-4.0h,0.0h), half2(-6.0h,0.0h),
+    half2(0.0h,0.5h), half2(0.5h,0.5h), half2(1.0h,0.5h), half2(1.5h,0.5h), half2(2.0h,0.5h), half2(3.0h,0.5h), half2(4.0h,0.5h), half2(6.0h,0.5h), half2(-0.0h,0.5h), half2(-0.5h,0.5h), half2(-1.0h,0.5h), half2(-1.5h,0.5h), half2(-2.0h,0.5h), half2(-3.0h,0.5h), half2(-4.0h,0.5h), half2(-6.0h,0.5h),
+    half2(0.0h,1.0h), half2(0.5h,1.0h), half2(1.0h,1.0h), half2(1.5h,1.0h), half2(2.0h,1.0h), half2(3.0h,1.0h), half2(4.0h,1.0h), half2(6.0h,1.0h), half2(-0.0h,1.0h), half2(-0.5h,1.0h), half2(-1.0h,1.0h), half2(-1.5h,1.0h), half2(-2.0h,1.0h), half2(-3.0h,1.0h), half2(-4.0h,1.0h), half2(-6.0h,1.0h),
+    half2(0.0h,1.5h), half2(0.5h,1.5h), half2(1.0h,1.5h), half2(1.5h,1.5h), half2(2.0h,1.5h), half2(3.0h,1.5h), half2(4.0h,1.5h), half2(6.0h,1.5h), half2(-0.0h,1.5h), half2(-0.5h,1.5h), half2(-1.0h,1.5h), half2(-1.5h,1.5h), half2(-2.0h,1.5h), half2(-3.0h,1.5h), half2(-4.0h,1.5h), half2(-6.0h,1.5h),
+    half2(0.0h,2.0h), half2(0.5h,2.0h), half2(1.0h,2.0h), half2(1.5h,2.0h), half2(2.0h,2.0h), half2(3.0h,2.0h), half2(4.0h,2.0h), half2(6.0h,2.0h), half2(-0.0h,2.0h), half2(-0.5h,2.0h), half2(-1.0h,2.0h), half2(-1.5h,2.0h), half2(-2.0h,2.0h), half2(-3.0h,2.0h), half2(-4.0h,2.0h), half2(-6.0h,2.0h),
+    half2(0.0h,3.0h), half2(0.5h,3.0h), half2(1.0h,3.0h), half2(1.5h,3.0h), half2(2.0h,3.0h), half2(3.0h,3.0h), half2(4.0h,3.0h), half2(6.0h,3.0h), half2(-0.0h,3.0h), half2(-0.5h,3.0h), half2(-1.0h,3.0h), half2(-1.5h,3.0h), half2(-2.0h,3.0h), half2(-3.0h,3.0h), half2(-4.0h,3.0h), half2(-6.0h,3.0h),
+    half2(0.0h,4.0h), half2(0.5h,4.0h), half2(1.0h,4.0h), half2(1.5h,4.0h), half2(2.0h,4.0h), half2(3.0h,4.0h), half2(4.0h,4.0h), half2(6.0h,4.0h), half2(-0.0h,4.0h), half2(-0.5h,4.0h), half2(-1.0h,4.0h), half2(-1.5h,4.0h), half2(-2.0h,4.0h), half2(-3.0h,4.0h), half2(-4.0h,4.0h), half2(-6.0h,4.0h),
+    half2(0.0h,6.0h), half2(0.5h,6.0h), half2(1.0h,6.0h), half2(1.5h,6.0h), half2(2.0h,6.0h), half2(3.0h,6.0h), half2(4.0h,6.0h), half2(6.0h,6.0h), half2(-0.0h,6.0h), half2(-0.5h,6.0h), half2(-1.0h,6.0h), half2(-1.5h,6.0h), half2(-2.0h,6.0h), half2(-3.0h,6.0h), half2(-4.0h,6.0h), half2(-6.0h,6.0h),
+    half2(0.0h,-0.0h), half2(0.5h,-0.0h), half2(1.0h,-0.0h), half2(1.5h,-0.0h), half2(2.0h,-0.0h), half2(3.0h,-0.0h), half2(4.0h,-0.0h), half2(6.0h,-0.0h), half2(-0.0h,-0.0h), half2(-0.5h,-0.0h), half2(-1.0h,-0.0h), half2(-1.5h,-0.0h), half2(-2.0h,-0.0h), half2(-3.0h,-0.0h), half2(-4.0h,-0.0h), half2(-6.0h,-0.0h),
+    half2(0.0h,-0.5h), half2(0.5h,-0.5h), half2(1.0h,-0.5h), half2(1.5h,-0.5h), half2(2.0h,-0.5h), half2(3.0h,-0.5h), half2(4.0h,-0.5h), half2(6.0h,-0.5h), half2(-0.0h,-0.5h), half2(-0.5h,-0.5h), half2(-1.0h,-0.5h), half2(-1.5h,-0.5h), half2(-2.0h,-0.5h), half2(-3.0h,-0.5h), half2(-4.0h,-0.5h), half2(-6.0h,-0.5h),
+    half2(0.0h,-1.0h), half2(0.5h,-1.0h), half2(1.0h,-1.0h), half2(1.5h,-1.0h), half2(2.0h,-1.0h), half2(3.0h,-1.0h), half2(4.0h,-1.0h), half2(6.0h,-1.0h), half2(-0.0h,-1.0h), half2(-0.5h,-1.0h), half2(-1.0h,-1.0h), half2(-1.5h,-1.0h), half2(-2.0h,-1.0h), half2(-3.0h,-1.0h), half2(-4.0h,-1.0h), half2(-6.0h,-1.0h),
+    half2(0.0h,-1.5h), half2(0.5h,-1.5h), half2(1.0h,-1.5h), half2(1.5h,-1.5h), half2(2.0h,-1.5h), half2(3.0h,-1.5h), half2(4.0h,-1.5h), half2(6.0h,-1.5h), half2(-0.0h,-1.5h), half2(-0.5h,-1.5h), half2(-1.0h,-1.5h), half2(-1.5h,-1.5h), half2(-2.0h,-1.5h), half2(-3.0h,-1.5h), half2(-4.0h,-1.5h), half2(-6.0h,-1.5h),
+    half2(0.0h,-2.0h), half2(0.5h,-2.0h), half2(1.0h,-2.0h), half2(1.5h,-2.0h), half2(2.0h,-2.0h), half2(3.0h,-2.0h), half2(4.0h,-2.0h), half2(6.0h,-2.0h), half2(-0.0h,-2.0h), half2(-0.5h,-2.0h), half2(-1.0h,-2.0h), half2(-1.5h,-2.0h), half2(-2.0h,-2.0h), half2(-3.0h,-2.0h), half2(-4.0h,-2.0h), half2(-6.0h,-2.0h),
+    half2(0.0h,-3.0h), half2(0.5h,-3.0h), half2(1.0h,-3.0h), half2(1.5h,-3.0h), half2(2.0h,-3.0h), half2(3.0h,-3.0h), half2(4.0h,-3.0h), half2(6.0h,-3.0h), half2(-0.0h,-3.0h), half2(-0.5h,-3.0h), half2(-1.0h,-3.0h), half2(-1.5h,-3.0h), half2(-2.0h,-3.0h), half2(-3.0h,-3.0h), half2(-4.0h,-3.0h), half2(-6.0h,-3.0h),
+    half2(0.0h,-4.0h), half2(0.5h,-4.0h), half2(1.0h,-4.0h), half2(1.5h,-4.0h), half2(2.0h,-4.0h), half2(3.0h,-4.0h), half2(4.0h,-4.0h), half2(6.0h,-4.0h), half2(-0.0h,-4.0h), half2(-0.5h,-4.0h), half2(-1.0h,-4.0h), half2(-1.5h,-4.0h), half2(-2.0h,-4.0h), half2(-3.0h,-4.0h), half2(-4.0h,-4.0h), half2(-6.0h,-4.0h),
+    half2(0.0h,-6.0h), half2(0.5h,-6.0h), half2(1.0h,-6.0h), half2(1.5h,-6.0h), half2(2.0h,-6.0h), half2(3.0h,-6.0h), half2(4.0h,-6.0h), half2(6.0h,-6.0h), half2(-0.0h,-6.0h), half2(-0.5h,-6.0h), half2(-1.0h,-6.0h), half2(-1.5h,-6.0h), half2(-2.0h,-6.0h), half2(-3.0h,-6.0h), half2(-4.0h,-6.0h), half2(-6.0h,-6.0h)
+};
+
 struct nc_block_q8 {
     half d;
     char qs[32];
@@ -971,11 +990,80 @@ kernel void nc_moe_mxfp4_w1_relu2(
     device const nc_expert_desc *descs [[buffer(1)]],
     device const int *topk_ids [[buffer(2)]],
     device const float *lat_in [[buffer(3)]],
-    device float *moe_hid [[buffer(4)]],
+    device half *moe_hid [[buffer(4)]],
     device const uchar *s0 [[buffer(5)]],
     device const uchar *s1 [[buffer(6)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    uint row0 = (tgpig.x * 4 + sg) * 4;
+    uint slot = tgpig.y;
+    uint tok = tgpig.z;
+    uint N = cfg[0];
+    if (row0 >= N) return;
+
+    threadgroup half2 lx[384];
+    device const float *xp = lat_in + ulong(tok) * 768;
+    for (uint i = tid; i < 384; i += 128) {
+        lx[i] = half2(xp[2 * i], xp[2 * i + 1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int eid = topk_ids[ulong(tok) * 10 + slot];
+    nc_expert_desc ed = descs[eid];
+    device const uchar *wb = (ed.w1_shard == 0 ? s0 : s1) + ed.w1_off;
+    device const uchar *sb = (ed.w1s_shard == 0 ? s0 : s1) + ed.w1s_off;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint b_start = lane >> 1;
+    uint half_b = (lane & 1u) * 8;
+    for (uint b = b_start; b < 24; b += 16) {
+        threadgroup const half2 *xb = lx + b * 16 + half_b;
+        half2 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+        half2 x4 = xb[4], x5 = xb[5], x6 = xb[6], x7 = xb[7];
+        #pragma unroll
+        for (uint r = 0; r < 4; ++r) {
+            uint rr = row0 + r;
+            float sc = e8m0_to_f32(sb[ulong(rr) * 24 + b]);
+            device const ushort *wp = (device const ushort *)(wb + ulong(rr) * 384 + b * 16 + half_b);
+            uchar2 b0 = as_type<uchar2>(wp[0]), b1 = as_type<uchar2>(wp[1]);
+            uchar2 b2 = as_type<uchar2>(wp[2]), b3 = as_type<uchar2>(wp[3]);
+            half2 d = E2M1_BYTE_LUT[b0.x] * x0 + E2M1_BYTE_LUT[b0.y] * x1
+                    + E2M1_BYTE_LUT[b1.x] * x2 + E2M1_BYTE_LUT[b1.y] * x3
+                    + E2M1_BYTE_LUT[b2.x] * x4 + E2M1_BYTE_LUT[b2.y] * x5
+                    + E2M1_BYTE_LUT[b3.x] * x6 + E2M1_BYTE_LUT[b3.y] * x7;
+            float val = float(d.x + d.y) * sc;
+            if (r == 0) a0 += val;
+            else if (r == 1) a1 += val;
+            else if (r == 2) a2 += val;
+            else a3 += val;
+        }
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    a2 = simd_sum(a2);
+    a3 = simd_sum(a3);
+    if (lane == 0) {
+        ulong dst = (ulong(tok) * 10 + slot) * 4096 + row0;
+        moe_hid[dst + 0] = half(nc_clamped_relu2(a0));
+        moe_hid[dst + 1] = half(nc_clamped_relu2(a1));
+        moe_hid[dst + 2] = half(nc_clamped_relu2(a2));
+        moe_hid[dst + 3] = half(nc_clamped_relu2(a3));
+    }
+}
+
+kernel void nc_moe_mxfp4_w2_split(
+    constant uint *cfg [[buffer(0)]],
+    device const nc_expert_desc *descs [[buffer(1)]],
+    device const int *topk_ids [[buffer(2)]],
+    device const float *topk_w [[buffer(3)]],
+    device const half *moe_hid [[buffer(4)]],
+    device float *pair_out [[buffer(5)]],
+    device const uchar *s0 [[buffer(6)]],
+    device const uchar *s1 [[buffer(7)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
@@ -985,116 +1073,86 @@ kernel void nc_moe_mxfp4_w1_relu2(
     uint N = cfg[0];
     if (row0 >= N) return;
 
-    threadgroup float lx[768];
-    device const float *xp = lat_in + ulong(tok) * 768;
-    for (uint i = tid; i < 768; i += 128) lx[i] = xp[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
     int eid = topk_ids[ulong(tok) * 10 + slot];
+    float tw = topk_w[ulong(tok) * 10 + slot];
     nc_expert_desc ed = descs[eid];
-    device const uchar *wb = (ed.w1_shard == 0 ? s0 : s1) + ed.w1_off;
-    device const uchar *sb = (ed.w1s_shard == 0 ? s0 : s1) + ed.w1s_off;
+    device const uchar *wb = (ed.w2_shard == 0 ? s0 : s1) + ed.w2_off;
+    device const uchar *sb = (ed.w2s_shard == 0 ? s0 : s1) + ed.w2s_off;
+    device const half2 *xp = (device const half2 *)(moe_hid + (ulong(tok) * 10 + slot) * 4096);
 
-    bool has1 = (row0 + 1 < N);
     float a0 = 0.0f, a1 = 0.0f;
     uint b_start = lane >> 1;
     uint half_b = (lane & 1u) * 8;
-    for (uint b = b_start; b < 24; b += 16) {
-        threadgroup const float *xb = lx + b * 32 + half_b * 2;
+    for (uint b = b_start; b < 128; b += 16) {
+        device const half2 *xb = xp + b * 16 + half_b;
+        half2 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+        half2 x4 = xb[4], x5 = xb[5], x6 = xb[6], x7 = xb[7];
         {
-            float sc = e8m0_to_f32(sb[ulong(row0) * 24 + b]);
-            device const ushort *wp = (device const ushort *)(wb + ulong(row0) * 384 + b * 16 + half_b);
+            float sc = e8m0_to_f32(sb[ulong(row0) * 128 + b]);
+            device const ushort *wp = (device const ushort *)(wb + ulong(row0) * 2048 + b * 16 + half_b);
             uchar2 b0 = as_type<uchar2>(wp[0]), b1 = as_type<uchar2>(wp[1]);
             uchar2 b2 = as_type<uchar2>(wp[2]), b3 = as_type<uchar2>(wp[3]);
-            float d = E2M1_LUT[b0.x & 15u] * xb[0]  + E2M1_LUT[b0.x >> 4] * xb[1]
-                    + E2M1_LUT[b0.y & 15u] * xb[2]  + E2M1_LUT[b0.y >> 4] * xb[3]
-                    + E2M1_LUT[b1.x & 15u] * xb[4]  + E2M1_LUT[b1.x >> 4] * xb[5]
-                    + E2M1_LUT[b1.y & 15u] * xb[6]  + E2M1_LUT[b1.y >> 4] * xb[7]
-                    + E2M1_LUT[b2.x & 15u] * xb[8]  + E2M1_LUT[b2.x >> 4] * xb[9]
-                    + E2M1_LUT[b2.y & 15u] * xb[10] + E2M1_LUT[b2.y >> 4] * xb[11]
-                    + E2M1_LUT[b3.x & 15u] * xb[12] + E2M1_LUT[b3.x >> 4] * xb[13]
-                    + E2M1_LUT[b3.y & 15u] * xb[14] + E2M1_LUT[b3.y >> 4] * xb[15];
-            a0 += d * sc;
+            half2 d = E2M1_BYTE_LUT[b0.x] * x0 + E2M1_BYTE_LUT[b0.y] * x1
+                    + E2M1_BYTE_LUT[b1.x] * x2 + E2M1_BYTE_LUT[b1.y] * x3
+                    + E2M1_BYTE_LUT[b2.x] * x4 + E2M1_BYTE_LUT[b2.y] * x5
+                    + E2M1_BYTE_LUT[b3.x] * x6 + E2M1_BYTE_LUT[b3.y] * x7;
+            a0 += float(d.x + d.y) * sc;
         }
-        if (has1) {
-            float sc = e8m0_to_f32(sb[ulong(row0 + 1) * 24 + b]);
-            device const ushort *wp = (device const ushort *)(wb + ulong(row0 + 1) * 384 + b * 16 + half_b);
+        {
+            float sc = e8m0_to_f32(sb[ulong(row0 + 1) * 128 + b]);
+            device const ushort *wp = (device const ushort *)(wb + ulong(row0 + 1) * 2048 + b * 16 + half_b);
             uchar2 b0 = as_type<uchar2>(wp[0]), b1 = as_type<uchar2>(wp[1]);
             uchar2 b2 = as_type<uchar2>(wp[2]), b3 = as_type<uchar2>(wp[3]);
-            float d = E2M1_LUT[b0.x & 15u] * xb[0]  + E2M1_LUT[b0.x >> 4] * xb[1]
-                    + E2M1_LUT[b0.y & 15u] * xb[2]  + E2M1_LUT[b0.y >> 4] * xb[3]
-                    + E2M1_LUT[b1.x & 15u] * xb[4]  + E2M1_LUT[b1.x >> 4] * xb[5]
-                    + E2M1_LUT[b1.y & 15u] * xb[6]  + E2M1_LUT[b1.y >> 4] * xb[7]
-                    + E2M1_LUT[b2.x & 15u] * xb[8]  + E2M1_LUT[b2.x >> 4] * xb[9]
-                    + E2M1_LUT[b2.y & 15u] * xb[10] + E2M1_LUT[b2.y >> 4] * xb[11]
-                    + E2M1_LUT[b3.x & 15u] * xb[12] + E2M1_LUT[b3.x >> 4] * xb[13]
-                    + E2M1_LUT[b3.y & 15u] * xb[14] + E2M1_LUT[b3.y >> 4] * xb[15];
-            a1 += d * sc;
+            half2 d = E2M1_BYTE_LUT[b0.x] * x0 + E2M1_BYTE_LUT[b0.y] * x1
+                    + E2M1_BYTE_LUT[b1.x] * x2 + E2M1_BYTE_LUT[b1.y] * x3
+                    + E2M1_BYTE_LUT[b2.x] * x4 + E2M1_BYTE_LUT[b2.y] * x5
+                    + E2M1_BYTE_LUT[b3.x] * x6 + E2M1_BYTE_LUT[b3.y] * x7;
+            a1 += float(d.x + d.y) * sc;
         }
     }
-    a0 = simd_sum(a0);
-    if (has1) a1 = simd_sum(a1);
+    a0 = simd_sum(a0) * tw;
+    a1 = simd_sum(a1) * tw;
     if (lane == 0) {
-        ulong dst = (ulong(tok) * 10 + slot) * 4096;
-        moe_hid[dst + row0] = nc_clamped_relu2(a0);
-        if (has1) moe_hid[dst + row0 + 1] = nc_clamped_relu2(a1);
+        ulong dst = (ulong(tok) * 10 + slot) * 768 + row0;
+        pair_out[dst + 0] = a0;
+        pair_out[dst + 1] = a1;
     }
 }
 
-kernel void nc_moe_mxfp4_w2_accum(
+kernel void nc_moe_reduce10_norm(
     constant uint *cfg [[buffer(0)]],
-    device const nc_expert_desc *descs [[buffer(1)]],
-    device const int *topk_ids [[buffer(2)]],
-    device const float *topk_w [[buffer(3)]],
-    device const float *moe_hid [[buffer(4)]],
-    device float *lat_out [[buffer(5)]],
-    device const uchar *s0 [[buffer(6)]],
-    device const uchar *s1 [[buffer(7)]],
-    uint2 tgpig [[threadgroup_position_in_grid]],
+    device const float *pair_out [[buffer(1)]],
+    device const ushort *norm_w [[buffer(2)]],
+    device float *lat_norm [[buffer(3)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    uint row = tgpig.x * 4 + sg;
-    uint tok = tgpig.y;
-    uint N = cfg[0];
-    if (row >= N) return;
-
-    float total = 0.0f;
-    uint b_start = lane >> 1;
-    uint half_b = (lane & 1u) * 8;
-    for (uint slot = 0; slot < 10; ++slot) {
-        int eid = topk_ids[ulong(tok) * 10 + slot];
-        float tw = topk_w[ulong(tok) * 10 + slot];
-        nc_expert_desc ed = descs[eid];
-        device const uchar *wb = (ed.w2_shard == 0 ? s0 : s1) + ed.w2_off;
-        device const uchar *sb = (ed.w2s_shard == 0 ? s0 : s1) + ed.w2s_off;
-        device const float *xp = moe_hid + (ulong(tok) * 10 + slot) * 4096;
-        float acc = 0.0f;
-        for (uint b = b_start; b < 128; b += 16) {
-            float sc = e8m0_to_f32(sb[ulong(row) * 128 + b]);
-            device const ushort *wp = (device const ushort *)(wb + ulong(row) * 2048 + b * 16 + half_b);
-            uchar2 b0 = as_type<uchar2>(wp[0]), b1 = as_type<uchar2>(wp[1]);
-            uchar2 b2 = as_type<uchar2>(wp[2]), b3 = as_type<uchar2>(wp[3]);
-            device const float *xb = xp + b * 32 + half_b * 2;
-            float4 x0 = *(device const float4 *)(xb);
-            float4 x1 = *(device const float4 *)(xb + 4);
-            float4 x2 = *(device const float4 *)(xb + 8);
-            float4 x3 = *(device const float4 *)(xb + 12);
-            float d = E2M1_LUT[b0.x & 15u] * x0.x + E2M1_LUT[b0.x >> 4] * x0.y
-                    + E2M1_LUT[b0.y & 15u] * x0.z + E2M1_LUT[b0.y >> 4] * x0.w
-                    + E2M1_LUT[b1.x & 15u] * x1.x + E2M1_LUT[b1.x >> 4] * x1.y
-                    + E2M1_LUT[b1.y & 15u] * x1.z + E2M1_LUT[b1.y >> 4] * x1.w
-                    + E2M1_LUT[b2.x & 15u] * x2.x + E2M1_LUT[b2.x >> 4] * x2.y
-                    + E2M1_LUT[b2.y & 15u] * x2.z + E2M1_LUT[b2.y >> 4] * x2.w
-                    + E2M1_LUT[b3.x & 15u] * x3.x + E2M1_LUT[b3.x >> 4] * x3.y
-                    + E2M1_LUT[b3.y & 15u] * x3.z + E2M1_LUT[b3.y >> 4] * x3.w;
-            acc += d * sc;
-        }
-        total += acc * tw;
+    uint D = cfg[0];
+    uint t = tgpig;
+    device const float *base = pair_out + ulong(t) * 10 * D;
+    device float *dst = lat_norm + ulong(t) * D;
+    float ss = 0.0f;
+    for (uint d = tid; d < D; d += 256) {
+        float s = 0.0f;
+        #pragma unroll
+        for (uint k = 0; k < 10; ++k) s += base[k * D + d];
+        dst[d] = s;
+        ss += s * s;
     }
-    total = simd_sum(total);
-    if (lane == 0) {
-        lat_out[ulong(tok) * 768 + row] = total;
+    ss = simd_sum(ss);
+    threadgroup float sm[8];
+    if (lane == 0) sm[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float v = simd_sum(lane < 8 ? sm[lane] : 0.0f);
+        if (lane == 0) sm[0] = rsqrt(v / float(D) + 1e-5f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = sm[0];
+    for (uint d = tid; d < D; d += 256) {
+        dst[d] = dst[d] * inv * bf16_to_f32(norm_w[d]);
     }
 }
 
