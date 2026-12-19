@@ -1928,11 +1928,11 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "expected_tools": ["write"],
         "tool_prompt": (
             "Task Step 4 (Create Chronograph Config Module): Using the Caliber HT-01 "
-            "workspace context loaded above, call the write tool to create "
-            "src/watch/chronoConfig.ts containing a compact 20-line strict-TypeScript "
-            "ChronoSpec interface and HT01_CHRONO_SPEC constant (30-minute sub-dial, "
-            "60-second sweep, 8-pillar column wheel, 4 Hz beat rate, pusher travel 1.4mm). "
-            "Think very briefly (under 40 words), then issue ONLY the write tool call."
+            "workspace context loaded above, call the write tool right away to create "
+            "src/watch/chronoConfig.ts exporting interface ChronoSpec and const "
+            "HT01_CHRONO_SPEC with these exact 5 numeric fields: subDialMinutes: 30, "
+            "sweepSeconds: 60, columnWheelPillars: 8, beatRateHz: 4, pusherTravelMm: 1.4. "
+            "Think in 1 sentence, then issue ONLY the write tool call."
         ),
         "decode_followup_instruction": (
             "Tool result received and file written cleanly. Now, WITHOUT calling any tool, "
