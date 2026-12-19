@@ -2017,6 +2017,450 @@ kernel void nc_mqa_attn(
     }
 }
 
+static inline ushort nc_mqa_fm(ushort l) { return ((l >> 2) & 4) + ((l >> 1) & 3); }
+static inline ushort nc_mqa_fn(ushort l) { return ((l >> 2) & 2) * 2 + (l & 1) * 2; }
+static inline float2 nc_mqa_te_f2(thread const simdgroup_float8x8 &m) {
+    return float2(m.thread_elements()[0], m.thread_elements()[1]);
+}
+static inline void nc_mqa_set_h2(thread simdgroup_half8x8 &m, half2 v) {
+    m.thread_elements()[0] = v.x;
+    m.thread_elements()[1] = v.y;
+}
+
+kernel void nc_mqa_kv_write_v4(
+    constant uint *cfg [[buffer(0)]],
+    device const float4 *qkv [[buffer(1)]],
+    device half4 *k_cache [[buffer(2)]],
+    device half4 *v_cache [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint T = cfg[0], pos0 = cfg[1];
+    uint d4 = gid.x, t = gid.y;
+    if (d4 >= 64u || t >= T) return;
+    ulong src = ulong(t) * 1152u;
+    ulong dst = ulong(pos0 + t) * 64u + d4;
+    k_cache[dst] = half4(qkv[src + 1024u + d4]);
+    v_cache[dst] = half4(qkv[src + 1088u + d4]);
+}
+
+#define NC_BK64_DECL_Q_O \
+    simdgroup_half8x8 mq0, mq1, mq2, mq3, mq4, mq5, mq6, mq7; \
+    simdgroup_half8x8 mq8, mq9, mq10, mq11, mq12, mq13, mq14, mq15; \
+    { \
+        device const float *qr = qkv + ulong(tok) * 4608 + ulong(h0 + rm) * 256 + d0 + cn; \
+        nc_mqa_set_h2(mq0,  half2(qr[0],   qr[1]));   nc_mqa_set_h2(mq1,  half2(qr[8],   qr[9])); \
+        nc_mqa_set_h2(mq2,  half2(qr[16],  qr[17]));  nc_mqa_set_h2(mq3,  half2(qr[24],  qr[25])); \
+        nc_mqa_set_h2(mq4,  half2(qr[32],  qr[33]));  nc_mqa_set_h2(mq5,  half2(qr[40],  qr[41])); \
+        nc_mqa_set_h2(mq6,  half2(qr[48],  qr[49]));  nc_mqa_set_h2(mq7,  half2(qr[56],  qr[57])); \
+        nc_mqa_set_h2(mq8,  half2(qr[64],  qr[65]));  nc_mqa_set_h2(mq9,  half2(qr[72],  qr[73])); \
+        nc_mqa_set_h2(mq10, half2(qr[80],  qr[81]));  nc_mqa_set_h2(mq11, half2(qr[88],  qr[89])); \
+        nc_mqa_set_h2(mq12, half2(qr[96],  qr[97]));  nc_mqa_set_h2(mq13, half2(qr[104], qr[105])); \
+        nc_mqa_set_h2(mq14, half2(qr[112], qr[113])); nc_mqa_set_h2(mq15, half2(qr[120], qr[121])); \
+    } \
+    simdgroup_float8x8 mo0  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo1  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo2  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo3  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo4  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo5  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo6  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo7  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo8  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo9  = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo12 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo13 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo14 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    simdgroup_float8x8 mo15 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f)
+
+#define NC_BK64_RESCALE_O(A) do { \
+    mo0.thread_elements()  *= (A); mo1.thread_elements()  *= (A); \
+    mo2.thread_elements()  *= (A); mo3.thread_elements()  *= (A); \
+    mo4.thread_elements()  *= (A); mo5.thread_elements()  *= (A); \
+    mo6.thread_elements()  *= (A); mo7.thread_elements()  *= (A); \
+    mo8.thread_elements()  *= (A); mo9.thread_elements()  *= (A); \
+    mo10.thread_elements() *= (A); mo11.thread_elements() *= (A); \
+    mo12.thread_elements() *= (A); mo13.thread_elements() *= (A); \
+    mo14.thread_elements() *= (A); mo15.thread_elements() *= (A); \
+} while (0)
+
+#define NC_BK64_STORE_O(DST, INV) do { \
+    *(device float2 *)((DST) + 0)   = nc_mqa_te_f2(mo0)  * (INV); \
+    *(device float2 *)((DST) + 8)   = nc_mqa_te_f2(mo1)  * (INV); \
+    *(device float2 *)((DST) + 16)  = nc_mqa_te_f2(mo2)  * (INV); \
+    *(device float2 *)((DST) + 24)  = nc_mqa_te_f2(mo3)  * (INV); \
+    *(device float2 *)((DST) + 32)  = nc_mqa_te_f2(mo4)  * (INV); \
+    *(device float2 *)((DST) + 40)  = nc_mqa_te_f2(mo5)  * (INV); \
+    *(device float2 *)((DST) + 48)  = nc_mqa_te_f2(mo6)  * (INV); \
+    *(device float2 *)((DST) + 56)  = nc_mqa_te_f2(mo7)  * (INV); \
+    *(device float2 *)((DST) + 64)  = nc_mqa_te_f2(mo8)  * (INV); \
+    *(device float2 *)((DST) + 72)  = nc_mqa_te_f2(mo9)  * (INV); \
+    *(device float2 *)((DST) + 80)  = nc_mqa_te_f2(mo10) * (INV); \
+    *(device float2 *)((DST) + 88)  = nc_mqa_te_f2(mo11) * (INV); \
+    *(device float2 *)((DST) + 96)  = nc_mqa_te_f2(mo12) * (INV); \
+    *(device float2 *)((DST) + 104) = nc_mqa_te_f2(mo13) * (INV); \
+    *(device float2 *)((DST) + 112) = nc_mqa_te_f2(mo14) * (INV); \
+    *(device float2 *)((DST) + 120) = nc_mqa_te_f2(mo15) * (INV); \
+} while (0)
+
+#define NC_BK64_QKT_S(PTR, MQ, DOFF) do { \
+    simdgroup_half8x8 k0, k1, k2, k3; \
+    simdgroup_load(k0, (PTR) + 0  * 256 + d0 + (DOFF), 256, ulong2(0, 0), true); \
+    simdgroup_load(k1, (PTR) + 8  * 256 + d0 + (DOFF), 256, ulong2(0, 0), true); \
+    simdgroup_load(k2, (PTR) + 16 * 256 + d0 + (DOFF), 256, ulong2(0, 0), true); \
+    simdgroup_load(k3, (PTR) + 24 * 256 + d0 + (DOFF), 256, ulong2(0, 0), true); \
+    simdgroup_multiply_accumulate(ms0, MQ, k0, ms0); \
+    simdgroup_multiply_accumulate(ms1, MQ, k1, ms1); \
+    simdgroup_multiply_accumulate(ms2, MQ, k2, ms2); \
+    simdgroup_multiply_accumulate(ms3, MQ, k3, ms3); \
+} while (0)
+
+#define NC_BK64_QKT_ALL(PTR) \
+    NC_BK64_QKT_S(PTR, mq0,  0);   NC_BK64_QKT_S(PTR, mq1,  8);   \
+    NC_BK64_QKT_S(PTR, mq2,  16);  NC_BK64_QKT_S(PTR, mq3,  24);  \
+    NC_BK64_QKT_S(PTR, mq4,  32);  NC_BK64_QKT_S(PTR, mq5,  40);  \
+    NC_BK64_QKT_S(PTR, mq6,  48);  NC_BK64_QKT_S(PTR, mq7,  56);  \
+    NC_BK64_QKT_S(PTR, mq8,  64);  NC_BK64_QKT_S(PTR, mq9,  72);  \
+    NC_BK64_QKT_S(PTR, mq10, 80);  NC_BK64_QKT_S(PTR, mq11, 88);  \
+    NC_BK64_QKT_S(PTR, mq12, 96);  NC_BK64_QKT_S(PTR, mq13, 104); \
+    NC_BK64_QKT_S(PTR, mq14, 112); NC_BK64_QKT_S(PTR, mq15, 120)
+
+#define NC_BK64_PV_S(PTR, MP, ROW) do { \
+    simdgroup_half8x8 v0, v1, v2, v3, u0, u1, u2, u3; \
+    simdgroup_load(v0, (PTR) + (ROW) * 256 + d0 + 0,   256); \
+    simdgroup_load(v1, (PTR) + (ROW) * 256 + d0 + 8,   256); \
+    simdgroup_load(v2, (PTR) + (ROW) * 256 + d0 + 16,  256); \
+    simdgroup_load(v3, (PTR) + (ROW) * 256 + d0 + 24,  256); \
+    simdgroup_load(u0, (PTR) + (ROW) * 256 + d0 + 32,  256); \
+    simdgroup_load(u1, (PTR) + (ROW) * 256 + d0 + 40,  256); \
+    simdgroup_load(u2, (PTR) + (ROW) * 256 + d0 + 48,  256); \
+    simdgroup_load(u3, (PTR) + (ROW) * 256 + d0 + 56,  256); \
+    simdgroup_multiply_accumulate(mo0,  MP, v0, mo0);  \
+    simdgroup_multiply_accumulate(mo1,  MP, v1, mo1);  \
+    simdgroup_multiply_accumulate(mo2,  MP, v2, mo2);  \
+    simdgroup_multiply_accumulate(mo3,  MP, v3, mo3);  \
+    simdgroup_load(v0, (PTR) + (ROW) * 256 + d0 + 64,  256); \
+    simdgroup_load(v1, (PTR) + (ROW) * 256 + d0 + 72,  256); \
+    simdgroup_load(v2, (PTR) + (ROW) * 256 + d0 + 80,  256); \
+    simdgroup_load(v3, (PTR) + (ROW) * 256 + d0 + 88,  256); \
+    simdgroup_multiply_accumulate(mo4,  MP, u0, mo4);  \
+    simdgroup_multiply_accumulate(mo5,  MP, u1, mo5);  \
+    simdgroup_multiply_accumulate(mo6,  MP, u2, mo6);  \
+    simdgroup_multiply_accumulate(mo7,  MP, u3, mo7);  \
+    simdgroup_load(u0, (PTR) + (ROW) * 256 + d0 + 96,  256); \
+    simdgroup_load(u1, (PTR) + (ROW) * 256 + d0 + 104, 256); \
+    simdgroup_load(u2, (PTR) + (ROW) * 256 + d0 + 112, 256); \
+    simdgroup_load(u3, (PTR) + (ROW) * 256 + d0 + 120, 256); \
+    simdgroup_multiply_accumulate(mo8,  MP, v0, mo8);  \
+    simdgroup_multiply_accumulate(mo9,  MP, v1, mo9);  \
+    simdgroup_multiply_accumulate(mo10, MP, v2, mo10); \
+    simdgroup_multiply_accumulate(mo11, MP, v3, mo11); \
+    simdgroup_multiply_accumulate(mo12, MP, u0, mo12); \
+    simdgroup_multiply_accumulate(mo13, MP, u1, mo13); \
+    simdgroup_multiply_accumulate(mo14, MP, u2, mo14); \
+    simdgroup_multiply_accumulate(mo15, MP, u3, mo15); \
+} while (0)
+
+#define NC_BK64_BODY(T0_START, T0_END64, T0_END32, K_END) \
+    for (uint t0 = (T0_START); t0 < (T0_END64); t0 += 64u) { \
+        { \
+            device const half *kb = k_cache + ulong(t0) * 256; \
+            simdgroup_float8x8 ms0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+            simdgroup_float8x8 ms1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+            simdgroup_float8x8 ms2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+            simdgroup_float8x8 ms3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+            NC_BK64_QKT_ALL(kb); \
+            my_s[0]  = nc_mqa_te_f2(ms0); my_s[32] = nc_mqa_te_f2(ms1); \
+            my_s[64] = nc_mqa_te_f2(ms2); my_s[96] = nc_mqa_te_f2(ms3); \
+        } \
+        simdgroup_float8x8 ms0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        simdgroup_float8x8 ms1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        simdgroup_float8x8 ms2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        simdgroup_float8x8 ms3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        { \
+            device const half *kb2 = k_cache + ulong(t0 + 32u) * 256; \
+            NC_BK64_QKT_ALL(kb2); \
+            my_s[128] = nc_mqa_te_f2(ms0); my_s[160] = nc_mqa_te_f2(ms1); \
+            my_s[192] = nc_mqa_te_f2(ms2); my_s[224] = nc_mqa_te_f2(ms3); \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float2 s0 = (my_s[0]  + ot_s[0])   * sc_log2; \
+        float2 s1 = (my_s[32] + ot_s[32])  * sc_log2; \
+        float2 s2 = (my_s[64] + ot_s[64])  * sc_log2; \
+        float2 s3 = (my_s[96] + ot_s[96])  * sc_log2; \
+        float2 s4 = (nc_mqa_te_f2(ms0) + ot_s[128]) * sc_log2; \
+        float2 s5 = (nc_mqa_te_f2(ms1) + ot_s[160]) * sc_log2; \
+        float2 s6 = (nc_mqa_te_f2(ms2) + ot_s[192]) * sc_log2; \
+        float2 s7 = (nc_mqa_te_f2(ms3) + ot_s[224]) * sc_log2; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float2 rm2 = max(max(max(s0, s1), max(s2, s3)), max(max(s4, s5), max(s6, s7))); \
+        float rm_b = max(rm2.x, rm2.y); \
+        rm_b = max(rm_b, simd_shuffle_xor(rm_b, 1)); \
+        rm_b = max(rm_b, simd_shuffle_xor(rm_b, 8)); \
+        bool need_up = (l_cur == 0.0f) || (rm_b > m_cur); \
+        float m_new = need_up ? rm_b : m_cur; \
+        float2 p0 = fast::exp2(s0 - m_new), p1 = fast::exp2(s1 - m_new); \
+        float2 p2 = fast::exp2(s2 - m_new), p3 = fast::exp2(s3 - m_new); \
+        float2 p4 = fast::exp2(s4 - m_new), p5 = fast::exp2(s5 - m_new); \
+        float2 p6 = fast::exp2(s6 - m_new), p7 = fast::exp2(s7 - m_new); \
+        float2 ls2 = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)); \
+        float ls = ls2.x + ls2.y; \
+        ls += simd_shuffle_xor(ls, 1); \
+        ls += simd_shuffle_xor(ls, 8); \
+        if (simd_any(need_up)) { \
+            float alpha = (l_cur > 0.0f) ? fast::exp2(m_cur - m_new) : 0.0f; \
+            if (l_cur > 0.0f) NC_BK64_RESCALE_O(alpha); \
+            l_cur = l_cur * alpha + ls; \
+            m_cur = m_new; \
+        } else { \
+            l_cur += ls; \
+        } \
+        simdgroup_half8x8 mp0, mp1, mp2, mp3; \
+        nc_mqa_set_h2(mp0, half2(p0)); nc_mqa_set_h2(mp1, half2(p1)); \
+        nc_mqa_set_h2(mp2, half2(p2)); nc_mqa_set_h2(mp3, half2(p3)); \
+        device const half *vb = v_cache + ulong(t0) * 256; \
+        NC_BK64_PV_S(vb, mp0, 0);  NC_BK64_PV_S(vb, mp1, 8);  \
+        NC_BK64_PV_S(vb, mp2, 16); NC_BK64_PV_S(vb, mp3, 24); \
+        nc_mqa_set_h2(mp0, half2(p4)); nc_mqa_set_h2(mp1, half2(p5)); \
+        nc_mqa_set_h2(mp2, half2(p6)); nc_mqa_set_h2(mp3, half2(p7)); \
+        NC_BK64_PV_S(vb, mp0, 32); NC_BK64_PV_S(vb, mp1, 40); \
+        NC_BK64_PV_S(vb, mp2, 48); NC_BK64_PV_S(vb, mp3, 56); \
+    } \
+    if ((T0_END32) > (T0_END64)) { \
+        device const half *kb = k_cache + ulong(T0_END64) * 256; \
+        simdgroup_float8x8 ms0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        simdgroup_float8x8 ms1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        simdgroup_float8x8 ms2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        simdgroup_float8x8 ms3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+        NC_BK64_QKT_ALL(kb); \
+        my_s[0]  = nc_mqa_te_f2(ms0); my_s[32] = nc_mqa_te_f2(ms1); \
+        my_s[64] = nc_mqa_te_f2(ms2); my_s[96] = nc_mqa_te_f2(ms3); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float2 s0 = (nc_mqa_te_f2(ms0) + ot_s[0])  * sc_log2; \
+        float2 s1 = (nc_mqa_te_f2(ms1) + ot_s[32]) * sc_log2; \
+        float2 s2 = (nc_mqa_te_f2(ms2) + ot_s[64]) * sc_log2; \
+        float2 s3 = (nc_mqa_te_f2(ms3) + ot_s[96]) * sc_log2; \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float2 rm2 = max(max(s0, s1), max(s2, s3)); \
+        float rm_b = max(rm2.x, rm2.y); \
+        rm_b = max(rm_b, simd_shuffle_xor(rm_b, 1)); \
+        rm_b = max(rm_b, simd_shuffle_xor(rm_b, 8)); \
+        bool need_up = (l_cur == 0.0f) || (rm_b > m_cur); \
+        float m_new = need_up ? rm_b : m_cur; \
+        float2 p0 = fast::exp2(s0 - m_new), p1 = fast::exp2(s1 - m_new); \
+        float2 p2 = fast::exp2(s2 - m_new), p3 = fast::exp2(s3 - m_new); \
+        float2 ls2 = (p0 + p1) + (p2 + p3); \
+        float ls = ls2.x + ls2.y; \
+        ls += simd_shuffle_xor(ls, 1); \
+        ls += simd_shuffle_xor(ls, 8); \
+        if (simd_any(need_up)) { \
+            float alpha = (l_cur > 0.0f) ? fast::exp2(m_cur - m_new) : 0.0f; \
+            if (l_cur > 0.0f) NC_BK64_RESCALE_O(alpha); \
+            l_cur = l_cur * alpha + ls; \
+            m_cur = m_new; \
+        } else { \
+            l_cur += ls; \
+        } \
+        simdgroup_half8x8 mp0, mp1, mp2, mp3; \
+        nc_mqa_set_h2(mp0, half2(p0)); nc_mqa_set_h2(mp1, half2(p1)); \
+        nc_mqa_set_h2(mp2, half2(p2)); nc_mqa_set_h2(mp3, half2(p3)); \
+        device const half *vb = v_cache + ulong(T0_END64) * 256; \
+        NC_BK64_PV_S(vb, mp0, 0);  NC_BK64_PV_S(vb, mp1, 8);  \
+        NC_BK64_PV_S(vb, mp2, 16); NC_BK64_PV_S(vb, mp3, 24); \
+    } \
+    for (uint s = (T0_END32); s < (K_END); ++s) { \
+        device const half *kp = k_cache + ulong(s) * 256 + d0 + cn; \
+        float dot = 0.0f; \
+        dot += float(mq0.thread_elements()[0])  * float(kp[0])   + float(mq0.thread_elements()[1])  * float(kp[1]); \
+        dot += float(mq1.thread_elements()[0])  * float(kp[8])   + float(mq1.thread_elements()[1])  * float(kp[9]); \
+        dot += float(mq2.thread_elements()[0])  * float(kp[16])  + float(mq2.thread_elements()[1])  * float(kp[17]); \
+        dot += float(mq3.thread_elements()[0])  * float(kp[24])  + float(mq3.thread_elements()[1])  * float(kp[25]); \
+        dot += float(mq4.thread_elements()[0])  * float(kp[32])  + float(mq4.thread_elements()[1])  * float(kp[33]); \
+        dot += float(mq5.thread_elements()[0])  * float(kp[40])  + float(mq5.thread_elements()[1])  * float(kp[41]); \
+        dot += float(mq6.thread_elements()[0])  * float(kp[48])  + float(mq6.thread_elements()[1])  * float(kp[49]); \
+        dot += float(mq7.thread_elements()[0])  * float(kp[56])  + float(mq7.thread_elements()[1])  * float(kp[57]); \
+        dot += float(mq8.thread_elements()[0])  * float(kp[64])  + float(mq8.thread_elements()[1])  * float(kp[65]); \
+        dot += float(mq9.thread_elements()[0])  * float(kp[72])  + float(mq9.thread_elements()[1])  * float(kp[73]); \
+        dot += float(mq10.thread_elements()[0]) * float(kp[80])  + float(mq10.thread_elements()[1]) * float(kp[81]); \
+        dot += float(mq11.thread_elements()[0]) * float(kp[88])  + float(mq11.thread_elements()[1]) * float(kp[89]); \
+        dot += float(mq12.thread_elements()[0]) * float(kp[96])  + float(mq12.thread_elements()[1]) * float(kp[97]); \
+        dot += float(mq13.thread_elements()[0]) * float(kp[104]) + float(mq13.thread_elements()[1]) * float(kp[105]); \
+        dot += float(mq14.thread_elements()[0]) * float(kp[112]) + float(mq14.thread_elements()[1]) * float(kp[113]); \
+        dot += float(mq15.thread_elements()[0]) * float(kp[120]) + float(mq15.thread_elements()[1]) * float(kp[121]); \
+        dot += simd_shuffle_xor(dot, 1); \
+        dot += simd_shuffle_xor(dot, 8); \
+        my_s[0] = float2(dot, 0.0f); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float sc = (dot + ot_s[0].x) * sc_log2; \
+        float m_new = (l_cur > 0.0f) ? max(m_cur, sc) : sc; \
+        float alpha = (l_cur > 0.0f) ? fast::exp2(m_cur - m_new) : 0.0f; \
+        float p = fast::exp2(sc - m_new); \
+        if (l_cur > 0.0f) NC_BK64_RESCALE_O(alpha); \
+        l_cur = l_cur * alpha + p; \
+        m_cur = m_new; \
+        device const half *vp = v_cache + ulong(s) * 256 + d0 + cn; \
+        mo0.thread_elements()[0]  += p * float(vp[0]);   mo0.thread_elements()[1]  += p * float(vp[1]); \
+        mo1.thread_elements()[0]  += p * float(vp[8]);   mo1.thread_elements()[1]  += p * float(vp[9]); \
+        mo2.thread_elements()[0]  += p * float(vp[16]);  mo2.thread_elements()[1]  += p * float(vp[17]); \
+        mo3.thread_elements()[0]  += p * float(vp[24]);  mo3.thread_elements()[1]  += p * float(vp[25]); \
+        mo4.thread_elements()[0]  += p * float(vp[32]);  mo4.thread_elements()[1]  += p * float(vp[33]); \
+        mo5.thread_elements()[0]  += p * float(vp[40]);  mo5.thread_elements()[1]  += p * float(vp[41]); \
+        mo6.thread_elements()[0]  += p * float(vp[48]);  mo6.thread_elements()[1]  += p * float(vp[49]); \
+        mo7.thread_elements()[0]  += p * float(vp[56]);  mo7.thread_elements()[1]  += p * float(vp[57]); \
+        mo8.thread_elements()[0]  += p * float(vp[64]);  mo8.thread_elements()[1]  += p * float(vp[65]); \
+        mo9.thread_elements()[0]  += p * float(vp[72]);  mo9.thread_elements()[1]  += p * float(vp[73]); \
+        mo10.thread_elements()[0] += p * float(vp[80]);  mo10.thread_elements()[1] += p * float(vp[81]); \
+        mo11.thread_elements()[0] += p * float(vp[88]);  mo11.thread_elements()[1] += p * float(vp[89]); \
+        mo12.thread_elements()[0] += p * float(vp[96]);  mo12.thread_elements()[1] += p * float(vp[97]); \
+        mo13.thread_elements()[0] += p * float(vp[104]); mo13.thread_elements()[1] += p * float(vp[105]); \
+        mo14.thread_elements()[0] += p * float(vp[112]); mo14.thread_elements()[1] += p * float(vp[113]); \
+        mo15.thread_elements()[0] += p * float(vp[120]); mo15.thread_elements()[1] += p * float(vp[121]); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    }
+
+kernel void nc_mqa_attn_bk64_direct(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv [[buffer(1)]],
+    device const half *k_cache [[buffer(2)]],
+    device const half *v_cache [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint pos0 = cfg[0], T = cfg[1];
+    uint tok = (T - 1u) - tgpig;
+    uint sg_q = sg >> 1, sg_d = sg & 1u;
+    uint h0 = sg_q * 8u, d0 = sg_d * 128u;
+    uint seq_len = pos0 + tok + 1u;
+    const float sc_log2 = 0.0625f * 1.4426950408889634f;
+    ushort rm = nc_mqa_fm(lane), cn = nc_mqa_fn(lane);
+
+    NC_BK64_DECL_Q_O;
+
+    float m_cur = -1e30f, l_cur = 0.0f;
+    threadgroup float2 s_exch[2 * 2 * 8 * 32];
+    threadgroup float2 *my_s = s_exch + (sg_q * 2u + sg_d) * 256u + lane;
+    threadgroup const float2 *ot_s = s_exch + (sg_q * 2u + (sg_d ^ 1u)) * 256u + lane;
+    uint n_full64 = seq_len & ~63u;
+    uint n_full32 = seq_len & ~31u;
+
+    NC_BK64_BODY(0u, n_full64, n_full32, seq_len);
+
+    device float *orow = out + ulong(tok) * 4096 + ulong(h0 + rm) * 256 + d0 + cn;
+    float inv_l = 1.0f / l_cur;
+    NC_BK64_STORE_O(orow, inv_l);
+}
+
+kernel void nc_mqa_attn_bk64_sk_part(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv [[buffer(1)]],
+    device const half *k_cache [[buffer(2)]],
+    device const half *v_cache [[buffer(3)]],
+    device float *part_o [[buffer(4)]],
+    device float2 *part_ml [[buffer(5)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint pos0 = cfg[0], T = cfg[1], n_splits = cfg[2];
+    uint tok = (T <= 4u) ? tgpig.x : ((T - 1u) - tgpig.x);
+    uint sp = tgpig.y;
+    uint sg_q = sg >> 1, sg_d = sg & 1u;
+    uint h0 = sg_q * 8u, d0 = sg_d * 128u;
+    uint seq_len = pos0 + tok + 1u;
+    uint n_blk64 = (seq_len + 63u) >> 6u;
+    uint ks = ((sp * n_blk64) / n_splits) << 6u;
+    uint ke = min((((sp + 1u) * n_blk64) / n_splits) << 6u, seq_len);
+    const float sc_log2 = 0.0625f * 1.4426950408889634f;
+    ushort rm = nc_mqa_fm(lane), cn = nc_mqa_fn(lane);
+
+    if (ks >= ke) {
+        if (sg_d == 0 && cn == 0) {
+            ulong row_id = ulong(tok * 16u + h0 + rm) * n_splits + sp;
+            part_ml[row_id] = float2(-INFINITY, 0.0f);
+        }
+        return;
+    }
+
+    NC_BK64_DECL_Q_O;
+
+    float m_cur = -1e30f, l_cur = 0.0f;
+    threadgroup float2 s_exch[2 * 2 * 8 * 32];
+    threadgroup float2 *my_s = s_exch + (sg_q * 2u + sg_d) * 256u + lane;
+    threadgroup const float2 *ot_s = s_exch + (sg_q * 2u + (sg_d ^ 1u)) * 256u + lane;
+    uint n_full64 = ke & ~63u;
+    uint n_full32 = ke & ~31u;
+
+    NC_BK64_BODY(ks, n_full64, n_full32, ke);
+
+    ulong row_id = ulong(tok * 16u + h0 + rm) * n_splits + sp;
+    device float *orow = part_o + row_id * 256 + d0 + cn;
+    NC_BK64_STORE_O(orow, 1.0f);
+    if (sg_d == 0 && cn == 0) {
+        part_ml[row_id] = float2(m_cur, l_cur);
+    }
+}
+
+kernel void nc_mqa_attn_bk64_sk_comb(
+    constant uint *cfg [[buffer(0)]],
+    device const float *part_o [[buffer(1)]],
+    device const float2 *part_ml [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    uint n_splits = cfg[2];
+    uint h = tgpig.x, tok = tgpig.y;
+    ulong base_ml = ulong(tok * 16u + h) * n_splits;
+
+    float m_max = -INFINITY;
+    for (uint s = lane; s < n_splits; s += 32u) {
+        float2 ml = part_ml[base_ml + s];
+        if (ml.y > 0.0f) m_max = max(m_max, ml.x);
+    }
+    m_max = simd_max(m_max);
+
+    float l_sum = 0.0f;
+    for (uint s = lane; s < n_splits; s += 32u) {
+        float2 ml = part_ml[base_ml + s];
+        if (ml.y > 0.0f) l_sum += ml.y * fast::exp2(ml.x - m_max);
+    }
+    l_sum = simd_sum(l_sum);
+
+    uint sg_s = sg >> 1u;
+    uint half_d = sg & 1u;
+    uint d_base = half_d * 128u + lane * 4u;
+    float4 acc = float4(0.0f);
+    for (uint s = sg_s; s < n_splits; s += 4u) {
+        float2 ml = part_ml[base_ml + s];
+        if (ml.y > 0.0f) {
+            float w = fast::exp2(ml.x - m_max);
+            acc += *(device const float4 *)(part_o + (base_ml + s) * 256u + d_base) * w;
+        }
+    }
+    threadgroup float4 sm[4 * 64];
+    sm[sg_s * 64u + half_d * 32u + lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64u) {
+        float4 sum = sm[0 * 64u + tid] + sm[1 * 64u + tid] + sm[2 * 64u + tid] + sm[3 * 64u + tid];
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        *(device float4 *)(out + ulong(tok) * 4096u + ulong(h) * 256u + tid * 4u) = sum * inv_l;
+    }
+}
+
+#undef NC_BK64_DECL_Q_O
+#undef NC_BK64_RESCALE_O
+#undef NC_BK64_STORE_O
+#undef NC_BK64_QKT_S
+#undef NC_BK64_QKT_ALL
+#undef NC_BK64_PV_S
+#undef NC_BK64_BODY
+
 kernel void nc_moe_router_top10(
     constant uint *cfg [[buffer(0)]],
     device const float *logits [[buffer(1)]],
