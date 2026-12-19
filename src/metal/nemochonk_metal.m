@@ -45,6 +45,7 @@ typedef struct {
 typedef struct {
     id<MTLBuffer> buf;
     uint64_t off;
+    uint64_t sc_off;
     uint32_t K;
     uint32_t N;
     nc_qmode_t qmode;
@@ -97,12 +98,17 @@ typedef struct {
     id<MTLComputePipelineState> p_quant_q8;
     id<MTLComputePipelineState> p_quant_q4a;
     id<MTLComputePipelineState> p_wide_read_norm;
+    id<MTLComputePipelineState> p_wide_read_dual;
+    id<MTLComputePipelineState> p_wide_write_read_norm;
     id<MTLComputePipelineState> p_wide_write;
     id<MTLComputePipelineState> p_rms_norm;
     id<MTLComputePipelineState> p_clamped_relu2;
     id<MTLComputePipelineState> p_matvec_bf16;
+    id<MTLComputePipelineState> p_matvec_bf16_1r;
     id<MTLComputePipelineState> p_matvec_q8;
+    id<MTLComputePipelineState> p_matvec_q8_1r;
     id<MTLComputePipelineState> p_matvec_q4a;
+    id<MTLComputePipelineState> p_matvec_q4a_1r;
     id<MTLComputePipelineState> p_gemm_bf16;
     id<MTLComputePipelineState> p_gemm_q8;
     id<MTLComputePipelineState> p_gemm_q4a;
@@ -240,7 +246,7 @@ static nc_ref_t nc_pack_small(nc_ctx_t *c, const char *name)
 
 static nc_lin_t nc_load_lin(nc_ctx_t *c, const char *name, nc_qmode_t target_q)
 {
-    nc_lin_t l = {nil, 0, 0, 0, NC_Q_BF16};
+    nc_lin_t l = {nil, 0, 0, 0, 0, NC_Q_BF16};
     const st_tensor_t *t = st_find(&c->st, name);
     if (!t || t->ndim != 2) {
         fprintf(stderr, "nemochonk: missing/bad linear %s\n", name);
@@ -256,14 +262,17 @@ static nc_lin_t nc_load_lin(nc_ctx_t *c, const char *name, nc_qmode_t target_q)
         l.qmode = NC_Q_BF16;
         return l;
     }
+    size_t qs_bytes = ((size_t)l.N * l.K + 15ULL) & ~15ULL;
+    size_t sc_bytes = (size_t)l.N * (l.K / 32) * 2;
     size_t out_bytes = (target_q == NC_Q_Q8)
-        ? (size_t)l.N * (l.K / 32) * 34
+        ? (qs_bytes + sc_bytes)
         : (size_t)l.N * (l.K / 64) * 36;
     id<MTLBuffer> dst = [c->dev newBufferWithLength:out_bytes
                                             options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
     [c->owned_bufs addObject:dst];
     l.buf = dst;
     l.off = 0;
+    l.sc_off = (target_q == NC_Q_Q8) ? qs_bytes : 0;
     l.qmode = target_q;
 
     @autoreleasepool {
@@ -276,6 +285,7 @@ static nc_lin_t nc_load_lin(nc_ctx_t *c, const char *name, nc_qmode_t target_q)
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:src.buf offset:src.off atIndex:1];
             [enc setBuffer:dst offset:0 atIndex:2];
+            [enc setBuffer:dst offset:l.sc_off atIndex:3];
             [enc dispatchThreads:MTLSizeMake(l.K / 32, l.N, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         } else {
             [enc setComputePipelineState:c->p_quant_q4a];
@@ -295,7 +305,7 @@ static nc_lin_t nc_load_fused4(nc_ctx_t *c,
                                const char *n0, const char *n1, const char *n2, const char *n3,
                                nc_qmode_t target_q)
 {
-    nc_lin_t l = {nil, 0, 0, 0, NC_Q_BF16};
+    nc_lin_t l = {nil, 0, 0, 0, 0, NC_Q_BF16};
     const char *names[4] = { n0, n1, n2, n3 };
     const st_tensor_t *ts[4];
     uint32_t total_N = 0, K = 0;
@@ -311,14 +321,18 @@ static nc_lin_t nc_load_fused4(nc_ctx_t *c,
     l.K = K;
     l.N = total_N;
     l.qmode = target_q;
+    size_t qs_bytes = ((size_t)total_N * K + 15ULL) & ~15ULL;
+    size_t sc_row_bytes = (size_t)(K / 32) * 2;
     size_t row_bytes = (target_q == NC_Q_BF16) ? (size_t)K * 2
-                     : (target_q == NC_Q_Q8)   ? (size_t)(K / 32) * 34
+                     : (target_q == NC_Q_Q8)   ? (size_t)K
                                                : (size_t)(K / 64) * 36;
-    id<MTLBuffer> dst = [c->dev newBufferWithLength:row_bytes * total_N
+    size_t total_bytes = (target_q == NC_Q_Q8) ? (qs_bytes + sc_row_bytes * total_N) : (row_bytes * total_N);
+    id<MTLBuffer> dst = [c->dev newBufferWithLength:total_bytes
                                             options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
     [c->owned_bufs addObject:dst];
     l.buf = dst;
     l.off = 0;
+    l.sc_off = (target_q == NC_Q_Q8) ? qs_bytes : 0;
 
     uint32_t row_off = 0;
     for (int i = 0; i < cnt; i++) {
@@ -337,7 +351,8 @@ static nc_lin_t nc_load_fused4(nc_ctx_t *c,
                     [enc setComputePipelineState:c->p_quant_q8];
                     [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
                     [enc setBuffer:src.buf offset:src.off atIndex:1];
-                    [enc setBuffer:dst offset:(size_t)row_off * row_bytes atIndex:2];
+                    [enc setBuffer:dst offset:(size_t)row_off * K atIndex:2];
+                    [enc setBuffer:dst offset:l.sc_off + (size_t)row_off * sc_row_bytes atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(K / 32, ni, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                 } else {
                     [enc setComputePipelineState:c->p_quant_q4a];
@@ -362,25 +377,58 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
 {
     uint32_t cfg[4] = { w->K, w->N, T, act };
     if (T <= 4) {
-        id<MTLComputePipelineState> pso = (w->qmode == NC_Q_BF16) ? c->p_matvec_bf16
-                                        : (w->qmode == NC_Q_Q8)   ? c->p_matvec_q8
-                                                                  : c->p_matvec_q4a;
-        [enc setComputePipelineState:pso];
-        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
-        [enc setBuffer:w->buf offset:w->off atIndex:1];
-        [enc setBuffer:X offset:x_off atIndex:2];
-        [enc setBuffer:Y offset:y_off atIndex:3];
-        uint32_t gx = (w->N + 7) / 8;
-        [enc dispatchThreadgroups:MTLSizeMake(gx, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (w->qmode == NC_Q_BF16) {
+            if (w->N <= 512) {
+                [enc setComputePipelineState:c->p_matvec_bf16_1r];
+                [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+                [enc setBuffer:w->buf offset:w->off atIndex:1];
+                [enc setBuffer:X offset:x_off atIndex:2];
+                [enc setBuffer:Y offset:y_off atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(w->N, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:c->p_matvec_bf16];
+                [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+                [enc setBuffer:w->buf offset:w->off atIndex:1];
+                [enc setBuffer:X offset:x_off atIndex:2];
+                [enc setBuffer:Y offset:y_off atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((w->N + 7) / 8, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        } else if (w->qmode == NC_Q_Q8) {
+            int r1 = (w->N <= 3072);
+            [enc setComputePipelineState:(r1 ? c->p_matvec_q8_1r : c->p_matvec_q8)];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:w->buf offset:w->off atIndex:1];
+            [enc setBuffer:w->buf offset:w->sc_off atIndex:2];
+            [enc setBuffer:X offset:x_off atIndex:3];
+            [enc setBuffer:Y offset:y_off atIndex:4];
+            uint32_t gx = r1 ? ((w->N + 3) / 4) : ((w->N + 7) / 8);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            int r1 = (w->N <= 3072);
+            [enc setComputePipelineState:(r1 ? c->p_matvec_q4a_1r : c->p_matvec_q4a)];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:w->buf offset:w->off atIndex:1];
+            [enc setBuffer:X offset:x_off atIndex:2];
+            [enc setBuffer:Y offset:y_off atIndex:3];
+            uint32_t gx = r1 ? ((w->N + 3) / 4) : ((w->N + 7) / 8);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else {
-        id<MTLComputePipelineState> pso = (w->qmode == NC_Q_BF16) ? c->p_gemm_bf16
-                                        : (w->qmode == NC_Q_Q8)   ? c->p_gemm_q8
-                                                                  : c->p_gemm_q4a;
-        [enc setComputePipelineState:pso];
-        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
-        [enc setBuffer:w->buf offset:w->off atIndex:1];
-        [enc setBuffer:X offset:x_off atIndex:2];
-        [enc setBuffer:Y offset:y_off atIndex:3];
+        if (w->qmode == NC_Q_Q8) {
+            [enc setComputePipelineState:c->p_gemm_q8];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:w->buf offset:w->off atIndex:1];
+            [enc setBuffer:w->buf offset:w->sc_off atIndex:2];
+            [enc setBuffer:X offset:x_off atIndex:3];
+            [enc setBuffer:Y offset:y_off atIndex:4];
+        } else {
+            id<MTLComputePipelineState> pso = (w->qmode == NC_Q_BF16) ? c->p_gemm_bf16 : c->p_gemm_q4a;
+            [enc setComputePipelineState:pso];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:w->buf offset:w->off atIndex:1];
+            [enc setBuffer:X offset:x_off atIndex:2];
+            [enc setBuffer:Y offset:y_off atIndex:3];
+        }
         uint32_t gx = (w->N + 63) / 64;
         uint32_t gy = (T + 63) / 64;
         [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -531,12 +579,17 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path, 
     c->p_quant_q8 = nc_make_pso(c, "nc_quant_bf16_to_q8");
     c->p_quant_q4a = nc_make_pso(c, "nc_quant_bf16_to_q4a");
     c->p_wide_read_norm = nc_make_pso(c, "nc_wide_read_norm");
+    c->p_wide_read_dual = nc_make_pso(c, "nc_wide_read_dual");
+    c->p_wide_write_read_norm = nc_make_pso(c, "nc_wide_write_read_norm");
     c->p_wide_write = nc_make_pso(c, "nc_wide_write");
     c->p_rms_norm = nc_make_pso(c, "nc_rms_norm");
     c->p_clamped_relu2 = nc_make_pso(c, "nc_clamped_relu2_buf");
     c->p_matvec_bf16 = nc_make_pso(c, "nc_matvec_bf16");
+    c->p_matvec_bf16_1r = nc_make_pso(c, "nc_matvec_bf16_1r");
     c->p_matvec_q8 = nc_make_pso(c, "nc_matvec_q8");
+    c->p_matvec_q8_1r = nc_make_pso(c, "nc_matvec_q8_1r");
     c->p_matvec_q4a = nc_make_pso(c, "nc_matvec_q4a");
+    c->p_matvec_q4a_1r = nc_make_pso(c, "nc_matvec_q4a_1r");
     c->p_gemm_bf16 = nc_make_pso(c, "nc_gemm_bf16");
     c->p_gemm_q8 = nc_make_pso(c, "nc_gemm_q8");
     c->p_gemm_q4a = nc_make_pso(c, "nc_gemm_q4a");
@@ -767,16 +820,17 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
 
     if (ly->has_moe) {
         uint32_t cfg[4] = { NC_DIM, T, 0, 0 };
-        [enc setComputePipelineState:c->p_wide_read_norm];
+        [enc setComputePipelineState:c->p_wide_read_dual];
         [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
         [enc setBuffer:c->b_streams offset:0 atIndex:1];
-        [enc setBuffer:ly->sc_r_logit.buf offset:ly->sc_r_logit.off atIndex:2];
-        [enc setBuffer:ly->sc_norm.buf offset:ly->sc_norm.off atIndex:3];
-        [enc setBuffer:c->b_norm_b offset:0 atIndex:4];
+        [enc setBuffer:ly->attn_r_logit.buf offset:ly->attn_r_logit.off atIndex:2];
+        [enc setBuffer:ly->attn_norm.buf offset:ly->attn_norm.off atIndex:3];
+        [enc setBuffer:c->b_norm_a offset:0 atIndex:4];
+        [enc setBuffer:ly->sc_r_logit.buf offset:ly->sc_r_logit.off atIndex:5];
+        [enc setBuffer:ly->sc_norm.buf offset:ly->sc_norm.off atIndex:6];
+        [enc setBuffer:c->b_norm_b offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-
-    {
+    } else {
         uint32_t cfg[4] = { NC_DIM, T, 0, 0 };
         [enc setComputePipelineState:c->p_wide_read_norm];
         [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
@@ -846,7 +900,20 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
         nc_enc_linear(c, enc, &ly->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, T, 0);
     }
 
-    {
+    if (ly->has_moe) {
+        uint32_t wcfg[4] = { NC_DIM, T, 0, 0 };
+        [enc setComputePipelineState:c->p_wide_write_read_norm];
+        [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
+        [enc setBuffer:c->b_streams offset:0 atIndex:1];
+        [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+        [enc setBuffer:c->b_tmp_d offset:0 atIndex:3];
+        [enc setBuffer:ly->attn_w_logit.buf offset:ly->attn_w_logit.off atIndex:4];
+        [enc setBuffer:ly->attn_ret_logit.buf offset:ly->attn_ret_logit.off atIndex:5];
+        [enc setBuffer:ly->ffn_r_logit.buf offset:ly->ffn_r_logit.off atIndex:6];
+        [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:7];
+        [enc setBuffer:c->b_norm_a offset:0 atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
         uint32_t wcfg[4] = { NC_DIM, T, 0, 0 };
         [enc setComputePipelineState:c->p_wide_write];
         [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
@@ -950,16 +1017,6 @@ static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int l
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d, 0, T, 0);
-
-        uint32_t fcfg[4] = { NC_DIM, T, 0, 0 };
-        [enc setComputePipelineState:c->p_wide_read_norm];
-        [enc setBytes:fcfg length:sizeof(fcfg) atIndex:0];
-        [enc setBuffer:c->b_streams offset:0 atIndex:1];
-        [enc setBuffer:ly->ffn_r_logit.buf offset:ly->ffn_r_logit.off atIndex:2];
-        [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:3];
-        [enc setBuffer:c->b_norm_a offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
         nc_enc_linear(c, enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
         nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
 
