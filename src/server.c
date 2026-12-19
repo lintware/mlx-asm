@@ -2583,11 +2583,15 @@ static size_t nc_utf8_complete_len(const uint8_t *s, size_t len)
     return (have < need) ? (len - have) : len;
 }
 
+static _Atomic uint64_t nc_uid_seq = 1;
+
 static size_t nc_gen_tool_id(const nc_stream_state_t *st, int idx, char out[16])
 {
     static const char ALNUM[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint64_t seq = atomic_fetch_add_explicit(&nc_uid_seq, 1, memory_order_relaxed);
     uint64_t x = ((uint64_t)(unsigned long)st->created << 20) ^
                  ((uint64_t)(uintptr_t)st * 0x9e3779b97f4a7c15ULL) ^
+                 (seq * 0x94d049bb133111ebULL) ^
                  ((uint64_t)(unsigned int)idx * 0xbf58476d1ce4e5b9ULL);
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
@@ -2597,7 +2601,7 @@ static size_t nc_gen_tool_id(const nc_stream_state_t *st, int idx, char out[16])
     for (int i = 0; i < 9; i++) {
         out[i] = ALNUM[x % 62ULL];
         x /= 62ULL;
-        if (x == 0) x = (uint64_t)(idx + i + 1) * 0x9e3779b97f4a7c15ULL;
+        if (x == 0) x = (seq + (uint64_t)(idx + i + 1)) * 0x9e3779b97f4a7c15ULL;
     }
     out[9] = '\0';
     return 9;
@@ -3562,8 +3566,10 @@ static int nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body, int
     st.has_tools = (req.n_tools > 0);
     st.created = (long)time(NULL);
     st.last_ka_wall = nc_mono_sec();
-    snprintf(st.req_id, sizeof(st.req_id), "chatcmpl-%lx",
-             (unsigned long)st.created ^ (unsigned long)(uintptr_t)&st);
+    uint64_t rseq = atomic_fetch_add_explicit(&nc_uid_seq, 1, memory_order_relaxed);
+    snprintf(st.req_id, sizeof(st.req_id), "chatcmpl-%lx-%llx",
+             (unsigned long)st.created ^ (unsigned long)(uintptr_t)&st,
+             (unsigned long long)rseq);
     snprintf(st.model, sizeof(st.model), "%s", "nemochonk-nano");
     st.sse_prefix_len = nc_clamp_snprintf(snprintf(st.sse_prefix, sizeof(st.sse_prefix),
         "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
