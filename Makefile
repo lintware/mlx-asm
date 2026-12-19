@@ -99,7 +99,7 @@ $(BUILD)/safetensors.o: src/safetensors.c src/safetensors.h | $(BUILD)
 $(BUILD)/tekken.o: src/tekken.c src/tekken.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/server.o: src/server.c src/qwen4.h src/web_ui.h | $(BUILD)
+$(BUILD)/server.o: src/server.c src/qwen4.h src/nemochonk.h src/web_ui.h | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-overlength-strings -Isrc -c $< -o $@
 
 $(BUILD)/gguf.o: src/gguf.c src/gguf.h src/kernels.h | $(BUILD)
