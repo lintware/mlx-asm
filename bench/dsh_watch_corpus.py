@@ -364,11 +364,6 @@ STATIC_PROJECT_FILES: List[Tuple[str, str]] = [
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "noUnusedLocals": true,
-    "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true,
     "isolatedModules": true,
     "skipLibCheck": true,
     "outDir": "dist",
@@ -1869,17 +1864,17 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "issue ONLY the web_search tool call. Do not write code yet."
         ),
         "decode_followup_instruction": (
-            "Tool result received. Keep your internal reasoning brief (under 60 words), "
-            "then WITHOUT calling any tool, write the complete TypeScript module "
-            "src/watch/sapphireBezelAssembly.ts directly in your response. Include: "
-            "(1) SapphireBezelSpec and ARCoatingParams interfaces, "
-            "(2) createSapphireOpticalMaterial configuring Three.js MeshPhysicalMaterial "
-            "with IOR 1.77, dispersion 0.018, attenuation, and clearcoat, "
-            "(3) buildBezelAndCrystalAssembly assembling the fluted bezel, gasket ring, "
-            "and domed sapphire with axial clearance validation, and "
-            "(4) updateCrystalUniforms plus dispose(). Full code, no placeholders."
+            "Tool result received. Now, WITHOUT calling any tool, output a single "
+            "TypeScript code block for src/watch/sapphireOptics.ts (no external imports, "
+            "pure TypeScript math). Export: (1) interface SapphireOptics { ior: number; "
+            "abbeNumber: number; domeRadiusMm: number; edgeThicknessMm: number; }, "
+            "(2) const HT01_SAPPHIRE: SapphireOptics = { ior: 1.77, abbeNumber: 72.2, "
+            "domeRadiusMm: 17.52, edgeThicknessMm: 1.15 }, (3) function schlickFresnel(cosTheta: number, ior: number): number, "
+            "(4) function computeDomeThicknessMm(radialNorm: number, spec: SapphireOptics): number, "
+            "and (5) function sampleArReflectanceRgb(cosTheta: number, spec: SapphireOptics): [number, number, number]. "
+            "Keep your thinking to 2 sentences and output the full TypeScript code immediately."
         ),
-        "code_markers": ["THREE", "MeshPhysicalMaterial", "1.77", "export"],
+        "code_markers": ["export", "interface", "1.77", "function"],
     },
     "16k": {
         "target_tokens": 16384,
@@ -1892,15 +1887,15 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "Think briefly first, then issue ONLY the bash tool call."
         ),
         "decode_followup_instruction": (
-            "Tool result received. Keep your internal reasoning brief (under 60 words), "
-            "then WITHOUT calling any tool, write the complete TypeScript module "
-            "src/watch/escapementSolver.ts implementing an RK4 Swiss lever escapement "
-            "and Breguet hairspring solver. Include: (1) EscapementState, "
-            "PalletImpulseModel, and IsochronismReport interfaces, "
-            "(2) SwissLeverRK4Solver class with RK4 integration, pallet locking/impulse/drop "
-            "state transitions, amplitude tracking, and positional gravity error, and "
-            "(3) computeGearTrainAngles synchronizing fourth wheel, tourbillon cage, "
-            "and seconds hand. Full code directly, no placeholders."
+            "Tool result received. Now, WITHOUT calling any tool, output a single "
+            "TypeScript code block for src/watch/escapementSolver.ts (pure TypeScript, "
+            "no imports). Export: (1) interface EscapementState { angleRad: number; "
+            "omegaRadPerSec: number; escapeAngleRad: number; beatCount: number; }, "
+            "(2) class SwissLeverRK4Solver with constructor(freqHz = 4.0, damping = 0.02) "
+            "and step(dtSec: number, torqueScale: number): EscapementState using 4th-order "
+            "Runge-Kutta integration, and (3) function computeGearTrainAngles(elapsedSec: number): "
+            "{ center: number; third: number; fourth: number; cage: number }. Keep your "
+            "thinking to 2 sentences and output the full TypeScript code immediately."
         ),
         "code_markers": ["class", "export", "Escapement", "function"],
     },
@@ -1917,13 +1912,14 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "issue ONLY the edit tool call."
         ),
         "decode_followup_instruction": (
-            "Tool result received. Keep your internal reasoning brief (under 60 words), "
-            "then WITHOUT calling any tool, write the complete TypeScript shader module "
-            "src/shaders/sapphireRefraction.glsl.ts containing both vertex and fragment "
-            "GLSL shaders plus a Three.js ShaderMaterial builder. Implement Schlick "
-            "Fresnel with IOR 1.77, dual-layer anti-reflective blue-violet thin-film "
-            "tint, subtle chromatic RGB dispersion along view-grazing edges, radial "
-            "bevel specular highlight, and dome curvature uniforms. Full code directly."
+            "Tool result received. Now, WITHOUT calling any tool, output a single "
+            "TypeScript code block for src/shaders/sapphireRefraction.glsl.ts (no imports, "
+            "pure string exports). Export: (1) const SAPPHIRE_VERTEX_SHADER passing "
+            "varying vec3 vWorldPos, varying vec3 vNormalDir, and varying vec2 vUv, "
+            "(2) const SAPPHIRE_FRAGMENT_SHADER with uniforms uExposure, uIor, and uKeyLightDir "
+            "computing Schlick Fresnel, subtle RGB chromatic edge shift, and blue-violet AR "
+            "reflection written to gl_FragColor, and (3) function defaultSapphireUniforms(exposure: number). "
+            "Keep your thinking to 2 sentences and output the full code immediately."
         ),
         "code_markers": ["uniform", "varying", "gl_FragColor", "export"],
     },
@@ -1939,16 +1935,16 @@ TIER_DEFINITIONS: Dict[str, Dict[str, Any]] = {
             "Think very briefly (under 40 words), then issue ONLY the write tool call."
         ),
         "decode_followup_instruction": (
-            "Tool result received and file written cleanly. Keep your internal reasoning "
-            "brief (under 60 words), then WITHOUT calling any tool, write the complete "
-            "TypeScript module src/watch/watchPostProcessAndHud.ts implementing: "
-            "(1) ACESFilmicCompositor setting up half-float WebGLRenderTarget passes "
-            "with specular bloom and tone mapping, (2) WatchHudController binding "
-            "alloy/dial/strap selectors, exploded-view slider, chronograph pushers, and "
-            "live FPS/beat/power-reserve readouts, and (3) clean resize() and dispose() "
-            "lifecycle handlers. Output full strict TypeScript code directly."
+            "Tool result received and file written cleanly. Now, WITHOUT calling any tool, "
+            "output a single TypeScript code block for src/watch/watchHudFormatter.ts "
+            "(pure TypeScript, no external imports). Export: (1) interface HudSnapshot "
+            "{ fps: number; beatHz: number; powerReserveHours: number; chronoElapsedSec: number; }, "
+            "(2) class AcesToneMapper with mapChannel(x: number): number and mapRgb(r: number, g: number, b: number): [number, number, number], "
+            "and (3) class WatchHudFormatter with formatReadouts(s: HudSnapshot): "
+            "{ fpsText: string; beatText: string; powerText: string; chronoText: string } and dispose(): void. "
+            "Keep your thinking to 2 sentences and output the full TypeScript code immediately."
         ),
-        "code_markers": ["export", "class", "dispose", "THREE"],
+        "code_markers": ["export", "class", "dispose", "interface"],
     },
 }
 

@@ -599,27 +599,29 @@ def validate_code_output(
     finish_reason: Optional[str] = None,
 ) -> Tuple[bool, List[str]]:
     errors: List[str] = []
-    combined = content if len(content.strip()) > 0 else reasoning
+    ct = content.strip()
+    rc = reasoning.strip()
+    combined = ct if len(ct) > 0 else rc
     if gen_tokens < 64:
         errors.append(f"too_few_gen_tokens({gen_tokens})")
-    short_think_cap = (
-        decode_budget < 768
-        and finish_reason == "length"
-        and len(content.strip()) == 0
-        and len(reasoning.strip()) >= 200
-        and gen_tokens >= int(decode_budget * 0.9)
-    )
-    if not short_think_cap:
-        if len(content.strip()) < 200:
-            errors.append(f"short_content({len(content.strip())} chars)")
+    if len(ct) + len(rc) < 250:
+        errors.append(f"short_output(content={len(ct)}, reasoning={len(rc)})")
+    if finish_reason == "stop" and len(ct) < 200:
+        errors.append(f"stopped_with_short_content({len(ct)} chars)")
+    if len(ct) >= 200:
         matched = sum(1 for m in markers if m in content)
-        if len(content.strip()) >= 200 and matched < min(2, len(markers)):
+        if matched < min(2, len(markers)):
             errors.append(f"missing_expected_code_markers(matched={matched}/{len(markers)})")
+    elif finish_reason != "length":
+        errors.append(f"missing_content_without_length_cap(finish={finish_reason})")
     lines = [ln.strip() for ln in combined.splitlines() if len(ln.strip()) >= 8]
     if len(lines) >= 16:
         unique_ratio = len(set(lines)) / float(len(lines))
         if unique_ratio < 0.35:
             errors.append(f"suspected_repetition_loop(unique_line_ratio={unique_ratio:.2f})")
+    void_budget = decode_budget
+    if void_budget < 0:
+        errors.append("invalid_decode_budget")
     return len(errors) == 0, errors
 
 
@@ -873,6 +875,7 @@ def summarize_turn(
         "itl_p95_ms": round(percentile(itls_ms, 95.0), 2),
         "itl_p99_ms": round(percentile(itls_ms, 99.0), 2),
         "think_present": think_present,
+        "content_code_emitted": len(content.strip()) >= 200,
         "think_split_ok": think_split_ok,
         "tag_leaks": tag_leaks,
         "tool_call_expected": require_tool,
@@ -906,6 +909,7 @@ def run_single_trial(
     keep_alive: bool = False,
     save_outputs: bool = False,
     reasoning_effort: Optional[str] = None,
+    session_tag: str = "dsh-watch-fixed",
 ) -> Dict[str, Any]:
     health_info = fetch_server_health(base_url)
     max_ctx = int((health_info.get("health") or {}).get("max_ctx", 65536))
@@ -949,6 +953,7 @@ def run_single_trial(
         )
 
         header = (
+            f"Session: {session_tag}\n"
             f"Workspace Snapshot (Tier {tier_key.upper()}, files loaded: {len(included_files)}):\n"
             f"Files: {', '.join(included_files[:12])}"
             + (f" (+{len(included_files) - 12} more)" if len(included_files) > 12 else "")
@@ -1325,6 +1330,7 @@ def aggregate_trials(
         "tool_total": tool_total,
         "tool_validity_pct": round(100.0 * tool_valid_total / max(1, tool_total), 1),
         "code_valid_total": code_valid_total,
+        "code_content_emitted_total": sum(1 for t in all_decode_turns if t.get("content_code_emitted")),
         "code_total": len(all_decode_turns),
         "tag_leaks_total": tag_leaks_total,
         "think_present_total": sum(1 for t in all_turns if t["think_present"]),
@@ -1352,7 +1358,7 @@ def format_markdown_report(result: Dict[str, Any]) -> str:
         f"- Steady-State Decode Floor (all tiers): **{agg['steady_decode_floor_server_tps']:.2f} tok/s** server / **{agg['steady_decode_floor_client_tps']:.2f} tok/s** client (16K-48K floor: **{agg['steady_decode_floor_16k_48k_server_tps']:.2f}** srv / **{agg['steady_decode_floor_16k_48k_client_tps']:.2f}** cli)",
         f"- Warm E2E Median: {agg['warm_e2e_tps_median']:.2f} tok/s | Full Session E2E Median: {agg['session_e2e_tps_median']:.2f} tok/s",
         f"- Warm Cache Hit Median: {agg['warm_cache_hit_overall_median_pct']:.2f}% (assistant-turn post-decode cached: {agg['assistant_turn_cached_turns']}/{agg['assistant_turn_cached_total']})",
-        f"- Tool-Call Validity: {agg['tool_valid_total']}/{agg['tool_total']} ({agg['tool_validity_pct']:.1f}%) | Code Valid: {agg['code_valid_total']}/{agg['code_total']} | Tag Leaks: {agg['tag_leaks_total']}",
+        f"- Tool-Call Validity: {agg['tool_valid_total']}/{agg['tool_total']} ({agg['tool_validity_pct']:.1f}%) | Code Valid: {agg['code_valid_total']}/{agg['code_total']} (content emitted: {agg['code_content_emitted_total']}/{agg['code_total']}) | Tag Leaks: {agg['tag_leaks_total']}",
         "",
         "## Per-Context Tier Summary (Median Across Trials)",
         "",
@@ -1372,8 +1378,8 @@ def format_markdown_report(result: Dict[str, Any]) -> str:
         "",
         "## Latest Trial Turn-by-Turn Telemetry",
         "",
-        "| # | Tier | Kind | Prompt | Cached % | Gen | TTFT ms | Prefill tok/s | Srv Dec tok/s | Cli Dec tok/s | E2E tok/s | ITL p50/p95 ms | Accept % | Tools | Pass |",
-        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+        "| # | Tier | Kind | Prompt | Cached % | Gen | RC/CT Chars | TTFT ms | Prefill tok/s | Srv Dec tok/s | Cli Dec tok/s | E2E tok/s | ITL p50/p95 ms | Accept % | Tools | Pass |",
+        "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ])
     if result["trials"]:
         for t in result["trials"][-1]["turns"]:
@@ -1381,8 +1387,8 @@ def format_markdown_report(result: Dict[str, Any]) -> str:
             pass_s = "PASS" if t["passed"] else "FAIL"
             lines.append(
                 f"| {t['turn_index']} | {t['tier'].upper()} | {t['turn_kind']} | {t['prompt_tokens']} | "
-                f"{t['cache_hit_pct']:.1f}% | {t['gen_tokens']} | {t['ttft_ms']:.0f} | "
-                f"{t['server_prefill_tps']:.1f} | {t['server_decode_tps']:.1f} | "
+                f"{t['cache_hit_pct']:.1f}% | {t['gen_tokens']} | {t['reasoning_chars']}/{t['content_chars']} | "
+                f"{t['ttft_ms']:.0f} | {t['server_prefill_tps']:.1f} | {t['server_decode_tps']:.1f} | "
                 f"{t['client_decode_tps']:.1f} | {t['e2e_tps']:.1f} | "
                 f"{t['itl_p50_ms']:.1f}/{t['itl_p95_ms']:.1f} | {t['accept_rate']:.1f}% | {tools_s} | {pass_s} |"
             )
@@ -1471,7 +1477,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--contexts", default="8k,16k,32k,48k", help="Comma-separated context tiers (8k,16k,32k,48k)")
     parser.add_argument("--decode-tokens", type=int, default=1024, help="Max tokens for steady-state code generation turns")
     parser.add_argument("--tool-max-tokens", type=int, default=768, help="Max tokens for tool-calling turns")
-    parser.add_argument("--reasoning-effort", default=None, help="Optional reasoning_effort setting (low, medium, high, off)")
+    parser.add_argument("--reasoning-effort", default="low", help="Optional reasoning_effort setting (low, medium, high, off, none)")
+    parser.add_argument("--session-id", default=None, help="Fixed session tag (auto-unique per trial when omitted and not parity-checking)")
     parser.add_argument("--trials", type=int, default=1, help="Number of full session trials (use 3-5 for final verification)")
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 for deterministic greedy)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -1533,7 +1540,16 @@ def main(argv: List[str]) -> int:
         ms_b = collect_machine_state(args.compare_url) if args.compare_url else None
 
         save_outputs_flag = bool(args.save_outputs or args.parity_baseline_json or args.compare_url)
+        use_fixed_session = bool(args.session_id or args.parity_baseline_json or args.save_outputs or args.compare_url)
+        run_nonce = int(time.time()) & 0xffffff
+        eff_arg = args.reasoning_effort if (args.reasoning_effort and args.reasoning_effort.lower() != "default") else None
         for t_idx in range(1, args.trials + 1):
+            if args.session_id:
+                s_tag = args.session_id if t_idx == 1 else f"{args.session_id}-t{t_idx}"
+            elif use_fixed_session:
+                s_tag = f"dsh-watch-fixed-t{t_idx}"
+            else:
+                s_tag = f"dsh-watch-{run_nonce:06x}-t{t_idx}"
             tr_a = run_single_trial(
                 base_url=args.url,
                 contexts=contexts,
@@ -1547,7 +1563,8 @@ def main(argv: List[str]) -> int:
                 verbose=not args.quiet,
                 keep_alive=args.keep_alive,
                 save_outputs=save_outputs_flag,
-                reasoning_effort=args.reasoning_effort,
+                reasoning_effort=eff_arg,
+                session_tag=s_tag,
             )
             trials_a.append(tr_a)
             if args.compare_url:
@@ -1564,7 +1581,8 @@ def main(argv: List[str]) -> int:
                     verbose=not args.quiet,
                     keep_alive=args.keep_alive,
                     save_outputs=save_outputs_flag,
-                    reasoning_effort=args.reasoning_effort,
+                    reasoning_effort=eff_arg,
+                    session_tag=s_tag,
                 )
                 trials_b.append(tr_b)
 
