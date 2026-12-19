@@ -443,7 +443,9 @@ kernel void nc_gemm_bf16(
     #pragma unroll
     for (uint i = 0; i < 16; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    threadgroup half sa[64 * 32], sb[64 * 32];
+    threadgroup float smem[2048];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 64 * 32;
     for (uint b = 0; b < nb; ++b) {
         half wv[16];
         device const ushort *wp = W + ulong(row_g) * K + b * 32 + h_w;
@@ -498,7 +500,7 @@ kernel void nc_gemm_bf16(
             for (uint i = 0; i < 4; ++i) simdgroup_store(mc[j * 4 + i], C + ulong(j * 8) * N + i * 8, N, 0, false);
         }
     } else {
-        threadgroup float sc[32 * 64];
+        threadgroup float *sc = smem;
         for (uint half_m = 0; half_m < 2; ++half_m) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sgr == half_m) {
@@ -545,7 +547,9 @@ kernel void nc_gemm_q8(
     #pragma unroll
     for (uint i = 0; i < 16; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    threadgroup half sa[64 * 32], sb[64 * 32];
+    threadgroup float smem[2048];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 64 * 32;
     for (uint b = 0; b < nb; ++b) {
         device const nc_block_q8 &blk = W[ulong(row_g) * nb + b];
         half d = blk.d;
@@ -606,7 +610,7 @@ kernel void nc_gemm_q8(
             for (uint i = 0; i < 4; ++i) simdgroup_store(mc[j * 4 + i], C + ulong(j * 8) * N + i * 8, N, 0, false);
         }
     } else {
-        threadgroup float sc[32 * 64];
+        threadgroup float *sc = smem;
         for (uint half_m = 0; half_m < 2; ++half_m) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sgr == half_m) {
@@ -654,7 +658,9 @@ kernel void nc_gemm_q4a(
     #pragma unroll
     for (uint i = 0; i < 16; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    threadgroup half sa[64 * 32], sb[64 * 32];
+    threadgroup float smem[2048];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 64 * 32;
     for (uint b = 0; b < nb; ++b) {
         device const nc_block_q4a &blk = W[ulong(row_g) * nb64 + (b >> 1)];
         half sc = blk.scale, bi = blk.bias;
@@ -714,7 +720,7 @@ kernel void nc_gemm_q4a(
             for (uint i = 0; i < 4; ++i) simdgroup_store(mc[j * 4 + i], C + ulong(j * 8) * N + i * 8, N, 0, false);
         }
     } else {
-        threadgroup float sc[32 * 64];
+        threadgroup float *sc = smem;
         for (uint half_m = 0; half_m < 2; ++half_m) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (sgr == half_m) {
@@ -1352,6 +1358,9 @@ kernel void nc_moe_sort_and_tiles(
     ushort tid [[thread_index_in_threadgroup]])
 {
     uint n_pairs = cfg[0];
+    uint bm = cfg[1];
+    uint gx_w1 = cfg[2];
+    uint gx_w2 = cfg[3];
     threadgroup atomic_uint counts[512];
     threadgroup uint offs[513];
     for (uint e = tid; e < 512; e += 256) atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
@@ -1369,8 +1378,8 @@ kernel void nc_moe_sort_and_tiles(
             offs[e] = run;
             exp_offs[e] = run;
             atomic_store_explicit(&counts[e], run, memory_order_relaxed);
-            for (uint off = 0; off < c; off += 32) {
-                uint tc = min(32u, c - off);
+            for (uint off = 0; off < c; off += bm) {
+                uint tc = min(bm, c - off);
                 tiles[n_tiles].eid = e;
                 tiles[n_tiles].p0 = run + off;
                 tiles[n_tiles].cnt = tc;
@@ -1381,8 +1390,8 @@ kernel void nc_moe_sort_and_tiles(
         }
         offs[512] = run;
         exp_offs[512] = run;
-        ind_w1[0] = 64; ind_w1[1] = n_tiles; ind_w1[2] = 1;
-        ind_w2[0] = 12; ind_w2[1] = n_tiles; ind_w2[2] = 1;
+        ind_w1[0] = gx_w1; ind_w1[1] = n_tiles; ind_w1[2] = 1;
+        ind_w2[0] = gx_w2; ind_w2[1] = n_tiles; ind_w2[2] = 1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < n_pairs; i += 256) {
@@ -1443,7 +1452,9 @@ kernel void nc_moe_mxfp4_w1_tc(
     #pragma unroll
     for (uint i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    threadgroup half sa[64 * 32], sb[32 * 32];
+    threadgroup float smem[2048];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 64 * 32;
     for (uint b = 0; b < 24; ++b) {
         half sc = half(e8m0_to_f32(sb_ptr[ulong(row_g) * 24 + b]));
         device const ushort *wp = (device const ushort *)(wb + ulong(row_g) * 384 + b * 16 + h_w);
@@ -1494,7 +1505,7 @@ kernel void nc_moe_mxfp4_w1_tc(
         }
     }
 
-    threadgroup float sc_out[32 * 64];
+    threadgroup float *sc_out = smem;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for (uint j = 0; j < 2; ++j) {
@@ -1546,7 +1557,9 @@ kernel void nc_moe_mxfp4_w2_tc(
     #pragma unroll
     for (uint i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-    threadgroup half sa[64 * 32], sb[32 * 32];
+    threadgroup float smem[2048];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 64 * 32;
     for (uint b = 0; b < 128; ++b) {
         half sc = half(e8m0_to_f32(sb_ptr[ulong(row_g) * 128 + b]));
         device const ushort *wp = (device const ushort *)(wb + ulong(row_g) * 2048 + b * 16 + h_w);
@@ -1597,13 +1610,214 @@ kernel void nc_moe_mxfp4_w2_tc(
         }
     }
 
-    threadgroup float sc_out[32 * 64];
+    threadgroup float *sc_out = smem;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma unroll
     for (uint j = 0; j < 2; ++j) {
         #pragma unroll
         for (uint i = 0; i < 4; ++i) {
             simdgroup_store(mc[j * 4 + i], sc_out + (sgr * 16 + j * 8) * 64 + sgc * 32 + i * 8, 64, 0, false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < cnt * 64; idx += 128) {
+        uint lm = idx >> 6, ln = idx & 63u;
+        uint pair = sorted_pairs[p0 + lm];
+        pair_out[ulong(pair) * 768 + n0 + ln] = sc_out[idx] * topk_w[pair];
+    }
+}
+
+kernel void nc_moe_mxfp4_w1_tc16(
+    constant uint *cfg [[buffer(0)]],
+    device const nc_expert_desc *descs [[buffer(1)]],
+    device const nc_moe_tile *tiles [[buffer(2)]],
+    device const half *lat_sorted [[buffer(3)]],
+    device half *moe_hid_sorted [[buffer(4)]],
+    device const uchar *s0 [[buffer(5)]],
+    device const uchar *s1 [[buffer(6)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    uint N = cfg[0];
+    uint n0 = tgpig.x * 128;
+    nc_moe_tile tl = tiles[tgpig.y];
+    uint eid = tl.eid, p0 = tl.p0, cnt = tl.cnt;
+
+    nc_expert_desc ed = descs[eid];
+    device const uchar *wb = (ed.w1_shard == 0 ? s0 : s1) + ed.w1_off;
+    device const uchar *sb_ptr = (ed.w1s_shard == 0 ? s0 : s1) + ed.w1s_off;
+
+    uint row_g = min(n0 + tid, N - 1);
+    uint in_w = tid >> 3, lx_w = tid & 7u;
+    uint r_x = tid >> 3, q_x = tid & 7u;
+    bool ok_x = (r_x < cnt);
+    uint ib_b = (q_x >> 1) * 2 + (r_x >> 3);
+    uint ly_x = r_x & 7u;
+    uint k_sub = (q_x & 1u) * 4;
+
+    simdgroup_float8x8 mc[8];
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    threadgroup float smem[2304];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 128 * 32;
+    for (uint b = 0; b < 24; ++b) {
+        half sc = half(e8m0_to_f32(sb_ptr[ulong(row_g) * 24 + b]));
+        device const ushort *wp = (device const ushort *)(wb + ulong(row_g) * 384 + b * 16);
+        half wv[32];
+        #pragma unroll
+        for (uint u = 0; u < 8; ++u) {
+            uchar2 bp = as_type<uchar2>(wp[u]);
+            half2 v0 = E2M1_BYTE_LUT[bp.x] * sc;
+            half2 v1 = E2M1_BYTE_LUT[bp.y] * sc;
+            wv[u * 4 + 0] = v0.x; wv[u * 4 + 1] = v0.y;
+            wv[u * 4 + 2] = v1.x; wv[u * 4 + 3] = v1.y;
+        }
+        half4 xv = half4(0.0h);
+        if (ok_x) {
+            xv = *(device const half4 *)(lat_sorted + ulong(p0 + r_x) * 768 + b * 32 + q_x * 4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < 32; ++k) {
+            *(sa + ((k >> 3) * 16 + in_w) * 64 + (k & 7u) * 8 + lx_w) = wv[k];
+        }
+        *(threadgroup half4 *)(sb + ib_b * 64 + ly_x * 8 + k_sub) = xv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup const half *lsma = sa + simd * 4 * 64;
+        threadgroup const half *lsmb = sb;
+        #pragma unroll
+        for (uint ik = 0; ik < 4; ++ik) {
+            simdgroup_half8x8 ma[4], mb[2];
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) simdgroup_load(ma[i], lsma + i * 64, 8, 0, false);
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) simdgroup_load(mb[j], lsmb + j * 64, 8, 0, false);
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                #pragma unroll
+                for (uint i = 0; i < 4; ++i) simdgroup_multiply_accumulate(mc[j * 4 + i], mb[j], ma[i], mc[j * 4 + i]);
+            }
+            lsma += 16 * 64; lsmb += 2 * 64;
+        }
+    }
+
+    threadgroup float *sc_out = smem;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            simdgroup_store(mc[j * 4 + i], sc_out + (j * 8) * 128 + simd * 32 + i * 8, 128, 0, false);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < cnt * 128; idx += 128) {
+        uint lm = idx >> 7, ln = idx & 127u;
+        moe_hid_sorted[ulong(p0 + lm) * 4096 + n0 + ln] = half(nc_clamped_relu2(sc_out[idx]));
+    }
+}
+
+kernel void nc_moe_mxfp4_w2_tc16(
+    constant uint *cfg [[buffer(0)]],
+    device const nc_expert_desc *descs [[buffer(1)]],
+    device const nc_moe_tile *tiles [[buffer(2)]],
+    device const uint *sorted_pairs [[buffer(3)]],
+    device const float *topk_w [[buffer(4)]],
+    device const half *moe_hid_sorted [[buffer(5)]],
+    device float *pair_out [[buffer(6)]],
+    device const uchar *s0 [[buffer(7)]],
+    device const uchar *s1 [[buffer(8)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort simd [[simdgroup_index_in_threadgroup]])
+{
+    uint N = cfg[0];
+    uint n0 = tgpig.x * 64;
+    nc_moe_tile tl = tiles[tgpig.y];
+    uint eid = tl.eid, p0 = tl.p0, cnt = tl.cnt;
+
+    nc_expert_desc ed = descs[eid];
+    device const uchar *wb = (ed.w2_shard == 0 ? s0 : s1) + ed.w2_off;
+    device const uchar *sb_ptr = (ed.w2s_shard == 0 ? s0 : s1) + ed.w2s_off;
+
+    uint r_w = tid >> 1, h_w = (tid & 1u) * 8;
+    uint row_g = min(n0 + r_w, N - 1);
+    uint in_w = r_w >> 3, lx_w = r_w & 7u;
+    uint r_x = tid >> 3, q_x = tid & 7u;
+    bool ok_x = (r_x < cnt);
+    uint ib_b = (q_x >> 1) * 2 + (r_x >> 3);
+    uint ly_x = r_x & 7u;
+    uint k_sub = (q_x & 1u) * 4;
+
+    simdgroup_float8x8 mc[4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    threadgroup float smem[1280];
+    threadgroup half *sa = (threadgroup half *)smem;
+    threadgroup half *sb = sa + 64 * 32;
+    for (uint b = 0; b < 128; ++b) {
+        half sc = half(e8m0_to_f32(sb_ptr[ulong(row_g) * 128 + b]));
+        device const ushort *wp = (device const ushort *)(wb + ulong(row_g) * 2048 + b * 16 + h_w);
+        uchar2 b0 = as_type<uchar2>(wp[0]), b1 = as_type<uchar2>(wp[1]);
+        uchar2 b2 = as_type<uchar2>(wp[2]), b3 = as_type<uchar2>(wp[3]);
+        half2 w0 = E2M1_BYTE_LUT[b0.x] * sc, w1 = E2M1_BYTE_LUT[b0.y] * sc;
+        half2 w2 = E2M1_BYTE_LUT[b1.x] * sc, w3 = E2M1_BYTE_LUT[b1.y] * sc;
+        half2 w4 = E2M1_BYTE_LUT[b2.x] * sc, w5 = E2M1_BYTE_LUT[b2.y] * sc;
+        half2 w6 = E2M1_BYTE_LUT[b3.x] * sc, w7 = E2M1_BYTE_LUT[b3.y] * sc;
+        half wv[16] = {
+            w0.x, w0.y, w1.x, w1.y, w2.x, w2.y, w3.x, w3.y,
+            w4.x, w4.y, w5.x, w5.y, w6.x, w6.y, w7.x, w7.y
+        };
+        half4 xv = half4(0.0h);
+        if (ok_x) {
+            xv = *(device const half4 *)(moe_hid_sorted + ulong(p0 + r_x) * 4096 + b * 32 + q_x * 4);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint k_base = h_w * 2;
+        #pragma unroll
+        for (uint i = 0; i < 16; ++i) {
+            uint k = k_base + i;
+            *(sa + ((k >> 3) * 8 + in_w) * 64 + (k & 7u) * 8 + lx_w) = wv[i];
+        }
+        *(threadgroup half4 *)(sb + ib_b * 64 + ly_x * 8 + k_sub) = xv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup const half *lsma = sa + simd * 2 * 64;
+        threadgroup const half *lsmb = sb;
+        #pragma unroll
+        for (uint ik = 0; ik < 4; ++ik) {
+            simdgroup_half8x8 ma[2], mb[2];
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint i = 0; i < 2; ++i) simdgroup_load(ma[i], lsma + i * 64, 8, 0, false);
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) simdgroup_load(mb[j], lsmb + j * 64, 8, 0, false);
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll
+            for (uint j = 0; j < 2; ++j) {
+                #pragma unroll
+                for (uint i = 0; i < 2; ++i) simdgroup_multiply_accumulate(mc[j * 2 + i], mb[j], ma[i], mc[j * 2 + i]);
+            }
+            lsma += 8 * 64; lsmb += 2 * 64;
+        }
+    }
+
+    threadgroup float *sc_out = smem;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            simdgroup_store(mc[j * 2 + i], sc_out + (j * 8) * 64 + simd * 16 + i * 8, 64, 0, false);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
