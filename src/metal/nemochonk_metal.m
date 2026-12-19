@@ -62,6 +62,13 @@ typedef enum {
     NC_Q_Q4S = 3
 } nc_qmode_t;
 
+typedef enum {
+    NC_KV_FP16 = 0,
+    NC_KV_Q8_0 = 1,
+    NC_KV_Q4A = 2,
+    NC_KV_Q8K_Q4V = 3
+} nc_kv_mode_t;
+
 typedef struct {
     id<MTLBuffer> buf;
     uint64_t off;
@@ -115,6 +122,9 @@ typedef struct {
     id<MTLBuffer> gdp_conv;
     id<MTLBuffer> k_cache;
     id<MTLBuffer> v_cache;
+    id<MTLBuffer> k_scale;
+    id<MTLBuffer> v_scale;
+    nc_kv_mode_t kv_mode;
 } nc_layer_t;
 
 typedef struct {
@@ -191,6 +201,17 @@ typedef struct {
     id<MTLComputePipelineState> p_mqa_bk64_sk_comb;
     id<MTLComputePipelineState> p_mqa_bk64_tree_direct;
     id<MTLComputePipelineState> p_mqa_bk64_tree_sk_part;
+    id<MTLComputePipelineState> p_mqa_qkv_write;
+    id<MTLComputePipelineState> p_mqa_qkv_only;
+    id<MTLComputePipelineState> p_mqa_qkv_compact;
+    id<MTLComputePipelineState> p_mqa_qkv_sk_t1;
+    id<MTLComputePipelineState> p_mqa_qkv_sk_t2;
+    id<MTLComputePipelineState> p_mqa_qkv_sk_t4;
+    id<MTLComputePipelineState> p_mqa_qkv_tree_sk_t1;
+    id<MTLComputePipelineState> p_mqa_qkv_tree_sk_t2;
+    id<MTLComputePipelineState> p_mqa_qkv_tree_sk_t4;
+    id<MTLComputePipelineState> p_mqa_qkv_pf;
+    id<MTLComputePipelineState> p_mqa_qkv_reduce;
     id<MTLComputePipelineState> p_moe_router;
     id<MTLComputePipelineState> p_moe_router_group_small;
     id<MTLComputePipelineState> p_moe_w1_dec;
@@ -359,6 +380,9 @@ typedef struct {
     int profile;
     int legacy_mqa;
     int gdn_mode;
+    nc_kv_mode_t kv_mode;
+    int kv_mtp_quant;
+    int kv_nt_override;
     size_t scratch_cap;
 } nc_ctx_t;
 
@@ -1135,6 +1159,8 @@ static void nc_residency_init(nc_ctx_t *c)
             if (ly->gdp_conv) [rset addAllocation:ly->gdp_conv];
             if (ly->k_cache) [rset addAllocation:ly->k_cache];
             if (ly->v_cache) [rset addAllocation:ly->v_cache];
+            if (ly->k_scale) [rset addAllocation:ly->k_scale];
+            if (ly->v_scale) [rset addAllocation:ly->v_scale];
             if (ly->exp_descs) [rset addAllocation:ly->exp_descs];
             if (c->use_residency >= 2) {
                 if (ly->exp_buf0) [rset addAllocation:ly->exp_buf0];
@@ -1145,6 +1171,8 @@ static void nc_residency_init(nc_ctx_t *c)
             nc_layer_t *ml = &c->mtp_layer;
             if (ml->k_cache) [rset addAllocation:ml->k_cache];
             if (ml->v_cache) [rset addAllocation:ml->v_cache];
+            if (ml->k_scale) [rset addAllocation:ml->k_scale];
+            if (ml->v_scale) [rset addAllocation:ml->v_scale];
             if (ml->exp_descs) [rset addAllocation:ml->exp_descs];
             if (c->use_residency >= 2) {
                 if (ml->exp_buf0) [rset addAllocation:ml->exp_buf0];
@@ -1201,6 +1229,23 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->gdn_mode = 2;
     const char *gdn_env = getenv("MLXASM_GDN_MODE");
     if (gdn_env && gdn_env[0] != '\0') c->gdn_mode = atoi(gdn_env);
+    c->kv_mode = NC_KV_FP16;
+    const char *kvq_env = getenv("MLXASM_KV_QUANT");
+    if (kvq_env && kvq_env[0] != '\0') {
+        if (strcmp(kvq_env, "q8_0") == 0 || strcmp(kvq_env, "q8") == 0 || strcmp(kvq_env, "int8") == 0) c->kv_mode = NC_KV_Q8_0;
+        else if (strcmp(kvq_env, "q4") == 0 || strcmp(kvq_env, "q4a") == 0 || strcmp(kvq_env, "int4") == 0) c->kv_mode = NC_KV_Q4A;
+        else if (strcmp(kvq_env, "q8k_q4v") == 0 || strcmp(kvq_env, "q8q4") == 0) c->kv_mode = NC_KV_Q8K_Q4V;
+        else c->kv_mode = NC_KV_FP16;
+    }
+    c->kv_mtp_quant = (c->kv_mode != NC_KV_FP16) ? 1 : 0;
+    const char *kvm_env = getenv("MLXASM_KV_MTP_QUANT");
+    if (kvm_env && kvm_env[0] != '\0') c->kv_mtp_quant = atoi(kvm_env) > 0 ? 1 : 0;
+    c->kv_nt_override = 0;
+    const char *kvnt_env = getenv("MLXASM_KV_NT");
+    if (kvnt_env && kvnt_env[0] != '\0') {
+        int v = atoi(kvnt_env);
+        if (v == 1 || v == 2 || v == 4) c->kv_nt_override = v;
+    }
 
     double t0 = nc_now();
     if (st_model_open(&c->st, model_dir) != 0) {
@@ -1305,6 +1350,31 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_mqa_bk64_sk_comb = nc_make_pso(c, "nc_mqa_attn_bk64_sk_comb");
     c->p_mqa_bk64_tree_direct = nc_make_pso(c, "nc_mqa_attn_bk64_tree_direct");
     c->p_mqa_bk64_tree_sk_part = nc_make_pso(c, "nc_mqa_attn_bk64_tree_sk_part");
+    if (c->kv_mode != NC_KV_FP16) {
+        const char *sfx = (c->kv_mode == NC_KV_Q8_0) ? "q8_0" : ((c->kv_mode == NC_KV_Q4A) ? "q4a" : "q8k_q4v");
+        char fn[64];
+        snprintf(fn, sizeof(fn), "nc_mqa_kv_write_%s", sfx);
+        c->p_mqa_qkv_write = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_kv_only_%s", sfx);
+        c->p_mqa_qkv_only = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_kv_compact_%s", sfx);
+        c->p_mqa_qkv_compact = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_sk_t1_%s", sfx);
+        c->p_mqa_qkv_sk_t1 = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_sk_t2_%s", sfx);
+        c->p_mqa_qkv_sk_t2 = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_sk_t4_%s", sfx);
+        c->p_mqa_qkv_sk_t4 = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_tree_sk_t1_%s", sfx);
+        c->p_mqa_qkv_tree_sk_t1 = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_tree_sk_t2_%s", sfx);
+        c->p_mqa_qkv_tree_sk_t2 = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_tree_sk_t4_%s", sfx);
+        c->p_mqa_qkv_tree_sk_t4 = nc_make_pso(c, fn);
+        snprintf(fn, sizeof(fn), "nc_mqa_qkv_pf_%s", sfx);
+        c->p_mqa_qkv_pf = nc_make_pso(c, fn);
+        c->p_mqa_qkv_reduce = nc_make_pso(c, "nc_mqa_qkv_reduce");
+    }
     c->p_moe_router = nc_make_pso(c, "nc_moe_router_top10");
     c->p_moe_router_group_small = nc_make_pso(c, "nc_moe_router_group_small");
     c->p_moe_w1_dec = nc_make_pso(c, "nc_moe_mxfp4_w1_relu2");
@@ -1435,10 +1505,22 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
             snprintf(kn, sizeof(kn), "layers.%d.attention.wo.weight", li);
             ly->wo = nc_load_lin(c, kn, c->qmode);
 
-            ly->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
-                                             options:uopts];
-            ly->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
-                                             options:uopts];
+            ly->kv_mode = c->kv_mode;
+            if (c->kv_mode == NC_KV_FP16) {
+                ly->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
+                                                 options:uopts];
+                ly->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
+                                                 options:uopts];
+            } else {
+                size_t k_db = (c->kv_mode == NC_KV_Q4A) ? 128u : 256u;
+                size_t k_sb = (c->kv_mode == NC_KV_Q4A) ? 32u : 16u;
+                size_t v_db = (c->kv_mode == NC_KV_Q8_0) ? 256u : 128u;
+                size_t v_sb = (c->kv_mode == NC_KV_Q8_0) ? 16u : 32u;
+                ly->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * k_db options:uopts];
+                ly->k_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * k_sb options:uopts];
+                ly->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_db options:uopts];
+                ly->v_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_sb options:uopts];
+            }
             c->mqa_layers[c->n_mqa++] = li;
         }
 
@@ -1584,10 +1666,23 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
             c->mtp_wkv.off = ml->wqkv_gate.off + (uint64_t)4096 * (ml->wqkv_gate.K / 64) * 36;
         }
         ml->wo = nc_load_lin(c, "mtp_layers.0.attention.wo.weight", mtp_q);
-        ml->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
-                                         options:uopts];
-        ml->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
-                                         options:uopts];
+        nc_kv_mode_t m_kvm = (c->kv_mtp_quant && c->kv_mode != NC_KV_FP16) ? c->kv_mode : NC_KV_FP16;
+        ml->kv_mode = m_kvm;
+        if (m_kvm == NC_KV_FP16) {
+            ml->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
+                                             options:uopts];
+            ml->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
+                                             options:uopts];
+        } else {
+            size_t k_db = (m_kvm == NC_KV_Q4A) ? 128u : 256u;
+            size_t k_sb = (m_kvm == NC_KV_Q4A) ? 32u : 16u;
+            size_t v_db = (m_kvm == NC_KV_Q8_0) ? 256u : 128u;
+            size_t v_sb = (m_kvm == NC_KV_Q8_0) ? 16u : 32u;
+            ml->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * k_db options:uopts];
+            ml->k_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * k_sb options:uopts];
+            ml->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_db options:uopts];
+            ml->v_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_sb options:uopts];
+        }
         ml->ffn_norm = nc_pack_small(c, "mtp_layers.0.ffn_norm.weight");
         ml->sc_norm = nc_pack_small(c, "mtp_layers.0.shortcut_moe_pre_norm.weight");
         ml->gate = nc_load_lin(c, "mtp_layers.0.gate.weight", NC_Q_BF16);
@@ -1999,10 +2094,88 @@ static inline uint32_t nc_mqa_pick_splits(uint32_t pos0, uint32_t T)
     return sp < 1u ? 1u : sp;
 }
 
+static void nc_encode_mqa_qkv_attn(
+    nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+    const nc_layer_t *ly, uint32_t T, uint32_t pos0, uint32_t n_tree,
+    const uint32_t *tree_masks, id<MTLBuffer> masks_buf, uint64_t masks_off)
+{
+    int is_tree = (tree_masks != NULL || masks_buf != nil);
+    if (!is_tree && T > 32u) {
+        uint32_t acfg[4] = { pos0, T, 0, 0 };
+        [enc setComputePipelineState:c->p_mqa_qkv_pf];
+        [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
+        [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+        [enc setBuffer:ly->k_cache offset:0 atIndex:2];
+        [enc setBuffer:ly->k_scale offset:0 atIndex:3];
+        [enc setBuffer:ly->v_cache offset:0 atIndex:4];
+        [enc setBuffer:ly->v_scale offset:0 atIndex:5];
+        [enc setBuffer:c->b_mqa_out offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    uint32_t nt_blk = (T <= 8u) ? 1u : 4u;
+    if (c->kv_nt_override == 1 || c->kv_nt_override == 2 || c->kv_nt_override == 4) {
+        nt_blk = (uint32_t)c->kv_nt_override;
+    }
+    uint32_t eff_nt = is_tree ? ((n_tree > 0u) ? n_tree : T) : T;
+    uint32_t seq_max = pos0 + eff_nt;
+    uint32_t max_sp_mem = 384u / T;
+    if (max_sp_mem > 256u) max_sp_mem = 256u;
+    uint32_t sp_cap = (T == 1u) ? 180u : ((T == 2u) ? 120u : ((T <= 4u) ? 90u : max_sp_mem));
+    if (sp_cap > max_sp_mem) sp_cap = max_sp_mem;
+    uint32_t nsp = (T <= 8u) ? ((seq_max + 255u) / 256u) : ((seq_max + 511u) / 512u);
+    if (nsp > sp_cap) nsp = sp_cap;
+    uint32_t max_tiles = (seq_max + 15u) / 16u;
+    if (nsp > max_tiles) nsp = max_tiles;
+    if (nsp < 1u) nsp = 1u;
+
+    uint32_t n_tb = (T + nt_blk - 1u) / nt_blk;
+    uint32_t acfg[4] = { pos0, nsp, T, eff_nt };
+    id<MTLComputePipelineState> pso;
+    if (is_tree) {
+        pso = (nt_blk == 1u) ? c->p_mqa_qkv_tree_sk_t1 : ((nt_blk == 2u) ? c->p_mqa_qkv_tree_sk_t2 : c->p_mqa_qkv_tree_sk_t4);
+    } else {
+        pso = (nt_blk == 1u) ? c->p_mqa_qkv_sk_t1 : ((nt_blk == 2u) ? c->p_mqa_qkv_sk_t2 : c->p_mqa_qkv_sk_t4);
+    }
+    [enc setComputePipelineState:pso];
+    [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
+    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+    [enc setBuffer:ly->k_cache offset:0 atIndex:2];
+    [enc setBuffer:ly->k_scale offset:0 atIndex:3];
+    [enc setBuffer:ly->v_cache offset:0 atIndex:4];
+    [enc setBuffer:ly->v_scale offset:0 atIndex:5];
+    [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:6];
+    [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:7];
+    if (is_tree) {
+        if (masks_buf) [enc setBuffer:masks_buf offset:masks_off atIndex:8];
+        else [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:8];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(n_tb, nsp, 1) threadsPerThreadgroup:MTLSizeMake(nt_blk * 128u, 1, 1)];
+    nc_barrier(c, enc);
+    uint32_t rcfg[4] = { nsp, 0, 0, 0 };
+    [enc setComputePipelineState:c->p_mqa_qkv_reduce];
+    [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+    [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:1];
+    [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:2];
+    [enc setBuffer:c->b_mqa_out offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(NC_MQA_H, T, 2) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
 static void nc_encode_mqa_kv(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                              const nc_layer_t *ly, uint32_t T, uint32_t pos0)
 {
     uint32_t kcfg[4] = { T, pos0, 0, 0 };
+    if (ly->kv_mode != NC_KV_FP16) {
+        [enc setComputePipelineState:c->p_mqa_qkv_write];
+        [enc setBytes:kcfg length:sizeof(kcfg) atIndex:0];
+        [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+        [enc setBuffer:ly->k_cache offset:0 atIndex:2];
+        [enc setBuffer:ly->k_scale offset:0 atIndex:3];
+        [enc setBuffer:ly->v_cache offset:0 atIndex:4];
+        [enc setBuffer:ly->v_scale offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+        return;
+    }
     if (c->legacy_mqa || (T <= 4u && pos0 + T <= 64u)) {
         [enc setComputePipelineState:c->p_mqa_kv];
         [enc setBytes:kcfg length:sizeof(kcfg) atIndex:0];
@@ -2025,6 +2198,10 @@ static void nc_encode_mqa_attn_tree_only_ex(
     const nc_layer_t *ly, uint32_t T, uint32_t pos0, uint32_t n_tree,
     const uint32_t *tree_masks, id<MTLBuffer> masks_buf, uint64_t masks_off)
 {
+    if (ly->kv_mode != NC_KV_FP16) {
+        nc_encode_mqa_qkv_attn(c, enc, ly, T, pos0, n_tree, tree_masks, masks_buf, masks_off);
+        return;
+    }
     uint32_t sp = nc_mqa_pick_splits(pos0 + (n_tree > T ? (n_tree - T) : 0u), T);
     uint32_t acfg[4] = { pos0, T, sp, n_tree };
     if (sp <= 1u) {
@@ -2077,6 +2254,10 @@ static void __attribute__((unused)) nc_encode_mqa_attn_tree(
 static void nc_encode_mqa_attn_only(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                                     const nc_layer_t *ly, uint32_t T, uint32_t pos0)
 {
+    if (ly->kv_mode != NC_KV_FP16) {
+        nc_encode_mqa_qkv_attn(c, enc, ly, T, pos0, T, NULL, nil, 0);
+        return;
+    }
     if (c->legacy_mqa || (T <= 4u && pos0 + T <= 64u)) {
         uint32_t acfg[4] = { pos0, 0, 0, 0 };
         [enc setComputePipelineState:c->p_mqa_attn];
@@ -3108,12 +3289,21 @@ static void nc_encode_mqa_kv_compact(nc_ctx_t *c, id<MTLComputeCommandEncoder> e
     cfg[0] = pos0;
     cfg[1] = n_acc;
     for (uint32_t j = 0; j < n_acc && j < NC_MAX_TREE_T; j++) cfg[2 + j] = (uint32_t)win_path[j];
-    [enc setComputePipelineState:c->p_mqa_kv_compact_v4];
     for (int m = 0; m < c->n_mqa; m++) {
         nc_layer_t *ly = &c->layers[c->mqa_layers[m]];
-        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
-        [enc setBuffer:ly->k_cache offset:0 atIndex:1];
-        [enc setBuffer:ly->v_cache offset:0 atIndex:2];
+        if (ly->kv_mode != NC_KV_FP16) {
+            [enc setComputePipelineState:c->p_mqa_qkv_compact];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:ly->k_cache offset:0 atIndex:1];
+            [enc setBuffer:ly->k_scale offset:0 atIndex:2];
+            [enc setBuffer:ly->v_cache offset:0 atIndex:3];
+            [enc setBuffer:ly->v_scale offset:0 atIndex:4];
+        } else {
+            [enc setComputePipelineState:c->p_mqa_kv_compact_v4];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:ly->k_cache offset:0 atIndex:1];
+            [enc setBuffer:ly->v_cache offset:0 atIndex:2];
+        }
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
     nc_barrier(c, enc);
@@ -3411,12 +3601,23 @@ static void nc_encode_mtp_kv_last_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> 
     nc_barrier(c, enc);
 
     uint32_t kcfg[4] = { T, pos0, 0, 0 };
-    [enc setComputePipelineState:c->p_mqa_kv_only_v4];
-    [enc setBytes:kcfg length:sizeof(kcfg) atIndex:0];
-    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
-    [enc setBuffer:ml->k_cache offset:0 atIndex:2];
-    [enc setBuffer:ml->v_cache offset:0 atIndex:3];
-    [enc dispatchThreads:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    if (ml->kv_mode != NC_KV_FP16) {
+        [enc setComputePipelineState:c->p_mqa_qkv_only];
+        [enc setBytes:kcfg length:sizeof(kcfg) atIndex:0];
+        [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+        [enc setBuffer:ml->k_cache offset:0 atIndex:2];
+        [enc setBuffer:ml->k_scale offset:0 atIndex:3];
+        [enc setBuffer:ml->v_cache offset:0 atIndex:4];
+        [enc setBuffer:ml->v_scale offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    } else {
+        [enc setComputePipelineState:c->p_mqa_kv_only_v4];
+        [enc setBytes:kcfg length:sizeof(kcfg) atIndex:0];
+        [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+        [enc setBuffer:ml->k_cache offset:0 atIndex:2];
+        [enc setBuffer:ml->v_cache offset:0 atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
     nc_barrier(c, enc);
 
     if (!compute_logits) return;
@@ -5895,6 +6096,16 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
                 rhw.kv_bufs[rhw.n_kv_bufs].stride = ly->v_cache.length / box->c.max_ctx;
                 rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 0;
                 rhw.n_kv_bufs++;
+                if (ly->k_scale && ly->v_scale && rhw.n_kv_bufs + 2 <= NC_RADIX_MAX_KV_BUFS) {
+                    rhw.kv_bufs[rhw.n_kv_bufs].ptr = ly->k_scale.contents;
+                    rhw.kv_bufs[rhw.n_kv_bufs].stride = ly->k_scale.length / box->c.max_ctx;
+                    rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 0;
+                    rhw.n_kv_bufs++;
+                    rhw.kv_bufs[rhw.n_kv_bufs].ptr = ly->v_scale.contents;
+                    rhw.kv_bufs[rhw.n_kv_bufs].stride = ly->v_scale.length / box->c.max_ctx;
+                    rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 0;
+                    rhw.n_kv_bufs++;
+                }
             }
         }
         if (box->c.use_mtp && box->c.mtp_layer.k_cache && box->c.mtp_layer.v_cache &&
@@ -5907,6 +6118,17 @@ nc_engine_t *nc_engine_create(const char *model_dir, const char *shader_path,
             rhw.kv_bufs[rhw.n_kv_bufs].stride = box->c.mtp_layer.v_cache.length / box->c.max_ctx;
             rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 1;
             rhw.n_kv_bufs++;
+            if (box->c.mtp_layer.k_scale && box->c.mtp_layer.v_scale &&
+                rhw.n_kv_bufs + 2 <= NC_RADIX_MAX_KV_BUFS) {
+                rhw.kv_bufs[rhw.n_kv_bufs].ptr = box->c.mtp_layer.k_scale.contents;
+                rhw.kv_bufs[rhw.n_kv_bufs].stride = box->c.mtp_layer.k_scale.length / box->c.max_ctx;
+                rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 1;
+                rhw.n_kv_bufs++;
+                rhw.kv_bufs[rhw.n_kv_bufs].ptr = box->c.mtp_layer.v_scale.contents;
+                rhw.kv_bufs[rhw.n_kv_bufs].stride = box->c.mtp_layer.v_scale.length / box->c.max_ctx;
+                rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 1;
+                rhw.n_kv_bufs++;
+            }
         }
         rhw.n_gdp = box->c.n_gdp;
         rhw.gdp_s_bytes = (size_t)NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float);
