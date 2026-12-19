@@ -17,6 +17,7 @@ typedef struct {
 
 typedef struct {
     size_t prompt_tokens;
+    size_t cached_tokens;
     int    gen_tokens;
     double prefill_sec;
     double decode_sec;
