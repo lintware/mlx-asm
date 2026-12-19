@@ -948,39 +948,69 @@ kernel void nc_moe_router_top10(
     device int *topk_ids [[buffer(3)]],
     device float *topk_w [[buffer(4)]],
     uint tgpig [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]])
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
 {
     uint t = tgpig;
     uint E = cfg[0];
     device const float *lp = logits + ulong(t) * E;
-    threadgroup float scores[512];
-    threadgroup float keys[512];
-    for (uint e = tid; e < E; e += 128) {
-        float s = nc_sigmoid(lp[e]);
-        scores[e] = s;
-        keys[e] = s + bias[e];
+    float s0 = nc_sigmoid(lp[tid]);
+    float s1 = nc_sigmoid(lp[tid + 128]);
+    float s2 = nc_sigmoid(lp[tid + 256]);
+    float s3 = nc_sigmoid(lp[tid + 384]);
+    float k0 = s0 + bias[tid];
+    float k1 = s1 + bias[tid + 128];
+    float k2 = s2 + bias[tid + 256];
+    float k3 = s3 + bias[tid + 384];
+
+    threadgroup float sg_v[4];
+    threadgroup float sg_s[4];
+    threadgroup int sg_e[4];
+    threadgroup int win_e;
+    threadgroup float out_w[10];
+    threadgroup int out_id[10];
+
+    for (uint k = 0; k < 10; ++k) {
+        float bv = k0, bs = s0; int be = int(tid);
+        if (k1 > bv) { bv = k1; bs = s1; be = int(tid + 128); }
+        if (k2 > bv) { bv = k2; bs = s2; be = int(tid + 256); }
+        if (k3 > bv) { bv = k3; bs = s3; be = int(tid + 384); }
+
+        float smax = simd_max(bv);
+        uint mask = (uint)((simd_vote::vote_t)simd_ballot(bv == smax));
+        uint wl = ctz(mask);
+        int we = simd_broadcast(be, wl);
+        float ws = simd_broadcast(bs, wl);
+        if (lane == 0) { sg_v[sg] = smax; sg_e[sg] = we; sg_s[sg] = ws; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0) {
+            float fv = sg_v[0], fs = sg_s[0]; int fe = sg_e[0];
+            for (uint i = 1; i < 4; ++i) {
+                if (sg_v[i] > fv || (sg_v[i] == fv && sg_e[i] < fe)) {
+                    fv = sg_v[i]; fs = sg_s[i]; fe = sg_e[i];
+                }
+            }
+            win_e = fe;
+            out_id[k] = fe;
+            out_w[k] = fs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        int w = win_e;
+        if (int(tid) == w) k0 = -1e30f;
+        else if (int(tid + 128) == w) k1 = -1e30f;
+        else if (int(tid + 256) == w) k2 = -1e30f;
+        else if (int(tid + 384) == w) k3 = -1e30f;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0) {
         float sum_w = 0.0f;
-        int ids[10];
-        float ws[10];
-        for (uint k = 0; k < 10; ++k) {
-            float best = -1e30f;
-            int bi = 0;
-            for (uint e = 0; e < E; ++e) {
-                if (keys[e] > best) { best = keys[e]; bi = int(e); }
-            }
-            keys[bi] = -1e30f;
-            ids[k] = bi;
-            ws[k] = scores[bi];
-            sum_w += ws[k];
-        }
+        for (uint k = 0; k < 10; ++k) sum_w += out_w[k];
         float scale = sum_w > 0.0f ? (3.16f / sum_w) : 0.0f;
         for (uint k = 0; k < 10; ++k) {
-            topk_ids[ulong(t) * 10 + k] = ids[k];
-            topk_w[ulong(t) * 10 + k] = ws[k] * scale;
+            topk_ids[ulong(t) * 10 + k] = out_id[k];
+            topk_w[ulong(t) * 10 + k] = out_w[k] * scale;
         }
     }
 }

@@ -472,7 +472,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path, 
     c->max_ctx = max_ctx < 2048 ? 2048 : max_ctx;
     c->pf_chunk = 512;
     c->page_size = (size_t)getpagesize();
-    c->cb_splits = 4;
+    c->cb_splits = 1;
     const char *pf_env = getenv("MLXASM_PF_CHUNK");
     if (pf_env && atoi(pf_env) > 0) c->pf_chunk = (uint32_t)atoi(pf_env);
     const char *sp_env = getenv("MLXASM_NC_SPLITS");
@@ -1112,6 +1112,95 @@ static void nc_profile_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_
     double tot = t_gdp + t_dense + t_moe_g + t_moe_d + t_lm;
     fprintf(stderr, "[profile T=%u] total=%.2fms | 12xM=%.2fms | 20x(M+E)=%.2fms | 8x(*+E)=%.2fms | 4x(-)=%.2fms | LM=%.2fms\n",
             T, tot, t_gdp, t_moe_g, t_moe_d, t_dense, t_lm);
+    if (c->profile >= 2 && T == 1) {
+        nc_layer_t *ly = &c->layers[7];
+        #define NC_TIME_OP(LABEL, ...) do { \
+            @autoreleasepool { \
+                id<MTLCommandBuffer> _cb = [c->queue commandBuffer]; \
+                id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder]; \
+                __VA_ARGS__; \
+                [_enc endEncoding]; [_cb commit]; [_cb waitUntilCompleted]; \
+                fprintf(stderr, "  L7 %-14s: %.3f ms\n", LABEL, (_cb.GPUEndTime - _cb.GPUStartTime) * 1e3); \
+            } \
+        } while (0)
+        NC_TIME_OP("wqkv_gate", nc_enc_linear(c, _enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, 1, 0));
+        NC_TIME_OP("w_decay", nc_enc_linear(c, _enc, &ly->w_decay, c->b_norm_a, 0, c->b_db, 0, 1, 0));
+        NC_TIME_OP("gdp_conv", {
+            uint32_t ccfg[4] = { 1, NC_GDP_TOTAL, 0, 0 };
+            [_enc setComputePipelineState:c->p_gdp_conv];
+            [_enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+            [_enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [_enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+            [_enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+            [_enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+            [_enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+            [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+            [_enc dispatchThreads:MTLSizeMake(NC_GDP_QKV_C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        NC_TIME_OP("gdp_rec", {
+            uint32_t rcfg[4] = { 1, 0, 0, 0 };
+            [_enc setComputePipelineState:c->p_gdp_rec];
+            [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+            [_enc setBuffer:c->b_db offset:0 atIndex:2];
+            [_enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+            [_enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+            [_enc setBuffer:ly->gdp_S offset:0 atIndex:5];
+            [_enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
+            [_enc dispatchThreadgroups:MTLSizeMake(NC_GDP_V / 4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        NC_TIME_OP("wo", nc_enc_linear(c, _enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, 1, 0));
+        NC_TIME_OP("gate", nc_enc_linear(c, _enc, &ly->gate, c->b_norm_b, 0, c->b_router_logits, 0, 1, 0));
+        NC_TIME_OP("router_top10", {
+            uint32_t rcfg[4] = { NC_MOE_E, 0, 0, 0 };
+            [_enc setComputePipelineState:c->p_moe_router];
+            [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [_enc setBuffer:c->b_router_logits offset:0 atIndex:1];
+            [_enc setBuffer:ly->router_bias.buf offset:ly->router_bias.off atIndex:2];
+            [_enc setBuffer:c->b_topk_ids offset:0 atIndex:3];
+            [_enc setBuffer:c->b_topk_w offset:0 atIndex:4];
+            [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        NC_TIME_OP("lat_down", nc_enc_linear(c, _enc, &ly->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, 1, 0));
+        NC_TIME_OP("moe_w1", {
+            uint32_t m1cfg[4] = { NC_MOE_HID, 0, 0, 0 };
+            [_enc setComputePipelineState:c->p_moe_w1_dec];
+            [_enc setBytes:m1cfg length:sizeof(m1cfg) atIndex:0];
+            [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
+            [_enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
+            [_enc setBuffer:c->b_lat_in offset:0 atIndex:3];
+            [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
+            [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
+            [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
+            [_enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 16, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        NC_TIME_OP("moe_w2", {
+            uint32_t m2cfg[4] = { NC_MOE_LAT, 0, 0, 0 };
+            [_enc setComputePipelineState:c->p_moe_w2_dec];
+            [_enc setBytes:m2cfg length:sizeof(m2cfg) atIndex:0];
+            [_enc setBuffer:ly->exp_descs offset:0 atIndex:1];
+            [_enc setBuffer:c->b_topk_ids offset:0 atIndex:2];
+            [_enc setBuffer:c->b_topk_w offset:0 atIndex:3];
+            [_enc setBuffer:c->b_moe_hid offset:0 atIndex:4];
+            [_enc setBuffer:c->b_pair_out offset:0 atIndex:5];
+            [_enc setBuffer:ly->exp_buf0 offset:0 atIndex:6];
+            [_enc setBuffer:ly->exp_buf1 offset:0 atIndex:7];
+            [_enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 8, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        });
+        NC_TIME_OP("red10_norm", {
+            uint32_t redcfg[4] = { NC_MOE_LAT, 0, 0, 0 };
+            [_enc setComputePipelineState:c->p_moe_red10];
+            [_enc setBytes:redcfg length:sizeof(redcfg) atIndex:0];
+            [_enc setBuffer:c->b_pair_out offset:0 atIndex:1];
+            [_enc setBuffer:ly->lat_norm.buf offset:ly->lat_norm.off atIndex:2];
+            [_enc setBuffer:c->b_lat_norm offset:0 atIndex:3];
+            [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        });
+        NC_TIME_OP("lat_up", nc_enc_linear(c, _enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d, 0, 1, 0));
+        NC_TIME_OP("sh_w1", nc_enc_linear(c, _enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, 1, 1));
+        NC_TIME_OP("sh_w2", nc_enc_linear(c, _enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, 1, 0));
+        #undef NC_TIME_OP
+    }
 }
 
 static void nc_destroy(nc_ctx_t *c)
