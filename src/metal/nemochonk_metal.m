@@ -30,6 +30,22 @@
 #define NC_MOE_LAT 768
 #define NC_MOE_HID 4096
 #define NC_DENSE_FF 12288
+#define NC_MAX_SPEC_T 8
+#define NC_MAX_SPEC_SLOTS 7
+#define NC_DRAFT_POOL_CAP 48
+#define NC_DRAFT_TREE_H_CAP 24
+#define NC_DRAFT_TOPK_GREEDY 4
+#define NC_DRAFT_TOPK_SAMPLE 16
+#define NC_DRAFT_EXTRA_CAP 8192
+
+typedef enum {
+    NC_SPEC_CHAIN = 0,
+    NC_SPEC_DYNAMIC = 1,
+    NC_SPEC_TREE6 = 2,
+    NC_SPEC_TREE7 = 3,
+    NC_SPEC_TREE8 = 4,
+    NC_SPEC_TREE8D4 = 5
+} nc_spec_mode_t;
 
 static const char *NC_PATTERN =
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
@@ -103,6 +119,7 @@ typedef struct {
     id<MTLComputePipelineState> p_quant_q8;
     id<MTLComputePipelineState> p_quant_q4a;
     id<MTLComputePipelineState> p_quant_q4s;
+    id<MTLComputePipelineState> p_quant_q4s_perm;
     id<MTLComputePipelineState> p_embed_init;
     id<MTLComputePipelineState> p_embed_init_read_norm;
     id<MTLComputePipelineState> p_wide_read_norm;
@@ -126,23 +143,31 @@ typedef struct {
     id<MTLComputePipelineState> p_matvec_q8_regmma_s8_1t;
     id<MTLComputePipelineState> p_matvec_q8_multi;
     id<MTLComputePipelineState> p_matvec_q8_multi_2r;
+    id<MTLComputePipelineState> p_matvec_q8_idx_1r;
+    id<MTLComputePipelineState> p_matvec_q8_regmma_idx;
     id<MTLComputePipelineState> p_matvec_q4a;
     id<MTLComputePipelineState> p_matvec_q4a_1r;
     id<MTLComputePipelineState> p_matvec_q4a_multi;
     id<MTLComputePipelineState> p_matvec_q4a_multi_2r;
     id<MTLComputePipelineState> p_matvec_q4s_4r;
     id<MTLComputePipelineState> p_matvec_q4s_2r;
+    id<MTLComputePipelineState> p_matvec_q4s_short_4r;
+    id<MTLComputePipelineState> p_matvec_q4s_short_multi;
     id<MTLComputePipelineState> p_gemm_bf16;
     id<MTLComputePipelineState> p_gemm_q8;
     id<MTLComputePipelineState> p_gemm_q4a;
     id<MTLComputePipelineState> p_gdp_conv;
     id<MTLComputePipelineState> p_gdp_conv_spec;
+    id<MTLComputePipelineState> p_gdp_conv_tree;
     id<MTLComputePipelineState> p_gdp_rec;
     id<MTLComputePipelineState> p_gdp_rec_spec;
+    id<MTLComputePipelineState> p_gdp_rec_tree;
     id<MTLComputePipelineState> p_gdp_onorm;
     id<MTLComputePipelineState> p_mqa_kv;
     id<MTLComputePipelineState> p_mqa_attn;
     id<MTLComputePipelineState> p_mqa_kv_v4;
+    id<MTLComputePipelineState> p_mqa_kv_only_v4;
+    id<MTLComputePipelineState> p_mqa_kv_compact_v4;
     id<MTLComputePipelineState> p_mqa_bk64_direct;
     id<MTLComputePipelineState> p_mqa_bk64_sk_part;
     id<MTLComputePipelineState> p_mqa_bk64_sk_comb;
@@ -164,6 +189,8 @@ typedef struct {
     id<MTLComputePipelineState> p_moe_red10;
     id<MTLComputePipelineState> p_argmax1;
     id<MTLComputePipelineState> p_argmax2;
+    id<MTLComputePipelineState> p_topk1;
+    id<MTLComputePipelineState> p_topk2;
     id<MTLComputePipelineState> p_sample_filter;
     id<MTLComputePipelineState> p_mtp_prep_ids;
     id<MTLComputePipelineState> p_mtp_prep_batch;
@@ -183,8 +210,21 @@ typedef struct {
     size_t page_size;
     int use_mtp;
     int n_draft;
+    nc_spec_mode_t spec_mode;
+    int tree_max_t;
+    int tree_max_depth;
+    int tree_width;
+    float tree_p_expand;
+    float tree_p_verify;
+    float tree_decay;
+    float tree_c_base;
+    float tree_c_tok;
+    float tree_c_rnd;
+    int tree_stats;
     int gdp_layers[32];
     int n_gdp;
+    int mqa_layers[16];
+    int n_mqa;
     int next_active[NC_NLAYERS];
     int use_concurrent;
     int use_spin;
@@ -192,22 +232,36 @@ typedef struct {
     int use_residency;
     int use_depth2;
     uint32_t sent_seq;
+    uint32_t ver_sent_seq;
     id<MTLEvent> ev;
     uint64_t ev_seq;
     id residency_set;
 
     const st_tensor_t *tok_emb_t;
+    const st_tensor_t *lm_head_t;
     id<MTLBuffer> b_small;
     uint64_t small_pos;
     nc_ref_t final_r_logit;
     nc_ref_t final_norm;
     nc_lin_t lm_head;
     nc_lin_t lm_head_draft;
+    uint32_t draft_vocab_base;
+    uint32_t draft_n_extra;
+    int draft_use_full;
+    uint32_t draft_gen_cur;
+    int32_t *draft_base_ids;
+    int32_t *vocab_to_draft_rank;
+    uint32_t *draft_extra_gen;
+    id<MTLBuffer> b_draft_idx;
+    id<MTLBuffer> b_draft_extra_qs;
+    id<MTLBuffer> b_draft_extra_sb;
     nc_layer_t layers[NC_NLAYERS];
     nc_ref_t mtp_norm_e;
     nc_ref_t mtp_norm_h;
     nc_ref_t mtp_norm;
     nc_lin_t mtp_linear;
+    nc_lin_t mtp_wq;
+    nc_lin_t mtp_wkv;
     nc_layer_t mtp_layer;
     NSMutableArray<id<MTLBuffer>> *owned_bufs;
 
@@ -218,6 +272,7 @@ typedef struct {
     id<MTLBuffer> b_mtp_res;
     id<MTLBuffer> b_mtp_h;
     id<MTLBuffer> b_mtp_h_prev;
+    id<MTLBuffer> b_mtp_h_tree;
     id<MTLBuffer> b_spec_S;
     id<MTLBuffer> b_spec_conv;
     id<MTLBuffer> b_norm_a;
@@ -251,6 +306,8 @@ typedef struct {
     id<MTLBuffer> b_logits;
     id<MTLBuffer> b_part_v;
     id<MTLBuffer> b_part_i;
+    id<MTLBuffer> b_topk_vals;
+    id<MTLBuffer> b_topk_toks;
     id<MTLBuffer> b_argmax_out;
     id<MTLBuffer> b_argmax_max;
     id<MTLBuffer> b_cand_cnt;
@@ -259,6 +316,7 @@ typedef struct {
     id<MTLBuffer> b_v_ids;
     id<MTLBuffer> b_mtp_in_ids;
     id<MTLBuffer> b_sentinel;
+    id<MTLBuffer> b_tree_meta;
 
     int debug;
     int profile;
@@ -331,6 +389,229 @@ static inline float nc_bf16_f32(uint16_t u)
     float f;
     memcpy(&f, &x, 4);
     return f;
+}
+
+static inline uint16_t nc_f32_to_f16(float x)
+{
+    __fp16 h = (__fp16)x;
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    return u;
+}
+
+static void nc_quant_row_bf16_to_q4s_cpu(const uint16_t *src_row, uint32_t K,
+                                         uint8_t *dst_qs, uint16_t *dst_sb)
+{
+    uint32_t nb = K >> 6;
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint16_t *src = src_row + (size_t)b * 64;
+        float vals[64];
+        float vmin = nc_bf16_f32(src[0]);
+        float vmax = vmin;
+        for (uint32_t i = 0; i < 64; i++) {
+            float v = nc_bf16_f32(src[i]);
+            vals[i] = v;
+            if (v < vmin) vmin = v;
+            if (v > vmax) vmax = v;
+        }
+        float scale = (vmax - vmin) / 15.0f;
+        float inv_s = scale > 0.0f ? (15.0f / (vmax - vmin)) : 0.0f;
+        dst_sb[b * 2 + 0] = nc_f32_to_f16(scale);
+        dst_sb[b * 2 + 1] = nc_f32_to_f16(vmin);
+        uint8_t *dst = dst_qs + (size_t)b * 32;
+        for (uint32_t i = 0; i < 32; i++) {
+            int q0 = (int)lrintf((vals[2 * i] - vmin) * inv_s);
+            int q1 = (int)lrintf((vals[2 * i + 1] - vmin) * inv_s);
+            if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+            if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+            dst[i] = (uint8_t)((uint32_t)q0 | ((uint32_t)q1 << 4));
+        }
+    }
+}
+
+static nc_ref_t nc_wrap_range(nc_ctx_t *c, uint32_t shard, uint64_t off, uint64_t len, int keep);
+
+static void nc_draft_shortlist_init(nc_ctx_t *c, int draft_q8)
+{
+    uint32_t base_n = 65536u;
+    const char *dv_env = getenv("MLXASM_DRAFT_VOCAB");
+    if (dv_env && dv_env[0] != '\0') {
+        int v = atoi(dv_env);
+        if (v <= 0 || v >= NC_VOCAB) base_n = NC_VOCAB;
+        else if (v < 4096) base_n = 4096u;
+        else base_n = (uint32_t)((v + 15) & ~15);
+    }
+    if (c->qmode == NC_Q_BF16) base_n = NC_VOCAB;
+    c->draft_vocab_base = base_n;
+    c->draft_n_extra = 0;
+    c->draft_use_full = (base_n >= NC_VOCAB) ? 1 : 0;
+    c->draft_gen_cur = 1;
+
+    c->draft_base_ids = (int32_t *)malloc(NC_VOCAB * sizeof(int32_t));
+    c->vocab_to_draft_rank = (int32_t *)malloc(NC_VOCAB * sizeof(int32_t));
+    c->draft_extra_gen = (uint32_t *)calloc(NC_VOCAB, sizeof(uint32_t));
+
+    int32_t pos = 0;
+    for (int32_t id = 0; id < 1000 && id < NC_VOCAB; id++) {
+        c->draft_base_ids[pos] = id;
+        c->vocab_to_draft_rank[id] = pos++;
+    }
+    int32_t ascii_seen = 0;
+    uint8_t *tier = (uint8_t *)calloc(NC_VOCAB, 1);
+    for (int32_t id = 1000; id < NC_VOCAB; id++) {
+        char buf[512];
+        size_t bl = tekken_decode(&c->tk, id, buf, sizeof(buf));
+        int ok = 1;
+        for (size_t i = 0; i < bl; i++) {
+            if ((unsigned char)buf[i] >= 128u) { ok = 0; break; }
+        }
+        if (!ok) {
+            tier[id] = 3;
+            c->vocab_to_draft_rank[id] = -1;
+            continue;
+        }
+        if (ascii_seen < 40000) {
+            c->draft_base_ids[pos] = id;
+            c->vocab_to_draft_rank[id] = pos++;
+            tier[id] = 0;
+        } else {
+            int code_like = (bl <= 5);
+            if (!code_like) {
+                for (size_t i = 0; i < bl; i++) {
+                    unsigned char ch = (unsigned char)buf[i];
+                    if ((ch >= '0' && ch <= '9') ||
+                        (ch != ' ' && !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z'))) {
+                        code_like = 1;
+                        break;
+                    }
+                    if (i > 0 && ch >= 'A' && ch <= 'Z') {
+                        code_like = 1;
+                        break;
+                    }
+                }
+            }
+            tier[id] = code_like ? 1 : 2;
+            c->vocab_to_draft_rank[id] = -1;
+        }
+        ascii_seen++;
+    }
+    for (uint8_t t_ord = 1; t_ord <= 3; t_ord++) {
+        for (int32_t id = 1000; id < NC_VOCAB; id++) {
+            if (tier[id] == t_ord) {
+                c->draft_base_ids[pos] = id;
+                c->vocab_to_draft_rank[id] = pos++;
+            }
+        }
+    }
+    free(tier);
+
+    MTLResourceOptions uopts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    c->b_draft_idx = [c->dev newBufferWithLength:(size_t)NC_VOCAB * sizeof(int32_t) options:uopts];
+    [c->owned_bufs addObject:c->b_draft_idx];
+    memcpy(c->b_draft_idx.contents, c->draft_base_ids, (size_t)NC_VOCAB * sizeof(int32_t));
+
+    if (c->qmode == NC_Q_BF16 || draft_q8 == 1 || (draft_q8 == 2 && base_n >= NC_VOCAB)) {
+        c->lm_head_draft = c->lm_head;
+        return;
+    }
+
+    const st_tensor_t *t = c->lm_head_t;
+    nc_lin_t l = {nil, 0, 0, 0, 0, NC_Q_Q4S};
+    l.K = (uint32_t)t->shape[1];
+    l.N = base_n;
+    size_t qs_bytes = ((size_t)l.N * (l.K / 2) + 15ULL) & ~15ULL;
+    size_t out_bytes = qs_bytes + (size_t)l.N * (l.K / 64) * 4;
+    id<MTLBuffer> dst = [c->dev newBufferWithLength:out_bytes options:uopts];
+    [c->owned_bufs addObject:dst];
+    l.buf = dst;
+    l.off = 0;
+    l.sc_off = qs_bytes;
+    l.qmode = NC_Q_Q4S;
+
+    @autoreleasepool {
+        nc_ref_t src = nc_wrap_range(c, t->shard, t->offset, t->nbytes, 0);
+        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        uint32_t cfg[4] = { l.K, l.N, 0, 0 };
+        if (base_n < NC_VOCAB) {
+            [enc setComputePipelineState:c->p_quant_q4s_perm];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:src.buf offset:src.off atIndex:1];
+            [enc setBuffer:dst offset:0 atIndex:2];
+            [enc setBuffer:dst offset:l.sc_off atIndex:3];
+            [enc setBuffer:c->b_draft_idx offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(l.K / 64, l.N, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        } else {
+            [enc setComputePipelineState:c->p_quant_q4s];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:src.buf offset:src.off atIndex:1];
+            [enc setBuffer:dst offset:0 atIndex:2];
+            [enc setBuffer:dst offset:l.sc_off atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(l.K / 64, l.N, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    c->lm_head_draft = l;
+
+    if (base_n < NC_VOCAB) {
+        c->b_draft_extra_qs = [c->dev newBufferWithLength:(size_t)NC_DRAFT_EXTRA_CAP * (l.K / 2) options:uopts];
+        c->b_draft_extra_sb = [c->dev newBufferWithLength:(size_t)NC_DRAFT_EXTRA_CAP * (l.K / 64) * 4 options:uopts];
+        [c->owned_bufs addObject:c->b_draft_extra_qs];
+        [c->owned_bufs addObject:c->b_draft_extra_sb];
+    }
+}
+
+static inline void nc_draft_shortlist_add(nc_ctx_t *c, int32_t tid)
+{
+    if (!c->use_mtp || c->draft_use_full || tid < 0 || tid >= NC_VOCAB) return;
+    if (c->vocab_to_draft_rank[tid] < (int32_t)c->draft_vocab_base) return;
+    if (c->draft_extra_gen[tid] == c->draft_gen_cur) return;
+    if (c->draft_n_extra >= NC_DRAFT_EXTRA_CAP) {
+        c->draft_use_full = 1;
+        return;
+    }
+    uint32_t e = c->draft_n_extra++;
+    c->draft_extra_gen[tid] = c->draft_gen_cur;
+    ((int32_t *)c->b_draft_idx.contents)[c->draft_vocab_base + e] = tid;
+    if (c->lm_head_draft.qmode == NC_Q_Q4S && c->b_draft_extra_qs && c->lm_head_t) {
+        const uint16_t *w = (const uint16_t *)st_tensor_ptr(&c->st, c->lm_head_t);
+        uint32_t K = c->lm_head_draft.K;
+        nc_quant_row_bf16_to_q4s_cpu(
+            w + (size_t)tid * K, K,
+            (uint8_t *)c->b_draft_extra_qs.contents + (size_t)e * (K / 2),
+            (uint16_t *)c->b_draft_extra_sb.contents + (size_t)e * (K / 64) * 2);
+    }
+}
+
+static void nc_draft_shortlist_prepare(nc_ctx_t *c, const int32_t *prompt_ids, size_t n_prompt)
+{
+    if (!c->use_mtp) return;
+    if (c->draft_vocab_base >= NC_VOCAB) {
+        c->draft_use_full = 1;
+        c->draft_n_extra = 0;
+        return;
+    }
+    c->draft_gen_cur++;
+    if (c->draft_gen_cur == 0) {
+        memset(c->draft_extra_gen, 0, NC_VOCAB * sizeof(uint32_t));
+        c->draft_gen_cur = 1;
+    }
+    c->draft_n_extra = 0;
+    c->draft_use_full = 0;
+    for (size_t i = 0; i < n_prompt; i++) {
+        nc_draft_shortlist_add(c, prompt_ids[i]);
+        if (c->draft_use_full) break;
+    }
+}
+
+static inline int32_t nc_draft_map_id(const nc_ctx_t *c, int32_t row_id)
+{
+    if (c->draft_use_full || !c->b_draft_idx) return row_id;
+    uint32_t lim = c->draft_vocab_base + c->draft_n_extra;
+    if (row_id < 0 || (uint32_t)row_id >= lim) return 0;
+    return ((const int32_t *)c->b_draft_idx.contents)[row_id];
 }
 
 static id<MTLComputePipelineState> nc_make_pso(nc_ctx_t *c, const char *fn)
@@ -753,7 +1034,7 @@ static void nc_residency_update_scratch(nc_ctx_t *c, int add)
         id<MTLResidencySet> rset = (id<MTLResidencySet>)c->residency_set;
         id<MTLBuffer> bufs[] = {
             c->b_streams, c->b_h_final, c->b_mtp_emb, c->b_mtp_cat, c->b_mtp_res,
-            c->b_mtp_h, c->b_mtp_h_prev, c->b_spec_S, c->b_spec_conv,
+            c->b_mtp_h, c->b_mtp_h_prev, c->b_mtp_h_tree, c->b_spec_S, c->b_spec_conv,
             c->b_norm_a, c->b_norm_b, c->b_tmp_d, c->b_tmp_d2, c->b_tmp_d3,
             c->b_qkv_gate, c->b_qkv_conv, c->b_db, c->b_gdp_o, c->b_gdp_on,
             c->b_mqa_out, c->b_mqa_part_o, c->b_mqa_part_ml,
@@ -761,7 +1042,8 @@ static void nc_residency_update_scratch(nc_ctx_t *c, int add)
             c->b_topk_w, c->b_exp_offs, c->b_sorted_pairs, c->b_moe_tiles,
             c->b_ind_w1, c->b_ind_w2, c->b_lat_sorted, c->b_lat_in, c->b_lat_out,
             c->b_lat_norm, c->b_moe_hid, c->b_pair_out, c->b_logits,
-            c->b_part_v, c->b_part_i, c->b_argmax_out, c->b_argmax_max,
+            c->b_part_v, c->b_part_i, c->b_topk_vals, c->b_topk_toks,
+            c->b_argmax_out, c->b_argmax_max,
             c->b_cand_cnt, c->b_cand_v, c->b_cand_i, c->b_v_ids, c->b_mtp_in_ids
         };
         for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++) {
@@ -793,6 +1075,7 @@ static void nc_residency_init(nc_ctx_t *c)
         }
         if (c->b_small) [rset addAllocation:c->b_small];
         if (c->b_sentinel) [rset addAllocation:c->b_sentinel];
+        if (c->b_tree_meta) [rset addAllocation:c->b_tree_meta];
         for (id<MTLBuffer> b in c->owned_bufs) [rset addAllocation:b];
         for (int li = 0; li < NC_NLAYERS; li++) {
             nc_layer_t *ly = &c->layers[li];
@@ -900,6 +1183,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_quant_q8 = nc_make_pso(c, "nc_quant_bf16_to_q8");
     c->p_quant_q4a = nc_make_pso(c, "nc_quant_bf16_to_q4a");
     c->p_quant_q4s = nc_make_pso(c, "nc_quant_bf16_to_q4s");
+    c->p_quant_q4s_perm = nc_make_pso(c, "nc_quant_bf16_to_q4s_perm");
     c->p_embed_init = nc_make_pso(c, "nc_embed_init");
     c->p_embed_init_read_norm = nc_make_pso(c, "nc_embed_init_read_norm");
     c->p_wide_read_norm = nc_make_pso(c, "nc_wide_read_norm");
@@ -923,23 +1207,31 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_matvec_q8_regmma_s8_1t = nc_make_pso(c, "nc_matvec_q8_regmma_s8_1t");
     c->p_matvec_q8_multi = nc_make_pso(c, "nc_matvec_q8_multi");
     c->p_matvec_q8_multi_2r = nc_make_pso(c, "nc_matvec_q8_multi_2r");
+    c->p_matvec_q8_idx_1r = nc_make_pso(c, "nc_matvec_q8_idx_1r");
+    c->p_matvec_q8_regmma_idx = nc_make_pso(c, "nc_matvec_q8_regmma_idx");
     c->p_matvec_q4a = nc_make_pso(c, "nc_matvec_q4a");
     c->p_matvec_q4a_1r = nc_make_pso(c, "nc_matvec_q4a_1r");
     c->p_matvec_q4a_multi = nc_make_pso(c, "nc_matvec_q4a_multi");
     c->p_matvec_q4a_multi_2r = nc_make_pso(c, "nc_matvec_q4a_multi_2r");
     c->p_matvec_q4s_4r = nc_make_pso(c, "nc_matvec_q4s_4r");
     c->p_matvec_q4s_2r = nc_make_pso(c, "nc_matvec_q4s_2r");
+    c->p_matvec_q4s_short_4r = nc_make_pso(c, "nc_matvec_q4s_short_4r");
+    c->p_matvec_q4s_short_multi = nc_make_pso(c, "nc_matvec_q4s_short_multi");
     c->p_gemm_bf16 = nc_make_pso(c, "nc_gemm_bf16");
     c->p_gemm_q8 = nc_make_pso(c, "nc_gemm_q8");
     c->p_gemm_q4a = nc_make_pso(c, "nc_gemm_q4a");
     c->p_gdp_conv = nc_make_pso(c, "nc_gdp_conv_silu");
     c->p_gdp_conv_spec = nc_make_pso(c, "nc_gdp_conv_silu_spec");
+    c->p_gdp_conv_tree = nc_make_pso(c, "nc_gdp_conv_silu_tree");
     c->p_gdp_rec = nc_make_pso(c, "nc_gdp_recurrence");
     c->p_gdp_rec_spec = nc_make_pso(c, "nc_gdp_recurrence_spec");
+    c->p_gdp_rec_tree = nc_make_pso(c, "nc_gdp_recurrence_tree");
     c->p_gdp_onorm = nc_make_pso(c, "nc_gdp_o_norm");
     c->p_mqa_kv = nc_make_pso(c, "nc_mqa_kv_write");
     c->p_mqa_attn = nc_make_pso(c, "nc_mqa_attn");
     c->p_mqa_kv_v4 = nc_make_pso(c, "nc_mqa_kv_write_v4");
+    c->p_mqa_kv_only_v4 = nc_make_pso(c, "nc_mqa_kv_only_v4");
+    c->p_mqa_kv_compact_v4 = nc_make_pso(c, "nc_mqa_kv_compact_v4");
     c->p_mqa_bk64_direct = nc_make_pso(c, "nc_mqa_attn_bk64_direct");
     c->p_mqa_bk64_sk_part = nc_make_pso(c, "nc_mqa_attn_bk64_sk_part");
     c->p_mqa_bk64_sk_comb = nc_make_pso(c, "nc_mqa_attn_bk64_sk_comb");
@@ -961,6 +1253,8 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_moe_red10 = nc_make_pso(c, "nc_moe_reduce10_norm");
     c->p_argmax1 = nc_make_pso(c, "nc_argmax_stage1");
     c->p_argmax2 = nc_make_pso(c, "nc_argmax_stage2");
+    c->p_topk1 = nc_make_pso(c, "nc_topk_stage1");
+    c->p_topk2 = nc_make_pso(c, "nc_topk_stage2");
     c->p_sample_filter = nc_make_pso(c, "nc_sample_filter");
     c->p_mtp_prep_ids = nc_make_pso(c, "nc_mtp_prep_ids");
     c->p_mtp_prep_batch = nc_make_pso(c, "nc_mtp_prep_batch");
@@ -977,8 +1271,12 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->b_sentinel = [c->dev newBufferWithLength:16 options:uopts];
     memset(c->b_sentinel.contents, 0, 16);
     c->sent_seq = 0;
+    c->ver_sent_seq = 0;
+    c->b_tree_meta = [c->dev newBufferWithLength:256 options:uopts];
+    memset(c->b_tree_meta.contents, 0, 256);
 
     c->tok_emb_t = st_find(&c->st, "tok_embeddings.weight");
+    c->lm_head_t = st_find(&c->st, "output.weight");
     c->final_r_logit = nc_pack_small(c, "wide_residual_readout.read_logit");
     c->final_norm = nc_pack_small(c, "norm.weight");
     c->lm_head = nc_load_lin(c, "output.weight", c->qmode);
@@ -992,6 +1290,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     }
 
     c->n_gdp = 0;
+    c->n_mqa = 0;
     char kn[256], kn0[256], kn1[256], kn2[256], kn3[256];
     for (int li = 0; li < NC_NLAYERS; li++) {
         char ch = NC_PATTERN[li];
@@ -1072,6 +1371,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
                                              options:uopts];
             ly->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
                                              options:uopts];
+            c->mqa_layers[c->n_mqa++] = li;
         }
 
         if (ly->has_moe) {
@@ -1110,18 +1410,55 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
 
     c->n_draft = n_draft;
     if (c->n_draft < 0) c->n_draft = 0;
-    if (c->n_draft > 3) c->n_draft = 3;
+    if (c->n_draft > NC_MAX_SPEC_T - 1) c->n_draft = NC_MAX_SPEC_T - 1;
     c->use_mtp = (c->n_draft > 0 && st_find(&c->st, "mtp_linear.weight") != NULL);
+    c->spec_mode = (c->n_draft >= 3) ? NC_SPEC_DYNAMIC : NC_SPEC_CHAIN;
+    const char *sm_env = getenv("MLXASM_SPEC_MODE");
+    if (sm_env && sm_env[0] != '\0') {
+        if (strcmp(sm_env, "chain") == 0) c->spec_mode = NC_SPEC_CHAIN;
+        else if (strcmp(sm_env, "tree") == 0 || strcmp(sm_env, "dynamic") == 0) c->spec_mode = NC_SPEC_DYNAMIC;
+        else if (strcmp(sm_env, "tree6") == 0) c->spec_mode = NC_SPEC_TREE6;
+        else if (strcmp(sm_env, "tree7") == 0) c->spec_mode = NC_SPEC_TREE7;
+        else if (strcmp(sm_env, "tree8") == 0) c->spec_mode = NC_SPEC_TREE8;
+        else if (strcmp(sm_env, "tree8d4") == 0) c->spec_mode = NC_SPEC_TREE8D4;
+    }
+    c->tree_max_t = 8;
+    const char *tt_env = getenv("MLXASM_TREE_T");
+    if (tt_env && atoi(tt_env) >= 2 && atoi(tt_env) <= NC_MAX_SPEC_T) c->tree_max_t = atoi(tt_env);
+    c->tree_max_depth = 7;
+    const char *td_env = getenv("MLXASM_TREE_DEPTH");
+    if (td_env && atoi(td_env) >= 1 && atoi(td_env) <= NC_MAX_SPEC_T - 1) c->tree_max_depth = atoi(td_env);
+    c->tree_width = 2;
+    const char *tw_env = getenv("MLXASM_TREE_WIDTH");
+    if (tw_env && atoi(tw_env) >= 1 && atoi(tw_env) <= 4) c->tree_width = atoi(tw_env);
+    c->tree_p_expand = 0.14f;
+    const char *tpe_env = getenv("MLXASM_TREE_P_EXP");
+    if (tpe_env && tpe_env[0] != '\0') c->tree_p_expand = (float)atof(tpe_env);
+    c->tree_p_verify = 0.02f;
+    const char *tpv_env = getenv("MLXASM_TREE_P_VER");
+    if (tpv_env && tpv_env[0] != '\0') c->tree_p_verify = (float)atof(tpv_env);
+    c->tree_decay = 0.94f;
+    const char *tdc_env = getenv("MLXASM_TREE_DECAY");
+    if (tdc_env && tdc_env[0] != '\0') c->tree_decay = (float)atof(tdc_env);
+    c->tree_c_base = 10.5f;
+    const char *tcb_env = getenv("MLXASM_TREE_CBASE");
+    if (tcb_env && tcb_env[0] != '\0') c->tree_c_base = (float)atof(tcb_env);
+    c->tree_c_tok = 0.92f;
+    const char *tct_env = getenv("MLXASM_TREE_CTOK");
+    if (tct_env && tct_env[0] != '\0') c->tree_c_tok = (float)atof(tct_env);
+    c->tree_c_rnd = 0.80f;
+    const char *tcr_env = getenv("MLXASM_TREE_CRND");
+    if (tcr_env && tcr_env[0] != '\0') c->tree_c_rnd = (float)atof(tcr_env);
+    c->tree_stats = 0;
+    const char *ts_env = getenv("MLXASM_TREE_STATS");
+    if (ts_env && atoi(ts_env) > 0) c->tree_stats = atoi(ts_env);
+
     if (c->use_mtp) {
         int draft_q8 = 2;
         const char *dq8_env = getenv("MLXASM_MTP_DRAFT_Q8");
         if (dq8_env && dq8_env[0] != '\0') draft_q8 = atoi(dq8_env);
         nc_qmode_t mtp_q = (c->qmode == NC_Q_BF16) ? NC_Q_BF16 : NC_Q_Q8;
-        if (c->qmode == NC_Q_BF16 || draft_q8 == 1) {
-            c->lm_head_draft = c->lm_head;
-        } else {
-            c->lm_head_draft = nc_load_lin(c, "output.weight", NC_Q_Q4S);
-        }
+        nc_draft_shortlist_init(c, draft_q8);
         c->mtp_norm_e = nc_pack_small(c, "mtp_norm_e.weight");
         c->mtp_norm_h = nc_pack_small(c, "mtp_norm_h.weight");
         c->mtp_norm = nc_pack_small(c, "mtp_norm.weight");
@@ -1136,6 +1473,18 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
             "mtp_layers.0.attention.wq.weight",
             "mtp_layers.0.attention.wk.weight",
             "mtp_layers.0.attention.wv.weight", NULL, mtp_q);
+        c->mtp_wq = ml->wqkv_gate;
+        c->mtp_wq.N = 4096;
+        c->mtp_wkv = ml->wqkv_gate;
+        c->mtp_wkv.N = 512;
+        if (mtp_q == NC_Q_Q8) {
+            c->mtp_wkv.off = ml->wqkv_gate.off + (uint64_t)4096 * ml->wqkv_gate.K;
+            c->mtp_wkv.sc_off = ml->wqkv_gate.sc_off + (uint64_t)4096 * (ml->wqkv_gate.K / 32) * 2;
+        } else if (mtp_q == NC_Q_BF16) {
+            c->mtp_wkv.off = ml->wqkv_gate.off + (uint64_t)4096 * ml->wqkv_gate.K * 2;
+        } else {
+            c->mtp_wkv.off = ml->wqkv_gate.off + (uint64_t)4096 * (ml->wqkv_gate.K / 64) * 36;
+        }
         ml->wo = nc_load_lin(c, "mtp_layers.0.attention.wo.weight", mtp_q);
         ml->k_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * NC_MQA_D * sizeof(uint16_t)
                                          options:uopts];
@@ -1176,11 +1525,12 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
         c->b_mtp_emb = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_cat = [c->dev newBufferWithLength:C * 2 * NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_res = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
-        c->b_mtp_h = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
+        c->b_mtp_h = [c->dev newBufferWithLength:NC_MAX_SPEC_T * NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_h_prev = [c->dev newBufferWithLength:NC_DIM * sizeof(float) options:uopts];
-        c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * 3 * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
+        c->b_mtp_h_tree = [c->dev newBufferWithLength:NC_DRAFT_TREE_H_CAP * NC_DIM * sizeof(float) options:uopts];
+        c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
                                          options:uopts];
-        c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * 3 * NC_GDP_QKV_C * 3 * sizeof(float)
+        c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float)
                                             options:uopts];
     }
     c->b_norm_a = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
@@ -1205,7 +1555,9 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
     c->b_topk_w = [c->dev newBufferWithLength:C * NC_MOE_K * sizeof(float) options:uopts];
     c->b_exp_offs = [c->dev newBufferWithLength:(NC_MOE_E + 1) * sizeof(uint32_t) options:uopts];
     c->b_sorted_pairs = [c->dev newBufferWithLength:C * NC_MOE_K * sizeof(uint32_t) options:uopts];
-    c->b_moe_tiles = [c->dev newBufferWithLength:(NC_MOE_E + C * NC_MOE_K / 16 + 64) * 16 options:uopts];
+    size_t tiles_bytes = (NC_MOE_E + C * NC_MOE_K / 16 + 64) * 16;
+    if (tiles_bytes < NC_MOE_E * 40) tiles_bytes = NC_MOE_E * 40;
+    c->b_moe_tiles = [c->dev newBufferWithLength:tiles_bytes options:uopts];
     c->b_ind_w1 = [c->dev newBufferWithLength:16 options:uopts];
     c->b_ind_w2 = [c->dev newBufferWithLength:16 options:uopts];
     c->b_lat_sorted = [c->dev newBufferWithLength:C * NC_MOE_K * NC_MOE_LAT * sizeof(uint16_t) options:uopts];
@@ -1214,14 +1566,16 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
     c->b_lat_norm = [c->dev newBufferWithLength:C * NC_MOE_LAT * sizeof(float) options:uopts];
     c->b_moe_hid = [c->dev newBufferWithLength:C * NC_MOE_K * NC_MOE_HID * sizeof(uint16_t) options:uopts];
     c->b_pair_out = [c->dev newBufferWithLength:C * NC_MOE_K * NC_MOE_LAT * sizeof(float) options:uopts];
-    c->b_logits = [c->dev newBufferWithLength:4 * NC_VOCAB * sizeof(float) options:uopts];
-    c->b_part_v = [c->dev newBufferWithLength:4 * 256 * sizeof(float) options:uopts];
-    c->b_part_i = [c->dev newBufferWithLength:4 * 256 * sizeof(int32_t) options:uopts];
-    c->b_argmax_out = [c->dev newBufferWithLength:8 * sizeof(int32_t) options:uopts];
-    c->b_argmax_max = [c->dev newBufferWithLength:8 * sizeof(float) options:uopts];
-    c->b_cand_cnt = [c->dev newBufferWithLength:8 * sizeof(uint32_t) options:uopts];
-    c->b_cand_v = [c->dev newBufferWithLength:4 * 1024 * sizeof(float) options:uopts];
-    c->b_cand_i = [c->dev newBufferWithLength:4 * 1024 * sizeof(int32_t) options:uopts];
+    c->b_logits = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_VOCAB * sizeof(float) options:uopts];
+    c->b_part_v = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 256 * 8 * sizeof(float) options:uopts];
+    c->b_part_i = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 256 * 8 * sizeof(int32_t) options:uopts];
+    c->b_topk_vals = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_DRAFT_TOPK_SAMPLE * sizeof(float) options:uopts];
+    c->b_topk_toks = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * NC_DRAFT_TOPK_SAMPLE * sizeof(int32_t) options:uopts];
+    c->b_argmax_out = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(int32_t) options:uopts];
+    c->b_argmax_max = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(float) options:uopts];
+    c->b_cand_cnt = [c->dev newBufferWithLength:NC_MAX_SPEC_T * sizeof(uint32_t) options:uopts];
+    c->b_cand_v = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 1024 * sizeof(float) options:uopts];
+    c->b_cand_i = [c->dev newBufferWithLength:(size_t)NC_MAX_SPEC_T * 1024 * sizeof(int32_t) options:uopts];
     c->b_v_ids = [c->dev newBufferWithLength:C * sizeof(int32_t) options:uopts];
     c->b_mtp_in_ids = [c->dev newBufferWithLength:C * sizeof(int32_t) options:uopts];
     nc_residency_register_scratch(c);
@@ -1256,7 +1610,7 @@ static void nc_fill_mtp_emb_cpu(nc_ctx_t *c, const int32_t *ids, uint32_t T)
 
 static void nc_enc_router_step(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, const nc_layer_t *ly, uint32_t T)
 {
-    if (T >= 2 && T <= 4) {
+    if (T >= 2 && T <= 8) {
         uint32_t rcfg[4] = { NC_MOE_E, T, NC_MOE_HID / 64, NC_MOE_LAT / 16 };
         [enc setComputePipelineState:c->p_moe_router_group_small];
         [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
@@ -1321,7 +1675,7 @@ static void nc_enc_moe_w1_step(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, co
         [enc setBuffer:ly->exp_buf0 offset:0 atIndex:5];
         [enc setBuffer:ly->exp_buf1 offset:0 atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_HID / 8, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    } else if (T <= 4) {
+    } else if (T <= 8) {
         [enc setComputePipelineState:c->p_moe_w1_multi];
         [enc setBytes:m1cfg length:sizeof(m1cfg) atIndex:0];
         [enc setBuffer:ly->exp_descs offset:0 atIndex:1];
@@ -1359,7 +1713,7 @@ static void nc_enc_moe_w2_step(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, co
         [enc setBuffer:ly->exp_buf0 offset:0 atIndex:6];
         [enc setBuffer:ly->exp_buf1 offset:0 atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(NC_MOE_LAT / 8, NC_MOE_K, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    } else if (T <= 4) {
+    } else if (T <= 8) {
         [enc setComputePipelineState:c->p_moe_w2_multi];
         [enc setBytes:m2cfg length:sizeof(m2cfg) atIndex:0];
         [enc setBuffer:ly->exp_descs offset:0 atIndex:1];
@@ -1509,12 +1863,13 @@ static void nc_encode_mqa_kv(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     }
 }
 
-static void __attribute__((unused)) nc_encode_mqa_attn_tree_only(
+static void nc_encode_mqa_attn_tree_only_ex(
     nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
-    const nc_layer_t *ly, uint32_t T, uint32_t pos0, const uint32_t *tree_masks)
+    const nc_layer_t *ly, uint32_t T, uint32_t pos0, uint32_t n_tree,
+    const uint32_t *tree_masks, id<MTLBuffer> masks_buf, uint64_t masks_off)
 {
-    uint32_t sp = nc_mqa_pick_splits(pos0, T);
-    uint32_t acfg[4] = { pos0, T, sp, 0 };
+    uint32_t sp = nc_mqa_pick_splits(pos0 + (n_tree > T ? (n_tree - T) : 0u), T);
+    uint32_t acfg[4] = { pos0, T, sp, n_tree };
     if (sp <= 1u) {
         [enc setComputePipelineState:c->p_mqa_bk64_tree_direct];
         [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
@@ -1522,7 +1877,8 @@ static void __attribute__((unused)) nc_encode_mqa_attn_tree_only(
         [enc setBuffer:ly->k_cache offset:0 atIndex:2];
         [enc setBuffer:ly->v_cache offset:0 atIndex:3];
         [enc setBuffer:c->b_mqa_out offset:0 atIndex:4];
-        [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:5];
+        if (masks_buf) [enc setBuffer:masks_buf offset:masks_off atIndex:5];
+        else [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
         [enc setComputePipelineState:c->p_mqa_bk64_tree_sk_part];
@@ -1532,7 +1888,8 @@ static void __attribute__((unused)) nc_encode_mqa_attn_tree_only(
         [enc setBuffer:ly->v_cache offset:0 atIndex:3];
         [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:4];
         [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:5];
-        [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:6];
+        if (masks_buf) [enc setBuffer:masks_buf offset:masks_off atIndex:6];
+        else [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:6];
         [enc dispatchThreadgroups:MTLSizeMake(T, sp, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         nc_barrier(c, enc);
         [enc setComputePipelineState:c->p_mqa_bk64_sk_comb];
@@ -1544,13 +1901,20 @@ static void __attribute__((unused)) nc_encode_mqa_attn_tree_only(
     }
 }
 
+static void __attribute__((unused)) nc_encode_mqa_attn_tree_only(
+    nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+    const nc_layer_t *ly, uint32_t T, uint32_t pos0, const uint32_t *tree_masks)
+{
+    nc_encode_mqa_attn_tree_only_ex(c, enc, ly, T, pos0, T, tree_masks, nil, 0);
+}
+
 static void __attribute__((unused)) nc_encode_mqa_attn_tree(
     nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     const nc_layer_t *ly, uint32_t T, uint32_t pos0, const uint32_t *tree_masks)
 {
     nc_encode_mqa_kv(c, enc, ly, T, pos0);
     nc_barrier(c, enc);
-    nc_encode_mqa_attn_tree_only(c, enc, ly, T, pos0, tree_masks);
+    nc_encode_mqa_attn_tree_only_ex(c, enc, ly, T, pos0, T, tree_masks, nil, 0);
 }
 
 static void nc_encode_mqa_attn_only(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
@@ -1596,9 +1960,11 @@ static void nc_encode_mqa_attn_only(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     }
 }
 
-static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li,
-                                  uint32_t T, uint32_t pos0, int save_spec,
-                                  int skip_read, int next_li, int final_h_mode)
+static void nc_encode_layer_fused_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li,
+                                     uint32_t T, uint32_t pos0, int save_spec,
+                                     int skip_read, int next_li, int final_h_mode,
+                                     const int *tree_tmeta, const uint32_t *tree_masks,
+                                     id<MTLBuffer> tree_meta_buf)
 {
     nc_layer_t *ly = &c->layers[li];
     if (ly->kind == 'E') return;
@@ -1655,7 +2021,19 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
 
         uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
-        if (save_spec && T > 1) {
+        if (save_spec && T > 1 && (tree_tmeta || tree_meta_buf)) {
+            [enc setComputePipelineState:c->p_gdp_conv_tree];
+            [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+            [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+            [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+            [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
+            if (tree_meta_buf) [enc setBuffer:tree_meta_buf offset:0 atIndex:8];
+            else [enc setBytes:tree_tmeta length:24 * sizeof(int) atIndex:8];
+        } else if (save_spec && T > 1) {
             [enc setComputePipelineState:c->p_gdp_conv_spec];
             [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
             [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
@@ -1664,7 +2042,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
             [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
             [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
-            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * 3 * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
+            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
         } else {
             [enc setComputePipelineState:c->p_gdp_conv];
             [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
@@ -1679,7 +2057,19 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
 
         uint32_t rcfg[4] = { T, 0, 0, 0 };
-        if (save_spec && T > 1) {
+        if (save_spec && T > 1 && (tree_tmeta || tree_meta_buf)) {
+            [enc setComputePipelineState:c->p_gdp_rec_tree];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+            [enc setBuffer:c->b_db offset:0 atIndex:2];
+            [enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+            [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+            [enc setBuffer:ly->gdp_S offset:0 atIndex:5];
+            [enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
+            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
+            if (tree_meta_buf) [enc setBuffer:tree_meta_buf offset:0 atIndex:8];
+            else [enc setBytes:tree_tmeta length:24 * sizeof(int) atIndex:8];
+        } else if (save_spec && T > 1) {
             [enc setComputePipelineState:c->p_gdp_rec_spec];
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
             [enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
@@ -1688,7 +2078,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
             [enc setBuffer:ly->gdp_S offset:0 atIndex:5];
             [enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
-            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * 3 * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
+            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
         } else {
             [enc setComputePipelineState:c->p_gdp_rec];
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
@@ -1728,7 +2118,19 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
 
         uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
-        if (save_spec && T > 1) {
+        if (save_spec && T > 1 && (tree_tmeta || tree_meta_buf)) {
+            [enc setComputePipelineState:c->p_gdp_conv_tree];
+            [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+            [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+            [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+            [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
+            if (tree_meta_buf) [enc setBuffer:tree_meta_buf offset:0 atIndex:8];
+            else [enc setBytes:tree_tmeta length:24 * sizeof(int) atIndex:8];
+        } else if (save_spec && T > 1) {
             [enc setComputePipelineState:c->p_gdp_conv_spec];
             [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
             [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
@@ -1737,7 +2139,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
             [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
             [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
-            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * 3 * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
+            [enc setBuffer:c->b_spec_conv offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float) atIndex:7];
         } else {
             [enc setComputePipelineState:c->p_gdp_conv];
             [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
@@ -1753,7 +2155,19 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
 
         uint32_t rcfg[4] = { T, 0, 0, 0 };
-        if (save_spec && T > 1) {
+        if (save_spec && T > 1 && (tree_tmeta || tree_meta_buf)) {
+            [enc setComputePipelineState:c->p_gdp_rec_tree];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+            [enc setBuffer:c->b_db offset:0 atIndex:2];
+            [enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+            [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+            [enc setBuffer:ly->gdp_S offset:0 atIndex:5];
+            [enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
+            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
+            if (tree_meta_buf) [enc setBuffer:tree_meta_buf offset:0 atIndex:8];
+            else [enc setBytes:tree_tmeta length:24 * sizeof(int) atIndex:8];
+        } else if (save_spec && T > 1) {
             [enc setComputePipelineState:c->p_gdp_rec_spec];
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
             [enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
@@ -1762,7 +2176,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
             [enc setBuffer:ly->gdp_S offset:0 atIndex:5];
             [enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
-            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * 3 * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
+            [enc setBuffer:c->b_spec_S offset:(size_t)ly->gdp_idx * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float) atIndex:7];
         } else {
             [enc setComputePipelineState:c->p_gdp_rec];
             [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
@@ -1774,7 +2188,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
         }
         [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_V / 4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        if (T <= 4) {
+        if (T <= 8) {
             nc_enc_moe_w1_step(c, enc, ly, T);
         } else {
             nc_enc_moe_sort_step(c, enc, T);
@@ -1789,7 +2203,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:ly->o_norm.buf offset:ly->o_norm.off atIndex:3];
         [enc setBuffer:c->b_gdp_on offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_H, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        if (T <= 4) {
+        if (T <= 8) {
             nc_enc_moe_w2_step(c, enc, ly, T);
         } else {
             nc_enc_moe_gather_step(c, enc, T);
@@ -1797,7 +2211,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
 
         nc_enc_linear(c, enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0);
-        if (T <= 4) {
+        if (T <= 8) {
             nc_enc_moe_red10_step(c, enc, ly, T);
         } else {
             nc_enc_moe_w1_step(c, enc, ly, T);
@@ -1816,13 +2230,13 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:7];
         [enc setBuffer:c->b_norm_a offset:0 atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        if (T > 4) {
+        if (T > 8) {
             nc_enc_moe_w2_step(c, enc, ly, T);
         }
         nc_barrier(c, enc);
 
         nc_enc_linear(c, enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
-        if (T <= 4) {
+        if (T <= 8) {
             nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
         } else {
             nc_enc_moe_red10_step(c, enc, ly, T);
@@ -1830,7 +2244,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
 
         nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
-        if (T > 4) nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
+        if (T > 8) nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
         nc_barrier(c, enc);
 
         nc_enc_layer_epilogue(c, enc, ly->ffn_w_logit, ly->ffn_ret_logit,
@@ -1843,7 +2257,8 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         nc_barrier(c, enc);
         nc_encode_mqa_kv(c, enc, ly, T, pos0);
         nc_barrier(c, enc);
-        nc_encode_mqa_attn_only(c, enc, ly, T, pos0);
+        if (tree_masks || tree_meta_buf) nc_encode_mqa_attn_tree_only_ex(c, enc, ly, T, pos0, T, tree_masks, tree_meta_buf, 128);
+        else nc_encode_mqa_attn_only(c, enc, ly, T, pos0);
         nc_barrier(c, enc);
         nc_enc_linear(c, enc, &ly->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, T, 0);
         nc_barrier(c, enc);
@@ -1861,8 +2276,9 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     nc_enc_router_step(c, enc, ly, T);
     nc_barrier(c, enc);
 
-    nc_encode_mqa_attn_only(c, enc, ly, T, pos0);
-    if (T <= 4) {
+    if (tree_masks || tree_meta_buf) nc_encode_mqa_attn_tree_only_ex(c, enc, ly, T, pos0, T, tree_masks, tree_meta_buf, 128);
+    else nc_encode_mqa_attn_only(c, enc, ly, T, pos0);
+    if (T <= 8) {
         nc_enc_moe_w1_step(c, enc, ly, T);
     } else {
         nc_enc_moe_sort_step(c, enc, T);
@@ -1870,7 +2286,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     nc_barrier(c, enc);
 
     nc_enc_linear(c, enc, &ly->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, T, 0);
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_moe_w2_step(c, enc, ly, T);
     } else {
         nc_enc_moe_gather_step(c, enc, T);
@@ -1889,7 +2305,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:7];
     [enc setBuffer:c->b_norm_a offset:0 atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_moe_red10_step(c, enc, ly, T);
     } else {
         nc_enc_moe_w1_step(c, enc, ly, T);
@@ -1897,7 +2313,7 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     nc_barrier(c, enc);
 
     nc_enc_linear(c, enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
     } else {
         nc_enc_moe_w2_step(c, enc, ly, T);
@@ -1905,10 +2321,10 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
     nc_barrier(c, enc);
 
     nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
-    if (T > 4) nc_enc_moe_red10_step(c, enc, ly, T);
+    if (T > 8) nc_enc_moe_red10_step(c, enc, ly, T);
     nc_barrier(c, enc);
 
-    if (T > 4) {
+    if (T > 8) {
         nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
         nc_barrier(c, enc);
     }
@@ -1917,9 +2333,16 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                           c->b_tmp_d3, c->b_tmp_d2, 1, T, next_li, final_h_mode);
 }
 
+static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li,
+                                  uint32_t T, uint32_t pos0, int save_spec,
+                                  int skip_read, int next_li, int final_h_mode)
+{
+    nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, skip_read, next_li, final_h_mode, NULL, NULL, nil);
+}
+
 static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li, uint32_t T, uint32_t pos0, int save_spec)
 {
-    nc_encode_layer_fused(c, enc, li, T, pos0, save_spec, 0, -1, 0);
+    nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, 0, -1, 0, NULL, NULL, nil);
 }
 
 static void nc_encode_gdp_rollback(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int slot)
@@ -1934,14 +2357,39 @@ static void nc_encode_gdp_rollback(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc
     for (int g = 0; g < c->n_gdp; g++) {
         nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
         [enc setBytes:scfg length:sizeof(scfg) atIndex:0];
-        [enc setBuffer:c->b_spec_S offset:((size_t)g * 3 + (size_t)slot) * s_cnt * sizeof(float) atIndex:1];
+        [enc setBuffer:c->b_spec_S offset:((size_t)g * NC_MAX_SPEC_SLOTS + (size_t)slot) * s_cnt * sizeof(float) atIndex:1];
         [enc setBuffer:ly->gdp_S offset:0 atIndex:2];
         [enc dispatchThreads:MTLSizeMake(s_cnt4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
-        [enc setBuffer:c->b_spec_conv offset:((size_t)g * 3 + (size_t)slot) * c_cnt * sizeof(float) atIndex:1];
+        [enc setBuffer:c->b_spec_conv offset:((size_t)g * NC_MAX_SPEC_SLOTS + (size_t)slot) * c_cnt * sizeof(float) atIndex:1];
         [enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
         [enc dispatchThreads:MTLSizeMake(c_cnt4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    nc_barrier(c, enc);
+}
+
+static void nc_encode_mqa_kv_compact(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                     uint32_t pos0, const int *win_path, uint32_t n_acc)
+{
+    if (n_acc <= 1u) return;
+    int contiguous = 1;
+    for (uint32_t j = 0; j < n_acc; j++) {
+        if (win_path[j] != (int)j) { contiguous = 0; break; }
+    }
+    if (contiguous) return;
+    uint32_t cfg[12];
+    memset(cfg, 0, sizeof(cfg));
+    cfg[0] = pos0;
+    cfg[1] = n_acc;
+    for (uint32_t j = 0; j < n_acc && j < NC_MAX_SPEC_T; j++) cfg[2 + j] = (uint32_t)win_path[j];
+    [enc setComputePipelineState:c->p_mqa_kv_compact_v4];
+    for (int m = 0; m < c->n_mqa; m++) {
+        nc_layer_t *ly = &c->layers[c->mqa_layers[m]];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+        [enc setBuffer:ly->k_cache offset:0 atIndex:1];
+        [enc setBuffer:ly->v_cache offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
     nc_barrier(c, enc);
 }
@@ -2024,9 +2472,99 @@ static void nc_encode_lm_head(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, uin
     nc_encode_lm_head_to(c, enc, c->b_h_final, 0, 1, c->b_argmax_out, 0, 0.0f);
 }
 
-static void nc_encode_full_model_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
-                                     uint32_t T, uint32_t pos0, int save_spec,
-                                     int compute_logits, int save_all_h, float sample_delta)
+static void nc_encode_draft_lm_head_topk(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                         id<MTLBuffer> h_buf, uint64_t h_off,
+                                         uint32_t T_lm, uint32_t k_out)
+{
+    uint32_t N_tot = NC_VOCAB;
+    if (c->draft_use_full) {
+        const nc_lin_t *lm = (c->lm_head_draft.N == NC_VOCAB) ? &c->lm_head_draft : &c->lm_head;
+        nc_enc_linear(c, enc, lm, h_buf, h_off, c->b_logits, 0, T_lm, 0);
+        N_tot = NC_VOCAB;
+    } else if (c->lm_head_draft.qmode == NC_Q_Q4S && c->b_draft_extra_qs) {
+        uint32_t nb = c->draft_vocab_base;
+        uint32_t ne = c->draft_n_extra;
+        N_tot = nb + ne;
+        uint32_t cfg[4] = { c->lm_head_draft.K, nb, T_lm, ne };
+        if (T_lm == 1u) {
+            [enc setComputePipelineState:c->p_matvec_q4s_short_4r];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:c->lm_head_draft.buf offset:c->lm_head_draft.off atIndex:1];
+            [enc setBuffer:c->lm_head_draft.buf offset:c->lm_head_draft.sc_off atIndex:2];
+            [enc setBuffer:c->b_draft_extra_qs offset:0 atIndex:3];
+            [enc setBuffer:c->b_draft_extra_sb offset:0 atIndex:4];
+            [enc setBuffer:h_buf offset:h_off atIndex:5];
+            [enc setBuffer:c->b_logits offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N_tot + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:c->p_matvec_q4s_short_multi];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:c->lm_head_draft.buf offset:c->lm_head_draft.off atIndex:1];
+            [enc setBuffer:c->lm_head_draft.buf offset:c->lm_head_draft.sc_off atIndex:2];
+            [enc setBuffer:c->b_draft_extra_qs offset:0 atIndex:3];
+            [enc setBuffer:c->b_draft_extra_sb offset:0 atIndex:4];
+            [enc setBuffer:h_buf offset:h_off atIndex:5];
+            [enc setBuffer:c->b_logits offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((N_tot + 15u) / 16u, (T_lm + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    } else if (c->lm_head.qmode == NC_Q_Q8 && (c->lm_head.K % 64 == 0)) {
+        N_tot = c->draft_vocab_base + c->draft_n_extra;
+        uint32_t cfg[4] = { c->lm_head.K, N_tot, T_lm, 0 };
+        if (T_lm == 1u) {
+            [enc setComputePipelineState:c->p_matvec_q8_idx_1r];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:c->lm_head.buf offset:c->lm_head.off atIndex:1];
+            [enc setBuffer:c->lm_head.buf offset:c->lm_head.sc_off atIndex:2];
+            [enc setBuffer:h_buf offset:h_off atIndex:3];
+            [enc setBuffer:c->b_logits offset:0 atIndex:4];
+            [enc setBuffer:c->b_draft_idx offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N_tot + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc setComputePipelineState:c->p_matvec_q8_regmma_idx];
+            [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+            [enc setBuffer:c->lm_head.buf offset:c->lm_head.off atIndex:1];
+            [enc setBuffer:c->lm_head.buf offset:c->lm_head.sc_off atIndex:2];
+            [enc setBuffer:h_buf offset:h_off atIndex:3];
+            [enc setBuffer:c->b_logits offset:0 atIndex:4];
+            [enc setBuffer:c->b_draft_idx offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N_tot + 15u) / 16u, (T_lm + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    } else {
+        nc_enc_linear(c, enc, &c->lm_head, h_buf, h_off, c->b_logits, 0, T_lm, 0);
+        N_tot = NC_VOCAB;
+    }
+    nc_barrier(c, enc);
+
+    uint32_t k_stage1 = (k_out <= 4u) ? 4u : 8u;
+    uint32_t t1cfg[4] = { N_tot, k_stage1, 0, 0 };
+    [enc setComputePipelineState:c->p_topk1];
+    [enc setBytes:t1cfg length:sizeof(t1cfg) atIndex:0];
+    [enc setBuffer:c->b_logits offset:0 atIndex:1];
+    [enc setBuffer:c->b_part_v offset:0 atIndex:2];
+    [enc setBuffer:c->b_part_i offset:0 atIndex:3];
+    [enc setBuffer:c->b_cand_v offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(256, T_lm, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    uint32_t t2cfg[4] = { k_stage1, k_out, 0, 0 };
+    [enc setComputePipelineState:c->p_topk2];
+    [enc setBytes:t2cfg length:sizeof(t2cfg) atIndex:0];
+    [enc setBuffer:c->b_part_v offset:0 atIndex:1];
+    [enc setBuffer:c->b_part_i offset:0 atIndex:2];
+    [enc setBuffer:c->b_topk_vals offset:0 atIndex:3];
+    [enc setBuffer:c->b_topk_toks offset:0 atIndex:4];
+    [enc setBuffer:c->b_argmax_out offset:0 atIndex:5];
+    [enc setBuffer:c->b_cand_v offset:0 atIndex:6];
+    [enc setBuffer:c->b_argmax_max offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(1, T_lm, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+}
+
+static void nc_encode_full_model_cpu_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                        uint32_t T, uint32_t pos0, int save_spec,
+                                        int compute_logits, int save_all_h, float sample_delta,
+                                        const int *tree_tmeta, const uint32_t *tree_masks,
+                                        id<MTLBuffer> tree_meta_buf)
 {
     int need_final_h = (compute_logits || save_all_h);
     int first = 1;
@@ -2036,7 +2574,7 @@ static void nc_encode_full_model_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> e
         first = 0;
         int nli = c->next_active[li];
         int fh = (nli < 0 && need_final_h) ? 1 : 0;
-        nc_encode_layer_fused(c, enc, li, T, pos0, save_spec, skip_read, nli, fh);
+        nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, skip_read, nli, fh, tree_tmeta, tree_masks, tree_meta_buf);
     }
     if (compute_logits) {
         if (save_all_h && save_spec) {
@@ -2048,11 +2586,255 @@ static void nc_encode_full_model_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> e
     }
 }
 
+static void nc_encode_full_model_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                     uint32_t T, uint32_t pos0, int save_spec,
+                                     int compute_logits, int save_all_h, float sample_delta)
+{
+    nc_encode_full_model_cpu_ex(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta, NULL, NULL, nil);
+}
+
+static void nc_encode_mtp_kv_last_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                      uint32_t T, uint32_t pos0,
+                                      id<MTLBuffer> h_in, uint64_t h_in_off,
+                                      id<MTLBuffer> h_out, uint64_t h_out_off,
+                                      int compute_logits, uint32_t k_out)
+{
+    nc_layer_t *ml = &c->mtp_layer;
+    uint32_t dcfg[4] = { NC_DIM, T, 0, 0 };
+    [enc setComputePipelineState:c->p_mtp_prep_batch];
+    [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+    [enc setBuffer:c->b_mtp_emb offset:0 atIndex:1];
+    [enc setBuffer:h_in offset:h_in_off atIndex:2];
+    [enc setBuffer:c->mtp_norm_e.buf offset:c->mtp_norm_e.off atIndex:3];
+    [enc setBuffer:c->mtp_norm_h.buf offset:c->mtp_norm_h.off atIndex:4];
+    [enc setBuffer:c->b_mtp_cat offset:0 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &c->mtp_linear, c->b_mtp_cat, 0, c->b_mtp_res, 0, T, 0);
+    nc_barrier(c, enc);
+
+    if (T == 1u && compute_logits) {
+        [enc setComputePipelineState:c->p_rms_norm_dual];
+        [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+        [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+        [enc setBuffer:ml->attn_norm.buf offset:ml->attn_norm.off atIndex:2];
+        [enc setBuffer:c->b_norm_a offset:0 atIndex:3];
+        [enc setBuffer:ml->sc_norm.buf offset:ml->sc_norm.off atIndex:4];
+        [enc setBuffer:c->b_norm_b offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        nc_barrier(c, enc);
+
+        nc_enc_linear(c, enc, &ml->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, 1, 0);
+        nc_enc_linear(c, enc, &ml->gate, c->b_norm_b, 0, c->b_router_logits, 0, 1, 0);
+        nc_enc_linear(c, enc, &ml->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, 1, 0);
+        nc_barrier(c, enc);
+
+        nc_encode_mqa_kv(c, enc, ml, 1, pos0);
+        nc_enc_router_step(c, enc, ml, 1);
+        nc_barrier(c, enc);
+
+        nc_encode_mqa_attn_only(c, enc, ml, 1, pos0);
+        nc_enc_moe_w1_step(c, enc, ml, 1);
+        nc_barrier(c, enc);
+
+        nc_enc_linear(c, enc, &ml->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, 1, 0);
+        nc_enc_moe_w2_step(c, enc, ml, 1);
+        nc_barrier(c, enc);
+
+        [enc setComputePipelineState:c->p_add_rms_norm];
+        [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+        [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+        [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+        [enc setBuffer:ml->ffn_norm.buf offset:ml->ffn_norm.off atIndex:3];
+        [enc setBuffer:c->b_norm_a offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        nc_enc_moe_red10_step(c, enc, ml, 1);
+        nc_barrier(c, enc);
+
+        nc_enc_linear(c, enc, &ml->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, 1, 1);
+        nc_enc_linear(c, enc, &ml->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, 1, 0);
+        nc_barrier(c, enc);
+
+        nc_enc_linear(c, enc, &ml->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, 1, 0);
+        nc_barrier(c, enc);
+
+        [enc setComputePipelineState:c->p_add2_rms_norm];
+        [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+        [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+        [enc setBuffer:c->b_tmp_d3 offset:0 atIndex:2];
+        [enc setBuffer:c->b_tmp_d2 offset:0 atIndex:3];
+        [enc setBuffer:c->mtp_norm.buf offset:c->mtp_norm.off atIndex:4];
+        [enc setBuffer:h_out offset:h_out_off atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        nc_barrier(c, enc);
+
+        nc_encode_draft_lm_head_topk(c, enc, h_out, h_out_off, 1, k_out);
+        return;
+    }
+
+    [enc setComputePipelineState:c->p_rms_norm];
+    [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+    [enc setBuffer:ml->attn_norm.buf offset:ml->attn_norm.off atIndex:2];
+    [enc setBuffer:c->b_norm_a offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &c->mtp_wkv, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
+    nc_barrier(c, enc);
+
+    uint32_t kcfg[4] = { T, pos0, 0, 0 };
+    [enc setComputePipelineState:c->p_mqa_kv_only_v4];
+    [enc setBytes:kcfg length:sizeof(kcfg) atIndex:0];
+    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+    [enc setBuffer:ml->k_cache offset:0 atIndex:2];
+    [enc setBuffer:ml->v_cache offset:0 atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    nc_barrier(c, enc);
+
+    if (!compute_logits) return;
+
+    uint64_t last_off = (uint64_t)(T - 1u) * NC_DIM * sizeof(float);
+    uint32_t last_pos = pos0 + T - 1u;
+    uint32_t dcfg1[4] = { NC_DIM, 1, 0, 0 };
+
+    [enc setComputePipelineState:c->p_rms_norm];
+    [enc setBytes:dcfg1 length:sizeof(dcfg1) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:last_off atIndex:1];
+    [enc setBuffer:ml->sc_norm.buf offset:ml->sc_norm.off atIndex:2];
+    [enc setBuffer:c->b_norm_b offset:0 atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &c->mtp_wq, c->b_norm_a, last_off, c->b_qkv_gate, 0, 1, 0);
+    nc_enc_linear(c, enc, &ml->gate, c->b_norm_b, 0, c->b_router_logits, 0, 1, 0);
+    nc_enc_linear(c, enc, &ml->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, 1, 0);
+    nc_barrier(c, enc);
+
+    nc_encode_mqa_attn_only(c, enc, ml, 1, last_pos);
+    nc_enc_router_step(c, enc, ml, 1);
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, 1, 0);
+    nc_enc_moe_w1_step(c, enc, ml, 1);
+    nc_barrier(c, enc);
+
+    [enc setComputePipelineState:c->p_add_rms_norm];
+    [enc setBytes:dcfg1 length:sizeof(dcfg1) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:last_off atIndex:1];
+    [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+    [enc setBuffer:ml->ffn_norm.buf offset:ml->ffn_norm.off atIndex:3];
+    [enc setBuffer:c->b_norm_a offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_enc_moe_w2_step(c, enc, ml, 1);
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, 1, 1);
+    nc_enc_moe_red10_step(c, enc, ml, 1);
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, 1, 0);
+    nc_enc_linear(c, enc, &ml->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, 1, 0);
+    nc_barrier(c, enc);
+
+    [enc setComputePipelineState:c->p_add2_rms_norm];
+    [enc setBytes:dcfg1 length:sizeof(dcfg1) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:last_off atIndex:1];
+    [enc setBuffer:c->b_tmp_d3 offset:0 atIndex:2];
+    [enc setBuffer:c->b_tmp_d2 offset:0 atIndex:3];
+    [enc setBuffer:c->mtp_norm.buf offset:c->mtp_norm.off atIndex:4];
+    [enc setBuffer:h_out offset:h_out_off atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_encode_draft_lm_head_topk(c, enc, h_out, h_out_off, 1, k_out);
+}
+
+static void nc_encode_mtp_tree_batch(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                     uint32_t B, uint32_t pos_prefix, uint32_t kv_off,
+                                     const uint32_t *kv_masks,
+                                     id<MTLBuffer> h_in, uint64_t h_in_off,
+                                     id<MTLBuffer> h_out, uint64_t h_out_off,
+                                     uint32_t k_out)
+{
+    nc_layer_t *ml = &c->mtp_layer;
+    uint32_t dcfg[4] = { NC_DIM, B, 0, 0 };
+    [enc setComputePipelineState:c->p_mtp_prep_batch];
+    [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+    [enc setBuffer:c->b_mtp_emb offset:0 atIndex:1];
+    [enc setBuffer:h_in offset:h_in_off atIndex:2];
+    [enc setBuffer:c->mtp_norm_e.buf offset:c->mtp_norm_e.off atIndex:3];
+    [enc setBuffer:c->mtp_norm_h.buf offset:c->mtp_norm_h.off atIndex:4];
+    [enc setBuffer:c->b_mtp_cat offset:0 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &c->mtp_linear, c->b_mtp_cat, 0, c->b_mtp_res, 0, B, 0);
+    nc_barrier(c, enc);
+
+    [enc setComputePipelineState:c->p_rms_norm_dual];
+    [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+    [enc setBuffer:ml->attn_norm.buf offset:ml->attn_norm.off atIndex:2];
+    [enc setBuffer:c->b_norm_a offset:0 atIndex:3];
+    [enc setBuffer:ml->sc_norm.buf offset:ml->sc_norm.off atIndex:4];
+    [enc setBuffer:c->b_norm_b offset:0 atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, B, 0);
+    nc_enc_linear(c, enc, &ml->gate, c->b_norm_b, 0, c->b_router_logits, 0, B, 0);
+    nc_enc_linear(c, enc, &ml->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, B, 0);
+    nc_barrier(c, enc);
+
+    nc_encode_mqa_kv(c, enc, ml, B, pos_prefix + kv_off);
+    nc_enc_router_step(c, enc, ml, B);
+    nc_barrier(c, enc);
+
+    nc_encode_mqa_attn_tree_only_ex(c, enc, ml, B, pos_prefix, kv_off + B, kv_masks, nil, 0);
+    nc_enc_moe_w1_step(c, enc, ml, B);
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, B, 0);
+    nc_enc_moe_w2_step(c, enc, ml, B);
+    nc_barrier(c, enc);
+
+    [enc setComputePipelineState:c->p_add_rms_norm];
+    [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+    [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+    [enc setBuffer:ml->ffn_norm.buf offset:ml->ffn_norm.off atIndex:3];
+    [enc setBuffer:c->b_norm_a offset:0 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_enc_moe_red10_step(c, enc, ml, B);
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, B, 1);
+    nc_enc_linear(c, enc, &ml->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, B, 0);
+    nc_barrier(c, enc);
+
+    nc_enc_linear(c, enc, &ml->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, B, 0);
+    nc_barrier(c, enc);
+
+    [enc setComputePipelineState:c->p_add2_rms_norm];
+    [enc setBytes:dcfg length:sizeof(dcfg) atIndex:0];
+    [enc setBuffer:c->b_mtp_res offset:0 atIndex:1];
+    [enc setBuffer:c->b_tmp_d3 offset:0 atIndex:2];
+    [enc setBuffer:c->b_tmp_d2 offset:0 atIndex:3];
+    [enc setBuffer:c->mtp_norm.buf offset:c->mtp_norm.off atIndex:4];
+    [enc setBuffer:h_out offset:h_out_off atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    nc_barrier(c, enc);
+
+    nc_encode_draft_lm_head_topk(c, enc, h_out, h_out_off, B, k_out);
+}
+
 static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                                     uint32_t T, uint32_t pos0,
                                     id<MTLBuffer> h_in, uint64_t h_in_off,
                                     id<MTLBuffer> h_out, uint64_t h_out_off,
-                                    int compute_logits, int copy_last_to_prev,
+                                    int compute_logits,
                                     id<MTLBuffer> argmax_dst, uint64_t argmax_off)
 {
     nc_layer_t *ml = &c->mtp_layer;
@@ -2090,7 +2872,7 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     nc_barrier(c, enc);
 
     nc_encode_mqa_attn_only(c, enc, ml, T, pos0);
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_moe_w1_step(c, enc, ml, T);
     } else {
         nc_enc_moe_sort_step(c, enc, T);
@@ -2098,7 +2880,7 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     nc_barrier(c, enc);
 
     nc_enc_linear(c, enc, &ml->wo, c->b_mqa_out, 0, c->b_tmp_d, 0, T, 0);
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_moe_w2_step(c, enc, ml, T);
     } else {
         nc_enc_moe_gather_step(c, enc, T);
@@ -2112,7 +2894,7 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     [enc setBuffer:ml->ffn_norm.buf offset:ml->ffn_norm.off atIndex:3];
     [enc setBuffer:c->b_norm_a offset:0 atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_moe_red10_step(c, enc, ml, T);
     } else {
         nc_enc_moe_w1_step(c, enc, ml, T);
@@ -2120,7 +2902,7 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     nc_barrier(c, enc);
 
     nc_enc_linear(c, enc, &ml->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
-    if (T <= 4) {
+    if (T <= 8) {
         nc_enc_linear(c, enc, &ml->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
     } else {
         nc_enc_moe_w2_step(c, enc, ml, T);
@@ -2128,10 +2910,10 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     nc_barrier(c, enc);
 
     nc_enc_linear(c, enc, &ml->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
-    if (T > 4) nc_enc_moe_red10_step(c, enc, ml, T);
+    if (T > 8) nc_enc_moe_red10_step(c, enc, ml, T);
     nc_barrier(c, enc);
 
-    if (T > 4) {
+    if (T > 8) {
         nc_enc_linear(c, enc, &ml->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
         nc_barrier(c, enc);
     }
@@ -2146,55 +2928,11 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     nc_barrier(c, enc);
 
-    if (copy_last_to_prev) {
-        uint32_t n4 = NC_DIM >> 2;
-        uint32_t ccfg[4] = { n4, 0, 0, 0 };
-        [enc setComputePipelineState:c->p_copy_buf_v4];
-        [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
-        [enc setBuffer:h_out offset:h_out_off + (size_t)(T - 1) * NC_DIM * sizeof(float) atIndex:1];
-        [enc setBuffer:c->b_mtp_h_prev offset:0 atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-
     if (compute_logits) {
         nc_encode_lm_head_custom(c, enc, &c->lm_head_draft,
                                  h_out, h_out_off + (size_t)(T - 1) * NC_DIM * sizeof(float),
                                  1, argmax_dst, argmax_off, 0.0f);
     }
-}
-
-static id<MTLCommandBuffer> nc_build_mtp_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
-                                            id<MTLBuffer> h_in, uint64_t h_in_off,
-                                            id<MTLBuffer> h_out, uint64_t h_out_off,
-                                            int compute_logits, int copy_last_to_prev,
-                                            int rollback_slot, uint32_t sent_target) NS_RETURNS_RETAINED
-{
-    id<MTLCommandBuffer> cb = nil;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-        if (rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
-        nc_encode_mtp_layer_cpu(c, enc, T, pos0, h_in, h_in_off, h_out, h_out_off,
-                                compute_logits, copy_last_to_prev, c->b_argmax_out, 0);
-        if (sent_target > 0) nc_encode_sentinel(c, enc, 0, sent_target);
-        [enc endEncoding];
-    }
-    return cb;
-}
-
-static id<MTLCommandBuffer> nc_build_model_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
-                                              int save_spec, int compute_logits, int save_all_h,
-                                              int rollback_slot, uint32_t sent_target,
-                                              float sample_delta) NS_RETURNS_RETAINED
-{
-    id<MTLCommandBuffer> cb = nil;
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-        if (rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
-        nc_encode_full_model_cpu(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta);
-        if (sent_target > 0) nc_encode_sentinel(c, enc, 0, sent_target);
-        [enc endEncoding];
-    }
-    return cb;
 }
 
 static int32_t nc_mtp_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
@@ -2203,8 +2941,12 @@ static int32_t nc_mtp_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t
 {
     nc_fill_mtp_emb_cpu(c, ids, T);
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = nc_build_mtp_cb(c, T, pos0, h_buf, h_off, c->b_mtp_h, 0,
-                                                  compute_logits, 0, gdp_rollback_slot, 0);
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        if (gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+        nc_encode_mtp_layer_cpu(c, enc, T, pos0, h_buf, h_off,
+                                c->b_mtp_h, 0, compute_logits, c->b_argmax_out, 0);
+        [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) {
@@ -2224,7 +2966,10 @@ static void nc_forward_verify_ex(nc_ctx_t *c, const int32_t *ids, uint32_t T, ui
 {
     nc_fill_embed_cpu(c, ids, T);
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = nc_build_model_cb(c, T, pos0, 1, 1, 1, -1, 0, sample_delta);
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        nc_encode_full_model_cpu(c, enc, T, pos0, 1, 1, 1, sample_delta);
+        [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) {
@@ -2242,6 +2987,227 @@ static void nc_forward_verify(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint3
                               int32_t *out_preds, double *out_gpu_sec)
 {
     nc_forward_verify_ex(c, ids, T, pos0, 0.0f, out_preds, out_gpu_sec);
+}
+
+static void nc_submit_cb_wait(nc_ctx_t *c, id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc,
+                              __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
+{
+    volatile _Atomic uint32_t *sent = (volatile _Atomic uint32_t *)c->b_sentinel.contents;
+    if (c->use_spin && prev_cb) {
+        uint32_t seq = ++c->sent_seq;
+        nc_encode_sentinel(c, enc, 0, seq);
+        [enc endEncoding];
+        [cb commit];
+        nc_spin_wait_cb(cb, &sent[0], seq);
+        nc_collect_gpu_time(*prev_cb, out_gpu_sec);
+        *prev_cb = cb;
+    } else {
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        nc_collect_gpu_time(cb, out_gpu_sec);
+    }
+}
+
+static id<MTLCommandBuffer> nc_mtp_step_root_launch(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
+                                                    id<MTLBuffer> h_buf, uint64_t h_off, int compute_logits,
+                                                    uint32_t k_out, int gdp_rollback_slot,
+                                                    int compact_mqa, const int *win_path,
+                                                    uint32_t *out_seq)
+{
+    nc_fill_mtp_emb_cpu(c, ids, T);
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+    if (gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+    if (compact_mqa && win_path) nc_encode_mqa_kv_compact(c, enc, pos0, win_path, T);
+    nc_encode_mtp_kv_last_cpu(c, enc, T, pos0, h_buf, h_off, c->b_mtp_h_tree, 0, compute_logits, k_out);
+    uint32_t seq = 0;
+    if (c->use_spin && out_seq) {
+        seq = ++c->sent_seq;
+        nc_encode_sentinel(c, enc, 0, seq);
+    }
+    [enc endEncoding];
+    [cb commit];
+    if (out_seq) *out_seq = seq;
+    return cb;
+}
+
+static void nc_mtp_step_root_wait(nc_ctx_t *c, id<MTLCommandBuffer> cb, uint32_t seq,
+                                  __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
+{
+    volatile _Atomic uint32_t *sent = (volatile _Atomic uint32_t *)c->b_sentinel.contents;
+    if (c->use_spin && prev_cb && seq != 0) {
+        nc_spin_wait_cb(cb, &sent[0], seq);
+        nc_collect_gpu_time(*prev_cb, out_gpu_sec);
+        *prev_cb = cb;
+    } else {
+        [cb waitUntilCompleted];
+        nc_collect_gpu_time(cb, out_gpu_sec);
+    }
+}
+
+static void nc_mtp_step_root(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
+                             id<MTLBuffer> h_buf, uint64_t h_off, int compute_logits,
+                             uint32_t k_out, int gdp_rollback_slot,
+                             int compact_mqa, const int *win_path,
+                             __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
+{
+    @autoreleasepool {
+        uint32_t seq = 0;
+        id<MTLCommandBuffer> cb = nc_mtp_step_root_launch(c, ids, T, pos0, h_buf, h_off, compute_logits,
+                                                          k_out, gdp_rollback_slot, compact_mqa, win_path,
+                                                          (c->use_spin && prev_cb) ? &seq : NULL);
+        nc_mtp_step_root_wait(c, cb, seq, prev_cb, out_gpu_sec);
+    }
+}
+
+static id<MTLCommandBuffer> nc_mtp_draft_batch_launch(nc_ctx_t *c, uint32_t B, uint32_t pos_prefix,
+                                                      uint32_t kv_off, uint32_t h_dst_slot,
+                                                      const int32_t *toks, const uint32_t *h_src_slots,
+                                                      const uint32_t *kv_masks, uint32_t k_out,
+                                                      uint32_t *out_seq)
+{
+    nc_fill_mtp_emb_cpu(c, toks, B);
+    const float *ht = (const float *)c->b_mtp_h_tree.contents;
+    float *hd = (float *)c->b_mtp_h.contents;
+    for (uint32_t j = 0; j < B; j++) {
+        memcpy(hd + (size_t)j * NC_DIM, ht + (size_t)h_src_slots[j] * NC_DIM, NC_DIM * sizeof(float));
+    }
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+    nc_encode_mtp_tree_batch(c, enc, B, pos_prefix, kv_off, kv_masks,
+                             c->b_mtp_h, 0,
+                             c->b_mtp_h_tree, (uint64_t)h_dst_slot * NC_DIM * sizeof(float),
+                             k_out);
+    uint32_t seq = 0;
+    if (c->use_spin && out_seq) {
+        seq = ++c->sent_seq;
+        nc_encode_sentinel(c, enc, 0, seq);
+    }
+    [enc endEncoding];
+    [cb commit];
+    if (out_seq) *out_seq = seq;
+    return cb;
+}
+
+static id<MTLCommandBuffer> nc_build_model_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
+                                              int save_spec, int compute_logits, int save_all_h,
+                                              int rollback_slot, uint32_t sent_target,
+                                              float sample_delta) NS_RETURNS_RETAINED
+{
+    id<MTLCommandBuffer> cb = nil;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        if (rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
+        nc_encode_full_model_cpu(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta);
+        if (sent_target > 0) nc_encode_sentinel(c, enc, 0, sent_target);
+        [enc endEncoding];
+    }
+    return cb;
+}
+
+static id<MTLCommandBuffer> nc_preencode_verify_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
+                                                   float sample_delta, uint32_t *out_seq)
+{
+    id<MTLCommandBuffer> cb = nil;
+    id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+    nc_encode_full_model_cpu_ex(c, enc, T, pos0, 1, 1, 1, sample_delta, NULL, NULL, c->b_tree_meta);
+    uint32_t seq = 0;
+    if (c->use_spin && out_seq) {
+        seq = ++c->ver_sent_seq;
+        nc_encode_sentinel(c, enc, 1, seq);
+    }
+    [enc endEncoding];
+    if (out_seq) *out_seq = seq;
+    return cb;
+}
+
+static void nc_mtp_finalize_state(nc_ctx_t *c, uint32_t pos0, int T_prev, int is_tree,
+                                  const int *win_path, const int32_t *v_ids_win, uint32_t m_acc,
+                                  __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
+{
+    int win_node = win_path[m_acc - 1u];
+    int rb_slot = (win_node < T_prev - 1) ? win_node : -1;
+    int need_cmp = 0;
+    if (is_tree && m_acc > 1u) {
+        for (uint32_t j = 0; j < m_acc; j++) {
+            if (win_path[j] != (int)j) { need_cmp = 1; break; }
+        }
+    }
+    int need_mtp = (m_acc > 1u);
+    if (rb_slot < 0 && !need_cmp && !need_mtp) return;
+    if (need_mtp) {
+        nc_fill_mtp_emb_cpu(c, v_ids_win + 1, m_acc - 1u);
+        const float *hf = (const float *)c->b_h_final.contents;
+        float *hd = (float *)c->b_mtp_h.contents;
+        for (uint32_t j = 0; j < m_acc - 1u; j++) {
+            memcpy(hd + (size_t)j * NC_DIM, hf + (size_t)win_path[j] * NC_DIM, NC_DIM * sizeof(float));
+        }
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        if (rb_slot >= 0) nc_encode_gdp_rollback(c, enc, rb_slot);
+        if (need_cmp) nc_encode_mqa_kv_compact(c, enc, pos0, win_path, m_acc);
+        if (need_mtp) {
+            nc_encode_mtp_kv_last_cpu(c, enc, m_acc - 1u, pos0, c->b_mtp_h, 0, c->b_mtp_h_tree, 0, 0, 1u);
+        }
+        nc_submit_cb_wait(c, cb, enc, prev_cb, out_gpu_sec);
+    }
+}
+
+static void nc_forward_verify_tree(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
+                                   int is_tree, const int *tmeta, const uint32_t *tree_masks,
+                                   float sample_delta, int32_t *out_preds,
+                                   __strong id<MTLCommandBuffer> *pre_cbs, const uint32_t *pre_seqs,
+                                   __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
+{
+    nc_fill_embed_cpu(c, ids, T);
+    if (c->b_tree_meta) {
+        memcpy(c->b_tree_meta.contents, tmeta, 24 * sizeof(int));
+        memcpy((uint8_t *)c->b_tree_meta.contents + 128, tree_masks, (size_t)T * sizeof(uint32_t));
+    }
+    id<MTLCommandBuffer> hit_cb = (pre_cbs && T <= NC_MAX_SPEC_T) ? pre_cbs[T] : nil;
+    uint32_t hit_seq = (hit_cb && pre_seqs) ? pre_seqs[T] : 0;
+    if (pre_cbs) {
+        for (int i = 0; i <= NC_MAX_SPEC_T; i++) pre_cbs[i] = nil;
+    }
+    volatile _Atomic uint32_t *sent = (volatile _Atomic uint32_t *)c->b_sentinel.contents;
+    if (hit_cb) {
+        [hit_cb commit];
+        if (c->use_spin && prev_cb && hit_seq != 0) {
+            nc_spin_wait_cb(hit_cb, &sent[1], hit_seq);
+            nc_collect_gpu_time(*prev_cb, out_gpu_sec);
+            *prev_cb = hit_cb;
+        } else {
+            [hit_cb waitUntilCompleted];
+            nc_collect_gpu_time(hit_cb, out_gpu_sec);
+        }
+    } else {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = nil;
+            id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+            nc_encode_full_model_cpu_ex(c, enc, T, pos0, 1, 1, 1, sample_delta,
+                                        is_tree ? tmeta : NULL,
+                                        is_tree ? tree_masks : NULL,
+                                        nil);
+            if (c->use_spin && prev_cb) {
+                uint32_t seq = ++c->ver_sent_seq;
+                nc_encode_sentinel(c, enc, 1, seq);
+                [enc endEncoding];
+                [cb commit];
+                nc_spin_wait_cb(cb, &sent[1], seq);
+                nc_collect_gpu_time(*prev_cb, out_gpu_sec);
+                *prev_cb = cb;
+            } else {
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                nc_collect_gpu_time(cb, out_gpu_sec);
+            }
+        }
+    }
+    memcpy(out_preds, c->b_argmax_out.contents, (size_t)T * sizeof(int32_t));
 }
 
 static int32_t nc_run_lm_head_only(nc_ctx_t *c, double *out_gpu_sec)
@@ -2686,6 +3652,12 @@ static void nc_destroy(nc_ctx_t *c)
         }
         c->residency_set = nil;
     }
+    free(c->draft_base_ids);
+    free(c->vocab_to_draft_rank);
+    free(c->draft_extra_gen);
+    c->draft_base_ids = NULL;
+    c->vocab_to_draft_rank = NULL;
+    c->draft_extra_gen = NULL;
     tekken_free(&c->tk);
     st_model_close(&c->st);
 }
@@ -2962,6 +3934,731 @@ static int32_t nc_spec_accept_or_sample(const nc_dist_t *d, int32_t draft_id,
     return d->ids[0];
 }
 
+static void nc_build_draft_q(const float *vals, const int32_t *ids, int k_in,
+                             float temp, float top_p, nc_dist_t *d)
+{
+    int K = k_in < NC_TOP_CAP ? k_in : NC_TOP_CAP;
+    if (K < 1) {
+        d->ids[0] = 0;
+        d->probs[0] = 1.0f;
+        d->n = 1;
+        return;
+    }
+    float inv_t = 1.0f / (temp > 1e-5f ? temp : 1e-5f);
+    float max_v = vals[0];
+    float sum = 0.0f;
+    for (int k = 0; k < K; k++) {
+        float p = expf((vals[k] - max_v) * inv_t);
+        d->ids[k] = ids[k];
+        d->probs[k] = p;
+        sum += p;
+    }
+    if (sum <= 0.0f) {
+        d->ids[0] = ids[0];
+        d->probs[0] = 1.0f;
+        d->n = 1;
+        return;
+    }
+    float inv_s = 1.0f / sum;
+    for (int k = 0; k < K; k++) d->probs[k] *= inv_s;
+
+    int keep = K;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float acc = 0.0f;
+        keep = 0;
+        for (int k = 0; k < K; k++) {
+            acc += d->probs[k];
+            keep = k + 1;
+            if (acc >= top_p) break;
+        }
+        if (keep < 1) keep = 1;
+        float rsum = 0.0f;
+        for (int k = 0; k < keep; k++) rsum += d->probs[k];
+        if (rsum > 0.0f) {
+            float ir = 1.0f / rsum;
+            for (int k = 0; k < keep; k++) d->probs[k] *= ir;
+        }
+    }
+    d->n = keep;
+}
+
+static float nc_dist_prob(const nc_dist_t *d, int32_t tok_id)
+{
+    for (int k = 0; k < d->n; k++) {
+        if (d->ids[k] == tok_id) return d->probs[k];
+    }
+    return 0.0f;
+}
+
+static void nc_dist_residual(nc_dist_t *p, const nc_dist_t *q)
+{
+    float tmp[NC_TOP_CAP];
+    float sum = 0.0f;
+    for (int i = 0; i < p->n; i++) {
+        float qi = nc_dist_prob(q, p->ids[i]);
+        float diff = p->probs[i] - qi;
+        if (diff < 0.0f) diff = 0.0f;
+        tmp[i] = diff;
+        sum += diff;
+    }
+    if (sum > 1e-12f) {
+        float inv = 1.0f / sum;
+        for (int i = 0; i < p->n; i++) p->probs[i] = tmp[i] * inv;
+    }
+}
+
+static void nc_dist_remove_and_renorm(nc_dist_t *q, int32_t tok_id)
+{
+    float sum = 0.0f;
+    for (int i = 0; i < q->n; i++) {
+        if (q->ids[i] == tok_id) q->probs[i] = 0.0f;
+        sum += q->probs[i];
+    }
+    if (sum > 1e-12f) {
+        float inv = 1.0f / sum;
+        for (int i = 0; i < q->n; i++) q->probs[i] *= inv;
+    } else {
+        q->n = 0;
+    }
+}
+
+static int nc_dist_draw_wor(const nc_dist_t *q, int max_draws, uint64_t *rng,
+                            int32_t *out_ids, float *out_probs)
+{
+    if (q->n <= 0 || max_draws <= 0) return 0;
+    nc_dist_t rem = *q;
+    int cnt = 0;
+    for (int d = 0; d < max_draws && rem.n > 0; d++) {
+        float u = nc_rng_f32(rng);
+        float acc = 0.0f;
+        int pick = -1;
+        for (int k = 0; k < rem.n; k++) {
+            if (rem.probs[k] <= 0.0f) continue;
+            acc += rem.probs[k];
+            pick = k;
+            if (u < acc) break;
+        }
+        if (pick < 0 || rem.probs[pick] <= 0.0f) break;
+        int32_t tid = rem.ids[pick];
+        out_ids[cnt] = tid;
+        out_probs[cnt] = nc_dist_prob(q, tid);
+        cnt++;
+        nc_dist_remove_and_renorm(&rem, tid);
+    }
+    return cnt;
+}
+
+typedef struct {
+    int T;
+    int is_tree;
+    int max_depth;
+    int rounds_used;
+    int32_t v_ids[NC_MAX_SPEC_T];
+    int v_parent[NC_MAX_SPEC_T];
+    uint32_t v_tree_mask[NC_MAX_SPEC_T];
+    int tmeta[24];
+    int v_ch_cnt[NC_MAX_SPEC_T];
+    int v_ch[NC_MAX_SPEC_T][4];
+    int has_q[NC_MAX_SPEC_T];
+    nc_dist_t node_q[NC_MAX_SPEC_T];
+} nc_tree_plan_t;
+
+typedef struct {
+    int32_t tok;
+    int parent;
+    int prev_sib;
+    int depth;
+    float step_prob;
+    float cum_prob;
+    int expanded;
+    int h_slot;
+    int kv_slot;
+    uint32_t kv_anc_mask;
+    int q_idx;
+} nc_pool_node_t;
+
+static void nc_tree_build_tmeta(int T, const int *parent, int *tmeta)
+{
+    for (int i = 0; i < 8; i++) {
+        tmeta[i] = (i < T) ? parent[i] : -1;
+        tmeta[8 + i] = -1;
+        tmeta[16 + i] = -1;
+    }
+    int n_bp = 0;
+    for (int t = 1; t < T; t++) {
+        int p = parent[t];
+        if (p >= 0 && p != t - 1) {
+            int slot = tmeta[8 + p];
+            if (slot < 0 && n_bp < 4) {
+                slot = n_bp++;
+                tmeta[8 + p] = slot;
+            }
+            tmeta[16 + t] = slot;
+        }
+    }
+}
+
+static void nc_tree_dfs_emit(const nc_pool_node_t *pool, int pool_n, const int *sel,
+                             const nc_dist_t *exp_q, int u, int v_par, int depth,
+                             nc_tree_plan_t *out)
+{
+    int vt = out->T++;
+    out->v_ids[vt] = pool[u].tok;
+    out->v_parent[vt] = v_par;
+    out->v_tree_mask[vt] = (v_par < 0) ? 1u : (out->v_tree_mask[v_par] | (1u << (uint32_t)vt));
+    if (depth > out->max_depth) out->max_depth = depth;
+    if (v_par >= 0) {
+        if (v_par != vt - 1) out->is_tree = 1;
+        int cc = out->v_ch_cnt[v_par];
+        if (cc < 4) out->v_ch[v_par][cc] = vt;
+        out->v_ch_cnt[v_par] = cc + 1;
+    }
+    if (pool[u].q_idx >= 0) {
+        out->has_q[vt] = 1;
+        out->node_q[vt] = exp_q[pool[u].q_idx];
+    }
+    for (int c = 1; c < pool_n; c++) {
+        if (sel[c] && pool[c].parent == u) {
+            nc_tree_dfs_emit(pool, pool_n, sel, exp_q, c, vt, depth + 1, out);
+        }
+    }
+}
+
+static void nc_spec_extract_children(const nc_ctx_t *c, int tok_slot, uint32_t k_out,
+                                     int max_w, int do_sample, float temp, float top_p,
+                                     uint64_t *rng, nc_dist_t *out_q,
+                                     int32_t *ch_ids, float *ch_probs, int *out_n)
+{
+    const float *tv = (const float *)c->b_topk_vals.contents + (size_t)tok_slot * k_out;
+    const int32_t *ti = (const int32_t *)c->b_topk_toks.contents + (size_t)tok_slot * k_out;
+    int32_t mapped[NC_DRAFT_TOPK_SAMPLE];
+    uint32_t K = k_out < NC_DRAFT_TOPK_SAMPLE ? k_out : NC_DRAFT_TOPK_SAMPLE;
+    for (uint32_t k = 0; k < K; k++) mapped[k] = nc_draft_map_id(c, ti[k]);
+
+    if (!do_sample) {
+        float mv = tv[0];
+        float z_full = ((const float *)c->b_argmax_max.contents)[tok_slot];
+        float probs[NC_DRAFT_TOPK_SAMPLE];
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < K; k++) {
+            float p = expf(tv[k] - mv);
+            probs[k] = p;
+            sum += p;
+        }
+        float denom = (z_full > sum) ? z_full : sum;
+        float inv_s = denom > 0.0f ? (1.0f / denom) : 0.0f;
+        int n = (int)K < max_w ? (int)K : max_w;
+        for (int k = 0; k < n; k++) {
+            ch_ids[k] = mapped[k];
+            ch_probs[k] = probs[k] * inv_s;
+        }
+        *out_n = n;
+    } else {
+        nc_build_draft_q(tv, mapped, (int)K, temp, top_p, out_q);
+        *out_n = nc_dist_draw_wor(out_q, max_w, rng, ch_ids, ch_probs);
+    }
+}
+
+static void nc_spec_build_tree(nc_ctx_t *c, nc_radix_cache_t *radix,
+                               uint32_t pos, int32_t cur_tok,
+                               int max_depth_rem, int max_t_rem, int hint_t,
+                               int do_sample, float temp, float top_p, float sample_delta, uint64_t *rng,
+                               __strong id<MTLCommandBuffer> *pre_cbs, uint32_t *pre_seqs,
+                               __strong id<MTLCommandBuffer> *prev_mtp_cb, double *gpu_mtp,
+                               nc_tree_plan_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    for (int i = 0; i < NC_MAX_SPEC_T; i++) out->v_parent[i] = -1;
+
+    uint32_t k_out = do_sample ? NC_DRAFT_TOPK_SAMPLE : NC_DRAFT_TOPK_GREEDY;
+    int T_lim = c->tree_max_t;
+    if (T_lim > max_t_rem) T_lim = max_t_rem;
+    if (T_lim > NC_MAX_SPEC_T) T_lim = NC_MAX_SPEC_T;
+    int D_lim = c->tree_max_depth;
+    if (D_lim > max_depth_rem) D_lim = max_depth_rem;
+    if (D_lim > T_lim - 1) D_lim = T_lim - 1;
+
+    nc_spec_mode_t mode = c->spec_mode;
+    static const int st_t6[6] = { -1, 0, 0, 1, 2, 3 };
+    static const int st_t7[7] = { -1, 0, 0, 1, 1, 2, 3 };
+    static const int st_t8[8] = { -1, 0, 0, 1, 1, 2, 3, 5 };
+    static const int st_t8d4[8] = { -1, 0, 0, 1, 1, 2, 3, 6 };
+    const int *st_par = NULL;
+    int st_n = 0, st_md = 0;
+    if (mode == NC_SPEC_TREE6) { st_par = st_t6; st_n = 6; st_md = 3; }
+    else if (mode == NC_SPEC_TREE7) { st_par = st_t7; st_n = 7; st_md = 3; }
+    else if (mode == NC_SPEC_TREE8) { st_par = st_t8; st_n = 8; st_md = 3; }
+    else if (mode == NC_SPEC_TREE8D4) { st_par = st_t8d4; st_n = 8; st_md = 4; }
+    if (st_par && (st_n > max_t_rem || st_md > max_depth_rem)) mode = NC_SPEC_CHAIN;
+
+    nc_pool_node_t pool[NC_DRAFT_POOL_CAP];
+    nc_dist_t exp_q[18];
+    int n_exp_q = 0;
+    memset(pool, 0, sizeof(pool));
+    pool[0].tok = cur_tok;
+    pool[0].parent = -1;
+    pool[0].prev_sib = -1;
+    pool[0].depth = 0;
+    pool[0].step_prob = 1.0f;
+    pool[0].cum_prob = 1.0f;
+    pool[0].expanded = 1;
+    pool[0].h_slot = 0;
+    pool[0].kv_slot = -1;
+    pool[0].kv_anc_mask = 0u;
+    pool[0].q_idx = -1;
+    int pool_n = 1;
+
+    if (mode == NC_SPEC_CHAIN) {
+        int cur_d = c->n_draft;
+        if (cur_d > max_depth_rem) cur_d = max_depth_rem;
+        if (cur_d > max_t_rem - 1) cur_d = max_t_rem - 1;
+        if (cur_d < 1) cur_d = 1;
+        int32_t c_id[2];
+        float c_pr[2];
+        int cn = 0;
+        int qid = do_sample ? n_exp_q++ : -1;
+        nc_spec_extract_children(c, 0, k_out, 1, do_sample, temp, top_p, rng,
+                                 qid >= 0 ? &exp_q[qid] : NULL, c_id, c_pr, &cn);
+        pool[0].q_idx = qid;
+        if (cn >= 1) {
+            pool[1].tok = c_id[0];
+            pool[1].parent = 0;
+            pool[1].prev_sib = -1;
+            pool[1].depth = 1;
+            pool[1].step_prob = c_pr[0];
+            pool[1].cum_prob = c_pr[0];
+            pool[1].q_idx = -1;
+            pool_n = 2;
+        }
+        int kv_used = 0;
+        int h_used = 1;
+        for (int d = 1; d < cur_d && pool_n < NC_DRAFT_POOL_CAP; d++) {
+            int u = pool_n - 1;
+            if (pool[u].tok == c->tk.eos_id) break;
+            pool[u].expanded = 1;
+            pool[u].kv_slot = kv_used;
+            pool[u].h_slot = h_used;
+            pool[u].kv_anc_mask = pool[pool[u].parent].kv_anc_mask | (1u << (uint32_t)kv_used);
+            if (radix) nc_radix_mark_dirty_mtp(radix, pos + (uint32_t)kv_used, 1);
+            int32_t rtok = pool[u].tok;
+            uint32_t hsrc = (uint32_t)pool[pool[u].parent].h_slot;
+            uint32_t kmsk = pool[u].kv_anc_mask;
+            uint32_t rseq = 0;
+            id<MTLCommandBuffer> rcb = nc_mtp_draft_batch_launch(
+                c, 1, pos, (uint32_t)kv_used, (uint32_t)h_used,
+                &rtok, &hsrc, &kmsk, k_out, (c->use_spin && prev_mtp_cb) ? &rseq : NULL);
+            if (d == 1 && c->use_preencode && pre_cbs && pre_seqs && cur_d + 1 <= NC_MAX_SPEC_T && !pre_cbs[cur_d + 1]) {
+                pre_cbs[cur_d + 1] = nc_preencode_verify_cb(c, (uint32_t)(cur_d + 1), pos, sample_delta, &pre_seqs[cur_d + 1]);
+            }
+            nc_mtp_step_root_wait(c, rcb, rseq, prev_mtp_cb, gpu_mtp);
+            kv_used++;
+            h_used++;
+            out->rounds_used++;
+            int qid2 = do_sample ? n_exp_q++ : -1;
+            nc_spec_extract_children(c, 0, k_out, 1, do_sample, temp, top_p, rng,
+                                     qid2 >= 0 ? &exp_q[qid2] : NULL, c_id, c_pr, &cn);
+            pool[u].q_idx = qid2;
+            if (cn < 1) break;
+            int ni = pool_n++;
+            pool[ni].tok = c_id[0];
+            pool[ni].parent = u;
+            pool[ni].prev_sib = -1;
+            pool[ni].depth = d + 1;
+            pool[ni].step_prob = c_pr[0];
+            pool[ni].cum_prob = pool[u].cum_prob * c_pr[0];
+            pool[ni].q_idx = -1;
+        }
+        int sel[NC_DRAFT_POOL_CAP];
+        memset(sel, 0, sizeof(sel));
+        for (int i = 0; i < pool_n; i++) sel[i] = 1;
+        nc_tree_dfs_emit(pool, pool_n, sel, exp_q, 0, -1, 0, out);
+        nc_tree_build_tmeta(out->T, out->v_parent, out->tmeta);
+        return;
+    }
+
+    if (st_par) {
+        int ch_cnt[NC_MAX_SPEC_T];
+        int ch_list[NC_MAX_SPEC_T][2];
+        int ndepth[NC_MAX_SPEC_T];
+        memset(ch_cnt, 0, sizeof(ch_cnt));
+        memset(ndepth, 0, sizeof(ndepth));
+        for (int t = 1; t < st_n; t++) {
+            int p = st_par[t];
+            ndepth[t] = ndepth[p] + 1;
+            ch_list[p][ch_cnt[p]++] = t;
+        }
+        int node_to_pool[NC_MAX_SPEC_T];
+        for (int i = 0; i < NC_MAX_SPEC_T; i++) node_to_pool[i] = -1;
+        node_to_pool[0] = 0;
+        int32_t c_id[4];
+        float c_pr[4];
+        int cn = 0;
+        int qid0 = do_sample ? n_exp_q++ : -1;
+        nc_spec_extract_children(c, 0, k_out, ch_cnt[0], do_sample, temp, top_p, rng,
+                                 qid0 >= 0 ? &exp_q[qid0] : NULL, c_id, c_pr, &cn);
+        pool[0].q_idx = qid0;
+        int prev_s = -1;
+        for (int ci = 0; ci < cn; ci++) {
+            int ni = pool_n++;
+            int st_idx = ch_list[0][ci];
+            node_to_pool[st_idx] = ni;
+            pool[ni].tok = c_id[ci];
+            pool[ni].parent = 0;
+            pool[ni].prev_sib = prev_s;
+            pool[ni].depth = 1;
+            pool[ni].step_prob = c_pr[ci];
+            pool[ni].cum_prob = c_pr[ci];
+            pool[ni].q_idx = -1;
+            prev_s = ni;
+        }
+        int kv_used = 0;
+        int h_used = 1;
+        int max_kv = max_t_rem < 16 ? max_t_rem : 16;
+        for (int d = 1; d < st_md; d++) {
+            int batch_st[4], batch_u[4];
+            int32_t r_toks[4];
+            uint32_t r_hsrc[4], r_kmsk[4];
+            int B = 0;
+            for (int t = 1; t < st_n && B < 4 && kv_used + B < max_kv; t++) {
+                if (ndepth[t] == d && ch_cnt[t] > 0 && node_to_pool[t] >= 0) {
+                    int u = node_to_pool[t];
+                    if (pool[u].tok == c->tk.eos_id) continue;
+                    pool[u].expanded = 1;
+                    pool[u].kv_slot = kv_used + B;
+                    pool[u].h_slot = h_used + B;
+                    pool[u].kv_anc_mask = pool[pool[u].parent].kv_anc_mask | (1u << (uint32_t)pool[u].kv_slot);
+                    batch_st[B] = t;
+                    batch_u[B] = u;
+                    r_toks[B] = pool[u].tok;
+                    r_hsrc[B] = (uint32_t)pool[pool[u].parent].h_slot;
+                    r_kmsk[B] = pool[u].kv_anc_mask;
+                    B++;
+                }
+            }
+            if (B == 0) break;
+            if (radix) nc_radix_mark_dirty_mtp(radix, pos + (uint32_t)kv_used, (uint32_t)B);
+            uint32_t rseq = 0;
+            id<MTLCommandBuffer> rcb = nc_mtp_draft_batch_launch(
+                c, (uint32_t)B, pos, (uint32_t)kv_used, (uint32_t)h_used,
+                r_toks, r_hsrc, r_kmsk, k_out, (c->use_spin && prev_mtp_cb) ? &rseq : NULL);
+            if (d == 1 && c->use_preencode && pre_cbs && pre_seqs && st_n <= NC_MAX_SPEC_T && !pre_cbs[st_n]) {
+                pre_cbs[st_n] = nc_preencode_verify_cb(c, (uint32_t)st_n, pos, sample_delta, &pre_seqs[st_n]);
+            }
+            nc_mtp_step_root_wait(c, rcb, rseq, prev_mtp_cb, gpu_mtp);
+            kv_used += B;
+            h_used += B;
+            out->rounds_used++;
+            for (int j = 0; j < B; j++) {
+                int t = batch_st[j];
+                int u = batch_u[j];
+                int qid = (do_sample && n_exp_q < 18) ? n_exp_q++ : -1;
+                nc_spec_extract_children(c, j, k_out, ch_cnt[t], do_sample, temp, top_p, rng,
+                                         qid >= 0 ? &exp_q[qid] : NULL, c_id, c_pr, &cn);
+                pool[u].q_idx = qid;
+                int ps = -1;
+                for (int ci = 0; ci < cn && pool_n < NC_DRAFT_POOL_CAP; ci++) {
+                    int ni = pool_n++;
+                    node_to_pool[ch_list[t][ci]] = ni;
+                    pool[ni].tok = c_id[ci];
+                    pool[ni].parent = u;
+                    pool[ni].prev_sib = ps;
+                    pool[ni].depth = d + 1;
+                    pool[ni].step_prob = c_pr[ci];
+                    pool[ni].cum_prob = pool[u].cum_prob * c_pr[ci];
+                    pool[ni].q_idx = -1;
+                    ps = ni;
+                }
+            }
+        }
+        int sel[NC_DRAFT_POOL_CAP];
+        memset(sel, 0, sizeof(sel));
+        for (int i = 0; i < pool_n; i++) sel[i] = 1;
+        nc_tree_dfs_emit(pool, pool_n, sel, exp_q, 0, -1, 0, out);
+        nc_tree_build_tmeta(out->T, out->v_parent, out->tmeta);
+        return;
+    }
+
+    int32_t c_id[4];
+    float c_pr[4];
+    int cn = 0;
+    int w0 = do_sample ? 3 : 4;
+    if (w0 > T_lim - 1) w0 = T_lim - 1;
+    if (w0 < 1) w0 = 1;
+    int qid0 = do_sample ? n_exp_q++ : -1;
+    nc_spec_extract_children(c, 0, k_out, w0, do_sample, temp, top_p, rng,
+                             qid0 >= 0 ? &exp_q[qid0] : NULL, c_id, c_pr, &cn);
+    pool[0].q_idx = qid0;
+    int prev_s = -1;
+    float prev_eff = 1.0f;
+    for (int ci = 0; ci < cn && pool_n < NC_DRAFT_POOL_CAP; ci++) {
+        int ni = pool_n++;
+        float eff = do_sample ? ((ci == 0) ? sqrtf(c_pr[0]) : (0.30f * c_pr[ci])) : c_pr[ci];
+        if (do_sample && ci > 0 && eff > prev_eff * 0.9999f) eff = prev_eff * 0.9999f;
+        prev_eff = eff;
+        pool[ni].tok = c_id[ci];
+        pool[ni].parent = 0;
+        pool[ni].prev_sib = prev_s;
+        pool[ni].depth = 1;
+        pool[ni].step_prob = c_pr[ci];
+        pool[ni].cum_prob = eff;
+        pool[ni].q_idx = -1;
+        prev_s = ni;
+    }
+
+    int kv_used = 0;
+    int h_used = 1;
+    int max_kv = max_t_rem < 16 ? max_t_rem : 16;
+    int max_rounds = D_lim - 1;
+    if (max_rounds > 6) max_rounds = 6;
+    for (int r = 0; r < max_rounds && kv_used < max_kv && h_used < NC_DRAFT_TREE_H_CAP; r++) {
+        int ord_r[NC_DRAFT_POOL_CAP];
+        int n_or = pool_n - 1;
+        for (int i = 0; i < n_or; i++) ord_r[i] = i + 1;
+        for (int a = 1; a < n_or; a++) {
+            int ku = ord_r[a];
+            float kp = pool[ku].cum_prob;
+            int kd = pool[ku].depth;
+            int b = a;
+            while (b > 0) {
+                int pu = ord_r[b - 1];
+                if (pool[pu].cum_prob > kp) break;
+                if (pool[pu].cum_prob == kp && pool[pu].depth <= kd) break;
+                ord_r[b] = pu;
+                b--;
+            }
+            ord_r[b] = ku;
+        }
+        float p_cut = (n_or >= T_lim - 1) ? pool[ord_r[T_lim - 2]].cum_prob : 0.0f;
+        float cur_rate = 0.0f;
+        if (c->tree_c_tok > 0.0f) {
+            int tmp_sel[NC_DRAFT_POOL_CAP];
+            memset(tmp_sel, 0, sizeof(tmp_sel));
+            tmp_sel[0] = 1;
+            int sc = 1;
+            float e_acc = 1.0f;
+            float best_r = 1.0f / (c->tree_c_base + c->tree_c_rnd * (float)r + c->tree_c_tok);
+            if (pool_n > 1) {
+                tmp_sel[1] = 1;
+                sc = 2;
+                e_acc += pool[1].cum_prob;
+                float rt = e_acc / (c->tree_c_base + c->tree_c_rnd * (float)r + c->tree_c_tok * 2.0f);
+                if (rt > best_r) best_r = rt;
+            }
+            for (int i = 0; i < n_or && sc < T_lim; i++) {
+                int u = ord_r[i];
+                if (tmp_sel[u]) continue;
+                if (pool[u].cum_prob < c->tree_p_verify) break;
+                if (!tmp_sel[pool[u].parent]) continue;
+                if (do_sample && pool[u].prev_sib >= 0 && !tmp_sel[pool[u].prev_sib]) continue;
+                tmp_sel[u] = 1;
+                sc++;
+                e_acc += pool[u].cum_prob;
+                float rt = e_acc / (c->tree_c_base + c->tree_c_rnd * (float)r + c->tree_c_tok * (float)sc);
+                if (rt > best_r) best_r = rt;
+            }
+            cur_rate = best_r;
+        }
+
+        int qual[NC_DRAFT_POOL_CAP];
+        int n_qual = 0;
+        for (int u = 1; u < pool_n; u++) {
+            if (pool[u].expanded) continue;
+            if (pool[u].depth >= D_lim) continue;
+            if (pool[u].tok == c->tk.eos_id) continue;
+            if (pool[u].cum_prob < c->tree_p_expand) continue;
+            if (pool[u].cum_prob < p_cut) continue;
+            qual[n_qual++] = u;
+        }
+        if (n_qual == 0) break;
+
+        for (int a = 1; a < n_qual; a++) {
+            int ku = qual[a];
+            float kp = pool[ku].cum_prob;
+            int b = a;
+            while (b > 0 && pool[qual[b - 1]].cum_prob < kp) { qual[b] = qual[b - 1]; b--; }
+            qual[b] = ku;
+        }
+
+        if (c->tree_c_rnd > 0.0f && cur_rate > 0.0f) {
+            float max_child_p = pool[qual[0]].cum_prob * c->tree_decay;
+            if (max_child_p < cur_rate * (c->tree_c_rnd + c->tree_c_tok * 0.5f)) break;
+        }
+
+        int B = n_qual < c->tree_width ? n_qual : c->tree_width;
+        if (B > 4) B = 4;
+        if (kv_used + B > max_kv) B = max_kv - kv_used;
+        if (h_used + B > NC_DRAFT_TREE_H_CAP) B = NC_DRAFT_TREE_H_CAP - h_used;
+        if (do_sample && n_exp_q + B > 18) B = 18 - n_exp_q;
+        if (B <= 0) break;
+
+        int32_t r_toks[4];
+        uint32_t r_hsrc[4], r_kmsk[4];
+        for (int j = 0; j < B; j++) {
+            int u = qual[j];
+            pool[u].expanded = 1;
+            pool[u].kv_slot = kv_used + j;
+            pool[u].h_slot = h_used + j;
+            pool[u].kv_anc_mask = pool[pool[u].parent].kv_anc_mask | (1u << (uint32_t)pool[u].kv_slot);
+            r_toks[j] = pool[u].tok;
+            r_hsrc[j] = (uint32_t)pool[pool[u].parent].h_slot;
+            r_kmsk[j] = pool[u].kv_anc_mask;
+        }
+        if (radix) nc_radix_mark_dirty_mtp(radix, pos + (uint32_t)kv_used, (uint32_t)B);
+        uint32_t rseq = 0;
+        id<MTLCommandBuffer> rcb = nc_mtp_draft_batch_launch(
+            c, (uint32_t)B, pos, (uint32_t)kv_used, (uint32_t)h_used,
+            r_toks, r_hsrc, r_kmsk, k_out, (c->use_spin && prev_mtp_cb) ? &rseq : NULL);
+        if (c->use_preencode && pre_cbs && pre_seqs && r == 0 && pos >= 64u) {
+            int t_cand = (hint_t >= 2 && hint_t <= T_lim) ? hint_t : T_lim;
+            if (t_cand >= 2 && t_cand <= NC_MAX_SPEC_T && !pre_cbs[t_cand]) {
+                pre_cbs[t_cand] = nc_preencode_verify_cb(c, (uint32_t)t_cand, pos, sample_delta, &pre_seqs[t_cand]);
+            }
+        }
+        nc_mtp_step_root_wait(c, rcb, rseq, prev_mtp_cb, gpu_mtp);
+        kv_used += B;
+        h_used += B;
+        out->rounds_used++;
+
+        for (int j = 0; j < B; j++) {
+            int u = qual[j];
+            int qid = (do_sample && n_exp_q < 18) ? n_exp_q++ : -1;
+            int wc = 2;
+            nc_spec_extract_children(c, j, k_out, wc, do_sample, temp, top_p, rng,
+                                     qid >= 0 ? &exp_q[qid] : NULL, c_id, c_pr, &cn);
+            pool[u].q_idx = qid;
+            int ps = -1;
+            float pe = pool[u].cum_prob;
+            for (int ci = 0; ci < cn && pool_n < NC_DRAFT_POOL_CAP; ci++) {
+                int ni = pool_n++;
+                float step_p = do_sample ? ((ci == 0) ? sqrtf(c_pr[0]) : (0.30f * c_pr[ci])) : c_pr[ci];
+                float eff = pool[u].cum_prob * step_p * c->tree_decay;
+                if (eff > pool[u].cum_prob * 0.9999f) eff = pool[u].cum_prob * 0.9999f;
+                if (do_sample && ci > 0 && eff > pe * 0.9999f) eff = pe * 0.9999f;
+                pe = eff;
+                pool[ni].tok = c_id[ci];
+                pool[ni].parent = u;
+                pool[ni].prev_sib = ps;
+                pool[ni].depth = pool[u].depth + 1;
+                pool[ni].step_prob = c_pr[ci];
+                pool[ni].cum_prob = eff;
+                pool[ni].q_idx = -1;
+                ps = ni;
+            }
+        }
+    }
+
+    int order[NC_DRAFT_POOL_CAP];
+    int n_ord = pool_n - 1;
+    for (int i = 0; i < n_ord; i++) order[i] = i + 1;
+    for (int a = 1; a < n_ord; a++) {
+        int ku = order[a];
+        float kp = pool[ku].cum_prob;
+        int kd = pool[ku].depth;
+        int b = a;
+        while (b > 0) {
+            int pu = order[b - 1];
+            if (pool[pu].cum_prob > kp) break;
+            if (pool[pu].cum_prob == kp && pool[pu].depth <= kd) break;
+            order[b] = pu;
+            b--;
+        }
+        order[b] = ku;
+    }
+
+    int sel[NC_DRAFT_POOL_CAP];
+    int sel_seq[NC_MAX_SPEC_T];
+    memset(sel, 0, sizeof(sel));
+    sel[0] = 1;
+    sel_seq[0] = 0;
+    int sel_cnt = 1;
+    if (pool_n > 1) {
+        sel[1] = 1;
+        sel_seq[1] = 1;
+        sel_cnt = 2;
+    }
+    for (int i = 0; i < n_ord && sel_cnt < T_lim; i++) {
+        int u = order[i];
+        if (sel[u]) continue;
+        if (pool[u].cum_prob < c->tree_p_verify) break;
+        if (!sel[pool[u].parent]) continue;
+        if (do_sample && pool[u].prev_sib >= 0 && !sel[pool[u].prev_sib]) continue;
+        sel[u] = 1;
+        sel_seq[sel_cnt++] = u;
+    }
+
+    if (c->tree_c_tok > 0.0f && sel_cnt > 2) {
+        float c_fix = c->tree_c_base + c->tree_c_rnd * (float)out->rounds_used;
+        float e_acc = 1.0f + pool[sel_seq[1]].cum_prob;
+        float best_score = e_acc / (c_fix + c->tree_c_tok * 2.0f);
+        int best_k = 2;
+        for (int k = 3; k <= sel_cnt; k++) {
+            e_acc += pool[sel_seq[k - 1]].cum_prob;
+            float sc = e_acc / (c_fix + c->tree_c_tok * (float)k);
+            if (sc > best_score) {
+                best_score = sc;
+                best_k = k;
+            }
+        }
+        for (int k = best_k; k < sel_cnt; k++) sel[sel_seq[k]] = 0;
+    }
+
+    nc_tree_dfs_emit(pool, pool_n, sel, exp_q, 0, -1, 0, out);
+    nc_tree_build_tmeta(out->T, out->v_parent, out->tmeta);
+}
+
+static int nc_spec_verify_tree(const nc_ctx_t *c, const nc_tree_plan_t *plan,
+                               const int32_t *v_pred, int do_sample,
+                               float temp, float top_p, uint64_t *rng,
+                               int *out_win_path, int32_t *out_acc_pred)
+{
+    int cur = 0;
+    int n_acc = 0;
+    for (;;) {
+        out_win_path[n_acc] = cur;
+        int n_ch = plan->v_ch_cnt[cur];
+        if (!do_sample) {
+            int32_t pred = v_pred[cur];
+            int matched = -1;
+            for (int ci = 0; ci < n_ch; ci++) {
+                int ch = plan->v_ch[cur][ci];
+                if (plan->v_ids[ch] == pred) { matched = ch; break; }
+            }
+            out_acc_pred[n_acc++] = pred;
+            if (matched < 0 || pred == c->tk.eos_id || n_acc >= NC_MAX_SPEC_T) break;
+            cur = matched;
+        } else {
+            nc_dist_t p_res;
+            nc_build_dist_fast(c, cur, temp, top_p, &p_res);
+            int matched = -1;
+            int32_t chosen = -1;
+            if (n_ch > 0 && plan->has_q[cur]) {
+                nc_dist_t q_cur = plan->node_q[cur];
+                for (int ci = 0; ci < n_ch; ci++) {
+                    int ch = plan->v_ch[cur][ci];
+                    int32_t cid = plan->v_ids[ch];
+                    float pc = nc_dist_prob(&p_res, cid);
+                    float qc = nc_dist_prob(&q_cur, cid);
+                    float ratio = (qc > 1e-12f) ? (pc / qc) : 0.0f;
+                    if (ratio > 1.0f) ratio = 1.0f;
+                    float u = nc_rng_f32(rng);
+                    if (qc > 0.0f && u < ratio) {
+                        matched = ch;
+                        chosen = cid;
+                        break;
+                    }
+                    nc_dist_residual(&p_res, &q_cur);
+                    if (ci + 1 < n_ch) nc_dist_remove_and_renorm(&q_cur, cid);
+                }
+            }
+            if (matched < 0) chosen = nc_sample_dist(&p_res, rng);
+            out_acc_pred[n_acc++] = chosen;
+            if (matched < 0 || chosen == c->tk.eos_id || n_acc >= NC_MAX_SPEC_T) break;
+            cur = matched;
+        }
+    }
+    return n_acc;
+}
+
 @interface NCEngineBox : NSObject {
 @public
     nc_ctx_t c;
@@ -3194,7 +4891,8 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         double t_pf0 = nc_now();
         double gpu_pf = 0.0;
         int32_t next = -1;
-        int32_t draft[4] = { 0, 0, 0, 0 };
+        uint32_t k_draft = do_sample ? NC_DRAFT_TOPK_SAMPLE : NC_DRAFT_TOPK_GREEDY;
+        if (c->use_mtp) nc_draft_shortlist_prepare(c, prompt_ids, n_prompt);
 
         if (rmatch.best_node && cached_prefix > 0) {
             nc_alloc_scratch(c, (n_prompt > cached_prefix) ? (n_prompt - cached_prefix) : 64);
@@ -3225,14 +4923,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 next = nc_sample_dist(&d0, &rng);
             }
             if (c->use_mtp) {
+                nc_draft_shortlist_add(c, next);
                 if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos - 1, 1);
-                draft[0] = nc_mtp_step(c, &next, 1, pos - 1, c->b_h_final, 0, 1, -1, &gpu_pf);
-                memcpy(c->b_mtp_h_prev.contents, c->b_mtp_h.contents, NC_DIM * sizeof(float));
+                nc_mtp_step_root(c, &next, 1, pos - 1, c->b_h_final, 0, 1, k_draft, -1, 0, NULL, NULL, &gpu_pf);
             }
         } else {
             if (c->use_mtp && cached_prefix > 0) {
                 if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos - 1, 1);
-                nc_mtp_step(c, &prompt_ids[pos], 1, pos - 1, c->b_h_final, 0, 0, -1, &gpu_pf);
+                nc_mtp_step_root(c, &prompt_ids[pos], 1, pos - 1, c->b_h_final, 0, 0, k_draft, -1, 0, NULL, NULL, &gpu_pf);
             }
             size_t sys_end = 0, tools_end = 0;
             nc_find_system_boundaries(prompt_ids, n_prompt, &sys_end, &tools_end);
@@ -3300,18 +4998,13 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     next = nc_sample_dist(&d0, &rng);
                 }
                 if (c->use_mtp) {
+                    if (is_last) nc_draft_shortlist_add(c, next);
                     for (uint32_t i = 0; i < chunk; i++) {
                         size_t g = (size_t)pos + i + 1;
                         mtp_ids[i] = (g < n_prompt) ? prompt_ids[g] : next;
                     }
                     if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, chunk);
-                    int32_t d0 = nc_mtp_step(c, mtp_ids, chunk, pos, c->b_h_final, 0, is_last, -1, &gpu_pf);
-                    if (is_last) {
-                        draft[0] = d0;
-                        memcpy(c->b_mtp_h_prev.contents,
-                               (const float *)c->b_mtp_h.contents + (size_t)(chunk - 1) * NC_DIM,
-                               NC_DIM * sizeof(float));
-                    }
+                    nc_mtp_step_root(c, mtp_ids, chunk, pos, c->b_h_final, 0, is_last, k_draft, -1, 0, NULL, NULL, &gpu_pf);
                 }
                 pos += chunk;
                 if (want_ckpt && eng->radix) {
@@ -3339,9 +5032,10 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         size_t last_dec_ckpt = n_prompt;
         char piece[256];
         float sample_delta = do_sample ? fmaxf(20.0f * temp, 16.0f) : 0.0f;
-        if (c->sent_seq > 0xF0000000u) {
+        if (c->sent_seq > 0xF0000000u || c->ver_sent_seq > 0xF0000000u) {
             c->sent_seq = 0;
-            *(uint32_t *)c->b_sentinel.contents = 0;
+            c->ver_sent_seq = 0;
+            memset(c->b_sentinel.contents, 0, 16);
         }
         volatile _Atomic uint32_t *sent_ptr = (volatile _Atomic uint32_t *)c->b_sentinel.contents;
 
@@ -3428,6 +5122,11 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                                 (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
             }
         } else {
+            id<MTLCommandBuffer> prev_ver_cb = nil;
+            id<MTLCommandBuffer> prev_mtp_cb = nil;
+            int n_verify_steps = 0;
+            int sum_tree_t = 0;
+            int sum_rounds = 0;
             if (next < 0 || next == c->tk.eos_id) {
                 stop_reason = 1;
             } else if (max_new > 0) {
@@ -3436,29 +5135,18 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 int aborted = (cb && cb(next, piece, bl, n_gen, nc_now() - t_dec0, user_ctx) != 0);
                 if (aborted) stop_reason = 2;
                 int32_t cur_tok = next;
-                int pending_rb = -1;
-                id<MTLCommandBuffer> prev_cb = nil;
-                double *prev_acc = NULL;
-                id<MTLCommandBuffer> pre_d1 = nil;
-                uint32_t pre_d1_seq = 0;
-                uint32_t pre_d1_pos = UINT32_MAX;
+                int hint_t = 0;
                 while (!aborted && n_gen < max_new && pos < c->max_ctx &&
                        cur_tok >= 0 && cur_tok != c->tk.eos_id) {
-                    int cur_d = nc_calc_draft(c->n_draft, n_gen, max_new, pos, c->max_ctx);
-                    if (cur_d <= 0) {
-                        pre_d1 = nil;
+                    int stop_loop = 0;
+                    @autoreleasepool {
+                    int rem = max_new - n_gen;
+                    int max_t_rem = (int)(c->max_ctx - pos);
+                    int max_depth_rem = rem - 1;
+                    if (max_depth_rem > max_t_rem - 1) max_depth_rem = max_t_rem - 1;
+                    if (max_depth_rem <= 0 || max_t_rem <= 1) {
                         if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
-                        nc_fill_embed_cpu(c, &cur_tok, 1);
-                        uint32_t s_v = c->use_spin ? ++c->sent_seq : 0;
-                        id<MTLCommandBuffer> cb_t1 = nc_build_model_cb(c, 1, pos, 0, 1, 0, pending_rb, s_v, sample_delta);
-                        pending_rb = -1;
-                        [cb_t1 commit];
-                        if (c->use_spin) nc_spin_wait_cb(cb_t1, &sent_ptr[0], s_v);
-                        else [cb_t1 waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_t1;
-                        prev_acc = &gpu_ver;
-                        int32_t nt = *(const int32_t *)c->b_argmax_out.contents;
+                        int32_t nt = nc_forward_chunk_ex(c, &cur_tok, 1, pos, 1, 0, sample_delta, &gpu_ver);
                         if (eng->live_ids && pos < eng->live_cap) {
                             eng->live_ids[pos] = cur_tok;
                             eng->live_len = (size_t)pos + 1;
@@ -3471,175 +5159,116 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         pos++;
                         if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
                             eng->live_len <= eng->live_cap) {
-                            [cb_t1 waitUntilCompleted];
                             nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
                                             (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
                             last_dec_ckpt = eng->live_len;
                         }
-                        if (nt < 0 || nt == c->tk.eos_id) { stop_reason = 1; break; }
-                        size_t bl2 = tekken_decode(&c->tk, nt, piece, sizeof(piece));
-                        n_gen++;
-                        if (cb && cb(nt, piece, bl2, n_gen, nc_now() - t_dec0, user_ctx) != 0) {
-                            stop_reason = 2;
-                        }
-                        break;
-                    }
-
-                    id<MTLCommandBuffer> pre_d2 = nil;
-                    id<MTLCommandBuffer> pre_ver = nil;
-                    uint32_t d2_seq = 0;
-                    uint32_t ver_seq = 0;
-                    if (cur_d >= 2) {
-                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, 1);
-                        nc_fill_mtp_emb_cpu(c, &draft[0], 1);
-                        uint32_t d1_seq = 0;
-                        id<MTLCommandBuffer> cb_d1 = nil;
-                        if (pre_d1 && pre_d1_pos == pos) {
-                            cb_d1 = pre_d1;
-                            d1_seq = pre_d1_seq;
-                            pre_d1 = nil;
-                            if (c->use_spin) c->sent_seq = d1_seq;
-                        } else {
-                            pre_d1 = nil;
-                            d1_seq = c->use_spin ? ++c->sent_seq : 0;
-                            cb_d1 = nc_build_mtp_cb(c, 1, pos, c->b_mtp_h_prev, 0,
-                                                    c->b_mtp_h, 0, 1, 1, -1, d1_seq);
-                        }
-                        [cb_d1 commit];
-                        if (c->use_preencode) {
-                            if (cur_d >= 3) {
-                                d2_seq = c->use_spin ? ++c->sent_seq : 0;
-                                pre_d2 = nc_build_mtp_cb(c, 1, pos + 1, c->b_mtp_h_prev, 0,
-                                                         c->b_mtp_h, 0, 1, 1, -1, d2_seq);
+                        if (nt < 0 || nt == c->tk.eos_id) { stop_reason = 1; stop_loop = 1; }
+                        else {
+                            size_t bl2 = tekken_decode(&c->tk, nt, piece, sizeof(piece));
+                            n_gen++;
+                            if (cb && cb(nt, piece, bl2, n_gen, nc_now() - t_dec0, user_ctx) != 0) {
+                                stop_reason = 2;
                             }
-                            ver_seq = c->use_spin ? ++c->sent_seq : 0;
-                            pre_ver = nc_build_model_cb(c, (uint32_t)(cur_d + 1), pos, 1, 1, 1, -1, ver_seq, sample_delta);
+                            stop_loop = 1;
                         }
-                        if (c->use_spin) nc_spin_wait_cb(cb_d1, &sent_ptr[0], d1_seq);
-                        else [cb_d1 waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_d1;
-                        prev_acc = &gpu_mtp;
-                        draft[1] = *(const int32_t *)c->b_argmax_out.contents;
                     } else {
-                        pre_d1 = nil;
-                    }
-                    if (cur_d >= 3) {
-                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos + 1, 1);
-                        nc_fill_mtp_emb_cpu(c, &draft[1], 1);
-                        id<MTLCommandBuffer> cb_d2 = pre_d2;
-                        if (!cb_d2) {
-                            d2_seq = c->use_spin ? ++c->sent_seq : 0;
-                            cb_d2 = nc_build_mtp_cb(c, 1, pos + 1, c->b_mtp_h_prev, 0,
-                                                    c->b_mtp_h, 0, 1, 1, -1, d2_seq);
-                        }
-                        pre_d2 = nil;
-                        [cb_d2 commit];
-                        if (c->use_spin) nc_spin_wait_cb(cb_d2, &sent_ptr[0], d2_seq);
-                        else [cb_d2 waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_d2;
-                        prev_acc = &gpu_mtp;
-                        draft[2] = *(const int32_t *)c->b_argmax_out.contents;
-                    }
 
-                    int32_t v_ids[4];
-                    int32_t v_pred[4];
-                    v_ids[0] = cur_tok;
-                    for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
-                    uint32_t T_v = (uint32_t)(cur_d + 1);
+                    id<MTLCommandBuffer> pre_cbs[NC_MAX_SPEC_T + 1] = { nil };
+                    uint32_t pre_seqs[NC_MAX_SPEC_T + 1] = { 0 };
+                    nc_tree_plan_t plan;
+                    nc_spec_build_tree(c, eng->radix, pos, cur_tok, max_depth_rem, max_t_rem, hint_t,
+                                       do_sample, temp, top_p, sample_delta, &rng,
+                                       pre_cbs, pre_seqs, &prev_mtp_cb, &gpu_mtp, &plan);
+                    hint_t = plan.T;
+                    uint32_t T_v = (uint32_t)plan.T;
+                    int32_t v_pred[NC_MAX_SPEC_T];
                     if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, T_v);
-                    nc_fill_embed_cpu(c, v_ids, T_v);
-                    id<MTLCommandBuffer> cb_ver = pre_ver;
-                    if (!cb_ver) {
-                        ver_seq = c->use_spin ? ++c->sent_seq : 0;
-                        cb_ver = nc_build_model_cb(c, T_v, pos, 1, 1, 1, -1, ver_seq, sample_delta);
-                    }
-                    pre_ver = nil;
-                    [cb_ver commit];
+                    nc_forward_verify_tree(c, plan.v_ids, T_v, pos, plan.is_tree,
+                                           plan.tmeta, plan.v_tree_mask, sample_delta, v_pred,
+                                           pre_cbs, pre_seqs, &prev_ver_cb, &gpu_ver);
+                    n_verify_steps++;
+                    sum_tree_t += plan.T;
+                    sum_rounds += plan.rounds_used;
+                    total_drafted += plan.max_depth;
 
-                    id<MTLCommandBuffer> pre_catch[4] = { nil, nil, nil, nil };
-                    uint32_t catch_pseq = c->use_spin ? (c->sent_seq + 1) : 0;
-                    if (c->use_preencode) {
-                        for (int ck = 0; ck <= cur_d; ck++) {
-                            pre_catch[ck] = nc_build_mtp_cb(c, (uint32_t)(ck + 1), pos,
-                                                            c->b_h_final, 0, c->b_mtp_h, 0,
-                                                            1, 1, (ck < cur_d) ? ck : -1, catch_pseq);
-                        }
-                    }
-
-                    if (c->use_spin) nc_spin_wait_cb(cb_ver, &sent_ptr[0], ver_seq);
-                    else [cb_ver waitUntilCompleted];
-                    nc_collect_gpu_time(prev_cb, prev_acc);
-                    prev_cb = cb_ver;
-                    prev_acc = &gpu_ver;
-                    memcpy(v_pred, c->b_argmax_out.contents, (size_t)T_v * sizeof(int32_t));
-                    total_drafted += cur_d;
-
-                    int k = 0;
-                    if (!do_sample) {
-                        while (k < cur_d && draft[k] == v_pred[k]) {
-                            k++;
-                            if (v_pred[k - 1] == c->tk.eos_id) break;
-                        }
-                    } else {
-                        int hit_eos_s = 0;
-                        while (k < cur_d) {
-                            nc_dist_t dk;
-                            nc_build_dist_fast(c, k, temp, top_p, &dk);
-                            int acc = 0;
-                            v_pred[k] = nc_spec_accept_or_sample(&dk, draft[k], &rng, &acc);
-                            if (!acc) break;
-                            k++;
-                            if (v_pred[k - 1] == c->tk.eos_id) { hit_eos_s = 1; break; }
-                        }
-                        if (k == cur_d && !hit_eos_s) {
-                            nc_dist_t db;
-                            nc_build_dist_fast(c, cur_d, temp, top_p, &db);
-                            v_pred[cur_d] = nc_sample_dist(&db, &rng);
-                        }
-                    }
+                    int win_path[NC_MAX_SPEC_T];
+                    int32_t acc_pred[NC_MAX_SPEC_T];
+                    int n_acc = nc_spec_verify_tree(c, &plan, v_pred, do_sample, temp, top_p, &rng,
+                                                    win_path, acc_pred);
+                    int k = n_acc - 1;
                     total_accepted += k;
 
-                    int emit_cnt = k + 1;
-                    int hit_eos = 0;
-                    for (int j = 0; j < emit_cnt; j++) {
-                        if (v_pred[j] < 0 || v_pred[j] == c->tk.eos_id) { hit_eos = 1; break; }
+                    int will_stop = (n_gen + n_acc >= max_new) || (pos + (uint32_t)n_acc >= c->max_ctx);
+                    for (int j = 0; j < n_acc; j++) {
+                        nc_draft_shortlist_add(c, acc_pred[j]);
+                        if (acc_pred[j] < 0 || acc_pred[j] == c->tk.eos_id) { will_stop = 1; break; }
                     }
-                    uint32_t n_acc = (uint32_t)(k + 1);
-                    uint32_t next_pos = pos + n_acc;
-                    int next_d = (!hit_eos) ? nc_calc_draft(c->n_draft, n_gen + (int)n_acc, max_new, next_pos, c->max_ctx) : -1;
-                    int do_catch = (next_d > 0) || (next_d == 0 && eng->radix != NULL);
 
-                    id<MTLCommandBuffer> cb_catch = nil;
-                    uint32_t catch_seq = 0;
-                    if (do_catch) {
-                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, n_acc);
-                        nc_fill_mtp_emb_cpu(c, v_pred, n_acc);
-                        catch_seq = c->use_spin ? ++c->sent_seq : 0;
-                        if (pre_catch[k]) {
-                            cb_catch = pre_catch[k];
-                            pre_catch[k] = nil;
-                        } else {
-                            cb_catch = nc_build_mtp_cb(c, n_acc, pos, c->b_h_final, 0, c->b_mtp_h, 0,
-                                                       1, 1, (k < cur_d) ? k : -1, catch_seq);
+                    if (!will_stop) {
+                        int win_node = win_path[n_acc - 1];
+                        int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                        int contig = 1;
+                        for (int j = 0; j < n_acc; j++) {
+                            if (win_path[j] != j) { contig = 0; break; }
                         }
-                        [cb_catch commit];
-                    } else if (next_d == 0) {
-                        pending_rb = (k < cur_d) ? k : -1;
-                    }
-                    for (int j = 0; j < 4; j++) pre_catch[j] = nil;
+                        id<MTLBuffer> h_src_buf = c->b_h_final;
+                        if (!contig) {
+                            const float *hf = (const float *)c->b_h_final.contents;
+                            float *hd = (float *)c->b_mtp_h.contents;
+                            for (int j = 0; j < n_acc; j++) {
+                                memcpy(hd + (size_t)j * NC_DIM, hf + (size_t)win_path[j] * NC_DIM, NC_DIM * sizeof(float));
+                            }
+                            h_src_buf = c->b_mtp_h;
+                        }
+                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, (uint32_t)n_acc);
+                        uint32_t root_seq = 0;
+                        id<MTLCommandBuffer> root_cb = nc_mtp_step_root_launch(
+                            c, acc_pred, (uint32_t)n_acc, pos, h_src_buf, 0, 1, k_draft,
+                            rollback_slot, plan.is_tree, win_path, c->use_spin ? &root_seq : NULL);
+
+                        int cb_abort = 0;
+                        for (int j = 0; j < n_acc; j++) {
+                            int32_t tid = acc_pred[j];
+                            size_t bl2 = tekken_decode(&c->tk, tid, piece, sizeof(piece));
+                            n_gen++;
+                            if (cb && cb(tid, piece, bl2, n_gen, nc_now() - t_dec0, user_ctx) != 0) {
+                                stop_reason = 2;
+                                cb_abort = 1;
+                                break;
+                            }
+                        }
+                        if (eng->live_ids) {
+                            for (int j = 0; j < n_acc && pos + (uint32_t)j < eng->live_cap; j++) {
+                                eng->live_ids[pos + (uint32_t)j] = plan.v_ids[win_path[j]];
+                            }
+                            eng->live_len = (size_t)pos + (size_t)n_acc;
+                        }
+                        nc_mtp_step_root_wait(c, root_cb, root_seq, &prev_mtp_cb, &gpu_mtp);
+                        pos += (uint32_t)n_acc;
+                        cur_tok = acc_pred[k];
+                        if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
+                            (cb_abort || eng->live_len - last_dec_ckpt >= 1024 ||
+                             (n_acc > 0 && plan.v_ids[win_node] == 35 && eng->live_len > last_dec_ckpt + 32))) {
+                            if (prev_ver_cb) [prev_ver_cb waitUntilCompleted];
+                            if (prev_mtp_cb) [prev_mtp_cb waitUntilCompleted];
+                            const float *h_last = (const float *)c->b_h_final.contents + (size_t)win_node * NC_DIM;
+                            nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                            h_last, NC_RADIX_PRIO_DECODE);
+                            last_dec_ckpt = eng->live_len;
+                        }
+                        if (cb_abort) stop_loop = 1;
+                    } else {
 
                     int stop = 0;
                     int emitted = 0;
-                    for (int j = 0; j < emit_cnt; j++) {
-                        int32_t tid = v_pred[j];
+                    for (int j = 0; j < n_acc; j++) {
+                        int32_t tid = acc_pred[j];
                         if (tid < 0 || tid == c->tk.eos_id) { stop_reason = 1; stop = 1; break; }
                         size_t bl2 = tekken_decode(&c->tk, tid, piece, sizeof(piece));
                         n_gen++;
                         if (cb && cb(tid, piece, bl2, n_gen, nc_now() - t_dec0, user_ctx) != 0) {
                             stop_reason = 2;
-                            aborted = 1;
                             stop = 1;
                             break;
                         }
@@ -3647,81 +5276,85 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         if (n_gen >= max_new) { stop = 1; break; }
                     }
 
-                    if (cb_catch) {
-                        if (!stop && next_d >= 2 && c->use_preencode) {
-                            pre_d1_seq = c->use_spin ? (c->sent_seq + 1) : 0;
-                            pre_d1_pos = next_pos;
-                            pre_d1 = nc_build_mtp_cb(c, 1, next_pos, c->b_mtp_h_prev, 0,
-                                                     c->b_mtp_h, 0, 1, 1, -1, pre_d1_seq);
-                        }
-                        if (c->use_spin) nc_spin_wait_cb(cb_catch, &sent_ptr[0], catch_seq);
-                        else [cb_catch waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_catch;
-                        prev_acc = &gpu_mtp;
-                        draft[0] = *(const int32_t *)c->b_argmax_out.contents;
-                        if (eng->live_ids) {
-                            for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
-                                eng->live_ids[pos + j] = v_ids[j];
-                            }
-                            eng->live_len = (size_t)next_pos;
-                        }
-                        pos = next_pos;
-                        if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
-                            (stop ? (eng->live_len > last_dec_ckpt)
-                                  : (eng->live_len - last_dec_ckpt >= 1024 ||
-                                     (n_acc > 0 && v_ids[n_acc - 1] == 35 && eng->live_len > last_dec_ckpt + 32)))) {
-                            [cb_catch waitUntilCompleted];
-                            const float *h_last = (const float *)c->b_h_final.contents
-                                                + (size_t)(n_acc - 1) * NC_DIM;
-                            nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
-                                            h_last, NC_RADIX_PRIO_DECODE);
-                            last_dec_ckpt = eng->live_len;
-                        }
-                        if (stop) break;
-                        cur_tok = v_pred[k];
-                    } else if (stop) {
-                        uint32_t m_acc = (uint32_t)((emitted + 1 <= k + 1) ? (emitted + 1) : (k + 1));
-                        int rb_slot = ((int)m_acc - 1 < cur_d) ? ((int)m_acc - 1) : -1;
-                        if (m_acc > 1) {
-                            if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, m_acc - 1);
-                            nc_mtp_step(c, v_ids + 1, m_acc - 1, pos, c->b_h_final, 0, 0, rb_slot, &gpu_mtp);
-                        } else if (rb_slot >= 0) {
-                            nc_run_gdp_rollback_only(c, rb_slot, &gpu_mtp);
-                        }
+                    if (stop) {
+                        uint32_t m_acc = (uint32_t)((emitted + 1 <= n_acc) ? (emitted + 1) : n_acc);
+                        int32_t v_win[NC_MAX_SPEC_T];
+                        for (uint32_t j = 0; j < m_acc; j++) v_win[j] = plan.v_ids[win_path[j]];
+                        if (m_acc > 1u && eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, m_acc - 1u);
+                        nc_mtp_finalize_state(c, pos, plan.T, plan.is_tree, win_path, v_win, m_acc,
+                                              &prev_mtp_cb, &gpu_mtp);
                         if (eng->live_ids) {
                             for (uint32_t j = 0; j < m_acc && pos + j < eng->live_cap; j++) {
-                                eng->live_ids[pos + j] = v_ids[j];
+                                eng->live_ids[pos + j] = v_win[j];
                             }
                             eng->live_len = (size_t)pos + m_acc;
                         }
                         pos += m_acc;
                         if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
                             eng->live_len <= eng->live_cap) {
-                            if (prev_cb) [prev_cb waitUntilCompleted];
-                            const float *h_last = (const float *)c->b_h_final.contents
-                                                + (size_t)(m_acc - 1) * NC_DIM;
+                            if (prev_ver_cb) [prev_ver_cb waitUntilCompleted];
+                            if (prev_mtp_cb) [prev_mtp_cb waitUntilCompleted];
+                            int wn = win_path[m_acc - 1u];
+                            const float *h_last = (const float *)c->b_h_final.contents + (size_t)wn * NC_DIM;
                             nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
                                             h_last, NC_RADIX_PRIO_DECODE);
                             last_dec_ckpt = eng->live_len;
                         }
-                        break;
+                        stop_loop = 1;
                     } else {
-                        if (eng->live_ids) {
-                            for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
-                                eng->live_ids[pos + j] = v_ids[j];
-                            }
-                            eng->live_len = (size_t)next_pos;
-                        }
-                        pos = next_pos;
-                        cur_tok = v_pred[k];
+
+                    int win_node = win_path[n_acc - 1];
+                    int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                    int contig = 1;
+                    for (int j = 0; j < n_acc; j++) {
+                        if (win_path[j] != j) { contig = 0; break; }
                     }
+                    id<MTLBuffer> h_src_buf = c->b_h_final;
+                    if (!contig) {
+                        const float *hf = (const float *)c->b_h_final.contents;
+                        float *hd = (float *)c->b_mtp_h.contents;
+                        for (int j = 0; j < n_acc; j++) {
+                            memcpy(hd + (size_t)j * NC_DIM, hf + (size_t)win_path[j] * NC_DIM, NC_DIM * sizeof(float));
+                        }
+                        h_src_buf = c->b_mtp_h;
+                    }
+                    if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, (uint32_t)n_acc);
+                    nc_mtp_step_root(c, acc_pred, (uint32_t)n_acc, pos, h_src_buf, 0, 1, k_draft,
+                                     rollback_slot, plan.is_tree, win_path, &prev_mtp_cb, &gpu_mtp);
+                    if (eng->live_ids) {
+                        for (int j = 0; j < n_acc && pos + (uint32_t)j < eng->live_cap; j++) {
+                            eng->live_ids[pos + (uint32_t)j] = plan.v_ids[win_path[j]];
+                        }
+                        eng->live_len = (size_t)pos + (size_t)n_acc;
+                    }
+                    pos += (uint32_t)n_acc;
+                    cur_tok = acc_pred[k];
+                    if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
+                        (eng->live_len - last_dec_ckpt >= 1024 ||
+                         (n_acc > 0 && plan.v_ids[win_node] == 35 && eng->live_len > last_dec_ckpt + 32))) {
+                        const float *h_last = (const float *)c->b_h_final.contents + (size_t)win_node * NC_DIM;
+                        nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                        h_last, NC_RADIX_PRIO_DECODE);
+                        last_dec_ckpt = eng->live_len;
+                    }
+                    }
+                    }
+                    }
+                    }
+                    if (stop_loop) break;
                 }
-                pre_d1 = nil;
-                nc_collect_gpu_time(prev_cb, prev_acc);
-                prev_cb = nil;
             }
+            nc_collect_gpu_time(prev_ver_cb, &gpu_ver);
+            nc_collect_gpu_time(prev_mtp_cb, &gpu_mtp);
+            prev_ver_cb = nil;
+            prev_mtp_cb = nil;
             gpu_dec = gpu_ver + gpu_mtp;
+            if (c->tree_stats && n_verify_steps > 0) {
+                fprintf(stderr, "[tree] steps=%d tok/step=%.2f avg_T=%.2f avg_rnd=%.2f ver=%.1fms mtp=%.1fms extra=%u%s\n",
+                        n_verify_steps, (double)(total_accepted + n_verify_steps) / n_verify_steps,
+                        (double)sum_tree_t / n_verify_steps, (double)sum_rounds / n_verify_steps,
+                        gpu_ver * 1e3, gpu_mtp * 1e3, c->draft_n_extra, c->draft_use_full ? " (full)" : "");
+            }
         }
         double t_dec = nc_now() - t_dec0;
 
@@ -3806,10 +5439,20 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
             nc_reset_states(&c);
         }
 
+        float cli_temp = 0.0f;
+        float cli_top_p = 1.0f;
+        uint64_t cli_rng = 0x9e3779b97f4a7c15ULL;
+        if (getenv("MLXASM_TEMP")) cli_temp = (float)atof(getenv("MLXASM_TEMP"));
+        if (getenv("MLXASM_TOP_P")) cli_top_p = (float)atof(getenv("MLXASM_TOP_P"));
+        if (getenv("MLXASM_SEED")) cli_rng = (uint64_t)strtoull(getenv("MLXASM_SEED"), NULL, 10);
+        int cli_sample = (cli_temp > 1e-5f);
+        float sample_delta = cli_sample ? fmaxf(20.0f * cli_temp, 16.0f) : 0.0f;
+        uint32_t k_draft = cli_sample ? NC_DRAFT_TOPK_SAMPLE : NC_DRAFT_TOPK_GREEDY;
+        if (c.use_mtp) nc_draft_shortlist_prepare(&c, prompt_ids, n_prompt);
+
         double t_pf0 = nc_now();
         double gpu_pf = 0.0;
         int32_t next = -1;
-        int32_t draft[4] = { 0, 0, 0, 0 };
         uint32_t pos = 0;
         int32_t *mtp_ids = c.use_mtp ? malloc(c.pf_chunk * sizeof(int32_t)) : NULL;
         while (pos < n_prompt) {
@@ -3817,18 +5460,18 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
             if (chunk > c.pf_chunk) chunk = c.pf_chunk;
             int is_last = (pos + chunk == n_prompt);
             next = nc_forward_chunk(&c, prompt_ids + pos, chunk, pos, is_last, c.use_mtp, &gpu_pf);
+            if (is_last && cli_sample) {
+                nc_dist_t d0;
+                nc_build_dist((const float *)c.b_logits.contents, cli_temp, cli_top_p, &d0);
+                next = nc_sample_dist(&d0, &cli_rng);
+            }
             if (c.use_mtp) {
+                if (is_last) nc_draft_shortlist_add(&c, next);
                 for (uint32_t i = 0; i < chunk; i++) {
                     size_t g = (size_t)pos + i + 1;
                     mtp_ids[i] = (g < n_prompt) ? prompt_ids[g] : next;
                 }
-                int32_t d0 = nc_mtp_step(&c, mtp_ids, chunk, pos, c.b_h_final, 0, is_last, -1, &gpu_pf);
-                if (is_last) {
-                    draft[0] = d0;
-                    memcpy(c.b_mtp_h_prev.contents,
-                           (const float *)c.b_mtp_h.contents + (size_t)(chunk - 1) * NC_DIM,
-                           NC_DIM * sizeof(float));
-                }
+                nc_mtp_step_root(&c, mtp_ids, chunk, pos, c.b_h_final, 0, is_last, k_draft, -1, 0, NULL, NULL, &gpu_pf);
             }
             pos += chunk;
         }
@@ -3844,6 +5487,8 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         int n_verify_steps = 0;
         int total_drafted = 0;
         int total_accepted = 0;
+        int sum_tree_t = 0;
+        int sum_rounds = 0;
         char piece[256];
         volatile _Atomic uint32_t *sent_ptr = (volatile _Atomic uint32_t *)c.b_sentinel.contents;
 
@@ -3862,7 +5507,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                         cur_cb = pre_cb;
                         pre_cb = nil;
                     } else {
-                        cur_cb = nc_build_model_cb(&c, 1, pos, 0, 1, 0, -1, cur_seq, 0.0f);
+                        cur_cb = nc_build_model_cb(&c, 1, pos, 0, 1, 0, -1, cur_seq, sample_delta);
                     }
                     [cur_cb commit];
                 }
@@ -3874,7 +5519,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                 if (c.use_preencode && !c.debug && c.cb_splits <= 1 &&
                     step + 2 < max_new && pos + 1 < c.max_ctx) {
                     pre_cb = nc_build_model_cb(&c, 1, pos + 1, 0, 1, 0, -1,
-                                               c.use_spin ? (c.sent_seq + 1) : 0, 0.0f);
+                                               c.use_spin ? (c.sent_seq + 1) : 0, sample_delta);
                 }
                 if (cur_cb) {
                     if (c.use_spin) nc_spin_wait_cb(cur_cb, &sent_ptr[0], cur_seq);
@@ -3883,8 +5528,18 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                     prev_cb = cur_cb;
                     cur_cb = nil;
                     next = *(const int32_t *)c.b_argmax_out.contents;
+                    if (cli_sample) {
+                        nc_dist_t dn;
+                        nc_build_dist_fast(&c, 0, cli_temp, cli_top_p, &dn);
+                        next = nc_sample_dist(&dn, &cli_rng);
+                    }
                 } else {
-                    next = nc_forward_chunk(&c, &next, 1, pos, 1, 0, &gpu_dec);
+                    next = nc_forward_chunk_ex(&c, &next, 1, pos, 1, 0, sample_delta, &gpu_dec);
+                    if (cli_sample) {
+                        nc_dist_t dn;
+                        nc_build_dist_fast(&c, 0, cli_temp, cli_top_p, &dn);
+                        next = nc_sample_dist(&dn, &cli_rng);
+                    }
                 }
                 pos++;
             }
@@ -3892,168 +5547,103 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
             nc_collect_gpu_time(prev_cb, &gpu_dec);
             prev_cb = nil;
         } else {
+            id<MTLCommandBuffer> prev_ver_cb = nil;
+            id<MTLCommandBuffer> prev_mtp_cb = nil;
             if (next >= 0 && next != c.tk.eos_id && max_new > 0) {
                 size_t bl = tekken_decode(&c.tk, next, piece, sizeof(piece));
                 fwrite(piece, 1, bl, stdout);
                 fflush(stdout);
                 n_gen++;
                 int32_t cur_tok = next;
-                int pending_rb = -1;
-                id<MTLCommandBuffer> prev_cb = nil;
-                double *prev_acc = NULL;
-                id<MTLCommandBuffer> pre_d1 = nil;
-                uint32_t pre_d1_seq = 0;
-                uint32_t pre_d1_pos = UINT32_MAX;
+                int hint_t = 0;
                 while (n_gen < max_new && pos < c.max_ctx && cur_tok >= 0 && cur_tok != c.tk.eos_id) {
-                    int cur_d = nc_calc_draft(c.n_draft, n_gen, max_new, pos, c.max_ctx);
-                    if (cur_d <= 0) {
-                        pre_d1 = nil;
-                        nc_fill_embed_cpu(&c, &cur_tok, 1);
-                        uint32_t s_v = c.use_spin ? ++c.sent_seq : 0;
-                        id<MTLCommandBuffer> cb_t1 = nc_build_model_cb(&c, 1, pos, 0, 1, 0, pending_rb, s_v, 0.0f);
-                        pending_rb = -1;
-                        [cb_t1 commit];
-                        if (c.use_spin) nc_spin_wait_cb(cb_t1, &sent_ptr[0], s_v);
-                        else [cb_t1 waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_t1;
-                        prev_acc = &gpu_ver;
-                        int32_t nt = *(const int32_t *)c.b_argmax_out.contents;
+                    int stop_loop = 0;
+                    @autoreleasepool {
+                    int rem = max_new - n_gen;
+                    int max_t_rem = (int)(c.max_ctx - pos);
+                    int max_depth_rem = rem - 1;
+                    if (max_depth_rem > max_t_rem - 1) max_depth_rem = max_t_rem - 1;
+                    if (max_depth_rem <= 0 || max_t_rem <= 1) {
+                        int32_t nt = nc_forward_chunk_ex(&c, &cur_tok, 1, pos, 1, 0, sample_delta, &gpu_ver);
+                        if (cli_sample) {
+                            nc_dist_t dn;
+                            nc_build_dist_fast(&c, 0, cli_temp, cli_top_p, &dn);
+                            nt = nc_sample_dist(&dn, &cli_rng);
+                        }
                         pos++;
-                        if (nt < 0 || nt == c.tk.eos_id) break;
-                        size_t bl2 = tekken_decode(&c.tk, nt, piece, sizeof(piece));
-                        fwrite(piece, 1, bl2, stdout);
-                        fflush(stdout);
-                        n_gen++;
-                        break;
-                    }
-
-                    id<MTLCommandBuffer> pre_d2 = nil;
-                    id<MTLCommandBuffer> pre_ver = nil;
-                    uint32_t d2_seq = 0;
-                    uint32_t ver_seq = 0;
-                    if (cur_d >= 2) {
-                        nc_fill_mtp_emb_cpu(&c, &draft[0], 1);
-                        uint32_t d1_seq = 0;
-                        id<MTLCommandBuffer> cb_d1 = nil;
-                        if (pre_d1 && pre_d1_pos == pos) {
-                            cb_d1 = pre_d1;
-                            d1_seq = pre_d1_seq;
-                            pre_d1 = nil;
-                            if (c.use_spin) c.sent_seq = d1_seq;
-                        } else {
-                            pre_d1 = nil;
-                            d1_seq = c.use_spin ? ++c.sent_seq : 0;
-                            cb_d1 = nc_build_mtp_cb(&c, 1, pos, c.b_mtp_h_prev, 0,
-                                                    c.b_mtp_h, 0, 1, 1, -1, d1_seq);
+                        if (nt >= 0 && nt != c.tk.eos_id) {
+                            size_t bl2 = tekken_decode(&c.tk, nt, piece, sizeof(piece));
+                            fwrite(piece, 1, bl2, stdout);
+                            fflush(stdout);
+                            n_gen++;
                         }
-                        [cb_d1 commit];
-                        if (c.use_preencode) {
-                            if (cur_d >= 3) {
-                                d2_seq = c.use_spin ? ++c.sent_seq : 0;
-                                pre_d2 = nc_build_mtp_cb(&c, 1, pos + 1, c.b_mtp_h_prev, 0,
-                                                         c.b_mtp_h, 0, 1, 1, -1, d2_seq);
-                            }
-                            ver_seq = c.use_spin ? ++c.sent_seq : 0;
-                            pre_ver = nc_build_model_cb(&c, (uint32_t)(cur_d + 1), pos, 1, 1, 1, -1, ver_seq, 0.0f);
-                        }
-                        if (c.use_spin) nc_spin_wait_cb(cb_d1, &sent_ptr[0], d1_seq);
-                        else [cb_d1 waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_d1;
-                        prev_acc = &gpu_mtp;
-                        draft[1] = *(const int32_t *)c.b_argmax_out.contents;
+                        stop_loop = 1;
                     } else {
-                        pre_d1 = nil;
-                    }
-                    if (cur_d >= 3) {
-                        nc_fill_mtp_emb_cpu(&c, &draft[1], 1);
-                        id<MTLCommandBuffer> cb_d2 = pre_d2;
-                        if (!cb_d2) {
-                            d2_seq = c.use_spin ? ++c.sent_seq : 0;
-                            cb_d2 = nc_build_mtp_cb(&c, 1, pos + 1, c.b_mtp_h_prev, 0,
-                                                    c.b_mtp_h, 0, 1, 1, -1, d2_seq);
-                        }
-                        pre_d2 = nil;
-                        [cb_d2 commit];
-                        if (c.use_spin) nc_spin_wait_cb(cb_d2, &sent_ptr[0], d2_seq);
-                        else [cb_d2 waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_d2;
-                        prev_acc = &gpu_mtp;
-                        draft[2] = *(const int32_t *)c.b_argmax_out.contents;
-                    }
 
-                    int32_t v_ids[4];
-                    int32_t v_pred[4];
-                    v_ids[0] = cur_tok;
-                    for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
-                    uint32_t T_v = (uint32_t)(cur_d + 1);
-                    nc_fill_embed_cpu(&c, v_ids, T_v);
-                    id<MTLCommandBuffer> cb_ver = pre_ver;
-                    if (!cb_ver) {
-                        ver_seq = c.use_spin ? ++c.sent_seq : 0;
-                        cb_ver = nc_build_model_cb(&c, T_v, pos, 1, 1, 1, -1, ver_seq, 0.0f);
-                    }
-                    pre_ver = nil;
-                    [cb_ver commit];
-
-                    id<MTLCommandBuffer> pre_catch[4] = { nil, nil, nil, nil };
-                    uint32_t catch_pseq = c.use_spin ? (c.sent_seq + 1) : 0;
-                    if (c.use_preencode) {
-                        for (int ck = 0; ck <= cur_d; ck++) {
-                            pre_catch[ck] = nc_build_mtp_cb(&c, (uint32_t)(ck + 1), pos,
-                                                            c.b_h_final, 0, c.b_mtp_h, 0,
-                                                            1, 1, (ck < cur_d) ? ck : -1, catch_pseq);
-                        }
-                    }
-
-                    if (c.use_spin) nc_spin_wait_cb(cb_ver, &sent_ptr[0], ver_seq);
-                    else [cb_ver waitUntilCompleted];
-                    nc_collect_gpu_time(prev_cb, prev_acc);
-                    prev_cb = cb_ver;
-                    prev_acc = &gpu_ver;
-                    memcpy(v_pred, c.b_argmax_out.contents, (size_t)T_v * sizeof(int32_t));
+                    id<MTLCommandBuffer> pre_cbs[NC_MAX_SPEC_T + 1] = { nil };
+                    uint32_t pre_seqs[NC_MAX_SPEC_T + 1] = { 0 };
+                    nc_tree_plan_t plan;
+                    nc_spec_build_tree(&c, NULL, pos, cur_tok, max_depth_rem, max_t_rem, hint_t,
+                                       cli_sample, cli_temp, cli_top_p, sample_delta, &cli_rng,
+                                       pre_cbs, pre_seqs, &prev_mtp_cb, &gpu_mtp, &plan);
+                    hint_t = plan.T;
+                    uint32_t T_v = (uint32_t)plan.T;
+                    int32_t v_pred[NC_MAX_SPEC_T];
+                    nc_forward_verify_tree(&c, plan.v_ids, T_v, pos, plan.is_tree,
+                                           plan.tmeta, plan.v_tree_mask, sample_delta, v_pred,
+                                           pre_cbs, pre_seqs, &prev_ver_cb, &gpu_ver);
                     n_verify_steps++;
-                    total_drafted += cur_d;
+                    sum_tree_t += plan.T;
+                    sum_rounds += plan.rounds_used;
+                    total_drafted += plan.max_depth;
 
-                    int k = 0;
-                    while (k < cur_d && draft[k] == v_pred[k]) {
-                        k++;
-                        if (v_pred[k - 1] == c.tk.eos_id) break;
-                    }
+                    int win_path[NC_MAX_SPEC_T];
+                    int32_t acc_pred[NC_MAX_SPEC_T];
+                    int n_acc = nc_spec_verify_tree(&c, &plan, v_pred, cli_sample, cli_temp, cli_top_p, &cli_rng,
+                                                    win_path, acc_pred);
+                    int k = n_acc - 1;
                     total_accepted += k;
 
-                    int emit_cnt = k + 1;
-                    int hit_eos = 0;
-                    for (int j = 0; j < emit_cnt; j++) {
-                        if (v_pred[j] < 0 || v_pred[j] == c.tk.eos_id) { hit_eos = 1; break; }
+                    int will_stop = (n_gen + n_acc >= max_new) || (pos + (uint32_t)n_acc >= c.max_ctx);
+                    for (int j = 0; j < n_acc; j++) {
+                        nc_draft_shortlist_add(&c, acc_pred[j]);
+                        if (acc_pred[j] < 0 || acc_pred[j] == c.tk.eos_id) { will_stop = 1; break; }
                     }
-                    uint32_t n_acc = (uint32_t)(k + 1);
-                    uint32_t next_pos = pos + n_acc;
-                    int next_d = (!hit_eos) ? nc_calc_draft(c.n_draft, n_gen + (int)n_acc, max_new, next_pos, c.max_ctx) : -1;
 
-                    id<MTLCommandBuffer> cb_catch = nil;
-                    uint32_t catch_seq = 0;
-                    if (next_d > 0) {
-                        nc_fill_mtp_emb_cpu(&c, v_pred, n_acc);
-                        catch_seq = c.use_spin ? ++c.sent_seq : 0;
-                        if (pre_catch[k]) {
-                            cb_catch = pre_catch[k];
-                            pre_catch[k] = nil;
-                        } else {
-                            cb_catch = nc_build_mtp_cb(&c, n_acc, pos, c.b_h_final, 0, c.b_mtp_h, 0,
-                                                       1, 1, (k < cur_d) ? k : -1, catch_seq);
+                    if (!will_stop) {
+                        int win_node = win_path[n_acc - 1];
+                        int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                        int contig = 1;
+                        for (int j = 0; j < n_acc; j++) {
+                            if (win_path[j] != j) { contig = 0; break; }
                         }
-                        [cb_catch commit];
-                    } else if (next_d == 0) {
-                        pending_rb = (k < cur_d) ? k : -1;
-                    }
-                    for (int j = 0; j < 4; j++) pre_catch[j] = nil;
+                        id<MTLBuffer> h_src_buf = c.b_h_final;
+                        if (!contig) {
+                            const float *hf = (const float *)c.b_h_final.contents;
+                            float *hd = (float *)c.b_mtp_h.contents;
+                            for (int j = 0; j < n_acc; j++) {
+                                memcpy(hd + (size_t)j * NC_DIM, hf + (size_t)win_path[j] * NC_DIM, NC_DIM * sizeof(float));
+                            }
+                            h_src_buf = c.b_mtp_h;
+                        }
+                        uint32_t root_seq = 0;
+                        id<MTLCommandBuffer> root_cb = nc_mtp_step_root_launch(
+                            &c, acc_pred, (uint32_t)n_acc, pos, h_src_buf, 0, 1, k_draft,
+                            rollback_slot, plan.is_tree, win_path, c.use_spin ? &root_seq : NULL);
+                        for (int j = 0; j < n_acc; j++) {
+                            size_t bl2 = tekken_decode(&c.tk, acc_pred[j], piece, sizeof(piece));
+                            fwrite(piece, 1, bl2, stdout);
+                            n_gen++;
+                        }
+                        fflush(stdout);
+                        nc_mtp_step_root_wait(&c, root_cb, root_seq, &prev_mtp_cb, &gpu_mtp);
+                        pos += (uint32_t)n_acc;
+                        cur_tok = acc_pred[k];
+                    } else {
 
                     int stop = 0;
-                    for (int j = 0; j < emit_cnt; j++) {
-                        int32_t tid = v_pred[j];
+                    for (int j = 0; j < n_acc; j++) {
+                        int32_t tid = acc_pred[j];
                         if (tid < 0 || tid == c.tk.eos_id) { stop = 1; break; }
                         size_t bl2 = tekken_decode(&c.tk, tid, piece, sizeof(piece));
                         fwrite(piece, 1, bl2, stdout);
@@ -4061,29 +5651,40 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                         if (n_gen >= max_new) { stop = 1; break; }
                     }
                     fflush(stdout);
+                    if (stop) {
+                        stop_loop = 1;
+                    } else {
 
-                    if (cb_catch) {
-                        if (!stop && next_d >= 2 && c.use_preencode) {
-                            pre_d1_seq = c.use_spin ? (c.sent_seq + 1) : 0;
-                            pre_d1_pos = next_pos;
-                            pre_d1 = nc_build_mtp_cb(&c, 1, next_pos, c.b_mtp_h_prev, 0,
-                                                     c.b_mtp_h, 0, 1, 1, -1, pre_d1_seq);
-                        }
-                        if (c.use_spin) nc_spin_wait_cb(cb_catch, &sent_ptr[0], catch_seq);
-                        else [cb_catch waitUntilCompleted];
-                        nc_collect_gpu_time(prev_cb, prev_acc);
-                        prev_cb = cb_catch;
-                        prev_acc = &gpu_mtp;
-                        draft[0] = *(const int32_t *)c.b_argmax_out.contents;
+                    int win_node = win_path[n_acc - 1];
+                    int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                    int contig = 1;
+                    for (int j = 0; j < n_acc; j++) {
+                        if (win_path[j] != j) { contig = 0; break; }
                     }
-                    if (stop) break;
-                    pos = next_pos;
-                    cur_tok = v_pred[k];
+                    id<MTLBuffer> h_src_buf = c.b_h_final;
+                    if (!contig) {
+                        const float *hf = (const float *)c.b_h_final.contents;
+                        float *hd = (float *)c.b_mtp_h.contents;
+                        for (int j = 0; j < n_acc; j++) {
+                            memcpy(hd + (size_t)j * NC_DIM, hf + (size_t)win_path[j] * NC_DIM, NC_DIM * sizeof(float));
+                        }
+                        h_src_buf = c.b_mtp_h;
+                    }
+                    nc_mtp_step_root(&c, acc_pred, (uint32_t)n_acc, pos, h_src_buf, 0, 1, k_draft,
+                                     rollback_slot, plan.is_tree, win_path, &prev_mtp_cb, &gpu_mtp);
+                    pos += (uint32_t)n_acc;
+                    cur_tok = acc_pred[k];
+                    }
+                    }
+                    }
+                    }
+                    if (stop_loop) break;
                 }
-                pre_d1 = nil;
-                nc_collect_gpu_time(prev_cb, prev_acc);
-                prev_cb = nil;
             }
+            nc_collect_gpu_time(prev_ver_cb, &gpu_ver);
+            nc_collect_gpu_time(prev_mtp_cb, &gpu_mtp);
+            prev_ver_cb = nil;
+            prev_mtp_cb = nil;
             gpu_dec = gpu_ver + gpu_mtp;
         }
         double t_dec = nc_now() - t_dec0;
@@ -4096,11 +5697,12 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                 (double)dec_steps / (t_dec > 0 ? t_dec : 1e-9), (t_dec * 1e3) / dec_steps,
                 (double)dec_steps / (gpu_dec > 0 ? gpu_dec : 1e-9), n_gen);
         if (c.use_mtp && n_verify_steps > 0) {
-            fprintf(stderr, " | MTP-%d: %.2f tok/step (%d/%d = %.1f%%, ver=%.1fms mtp=%.1fms)",
+            fprintf(stderr, " | MTP-%d: %.2f tok/step (%d/%d = %.1f%%, avgT=%.2f rnd=%.2f, ver=%.1fms mtp=%.1fms, ex=%u%s)",
                     c.n_draft, (double)(total_accepted + n_verify_steps) / n_verify_steps,
                     total_accepted, total_drafted,
                     total_drafted > 0 ? 100.0 * total_accepted / total_drafted : 0.0,
-                    gpu_ver * 1e3, gpu_mtp * 1e3);
+                    (double)sum_tree_t / n_verify_steps, (double)sum_rounds / n_verify_steps,
+                    gpu_ver * 1e3, gpu_mtp * 1e3, c.draft_n_extra, c.draft_use_full ? "F" : "");
         }
         fprintf(stderr, "\n");
 
