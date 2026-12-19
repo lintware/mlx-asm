@@ -431,10 +431,59 @@ static void test_corner_cases(void)
     printf("PASS test_corner_cases\n");
 }
 
+static void test_pinned_ancestor_evicts_unpinned_siblings(void)
+{
+    mock_gpu_t g;
+    nc_radix_hw_t hw;
+    size_t page_bytes = T_KV_BUFS * 64 * T_KV_STRIDE;
+    mock_gpu_init(&g, &hw, 12 * page_bytes, 8);
+    nc_radix_cache_t *rc = nc_radix_create(&hw);
+    assert(rc != NULL);
+
+    int32_t sys[128];
+    for (int i = 0; i < 128; i++) sys[i] = 100 + i;
+    mock_compute_range(&g, rc, sys, 0, 128);
+    nc_radix_node_t *sn = nc_radix_insert(rc, sys, 128, g.h_final, NC_RADIX_PRIO_SYSTEM);
+    assert(sn != NULL);
+
+    int32_t seq[512];
+    memcpy(seq, sys, 128 * sizeof(int32_t));
+    for (int s = 0; s < 4; s++) {
+        for (int i = 128; i < 512; i++) seq[i] = 10000 + s * 1000 + i;
+        nc_radix_match_t m = nc_radix_match(rc, seq, 512);
+        assert(m.best_node != NULL && m.cached_len == 128);
+        nc_radix_pin_path(m.best_node);
+        float got_h[T_H_DIM];
+        assert(nc_radix_restore(rc, m.best_node, got_h, NULL) == 0);
+        verify_gpu_state(&g, seq, 128, got_h);
+        mock_compute_range(&g, rc, seq, 128, 512);
+        nc_radix_node_t *ins = nc_radix_insert(rc, seq, 512, g.h_final, NC_RADIX_PRIO_PROMPT);
+        nc_radix_unpin_path(m.best_node);
+        assert(ins != NULL);
+    }
+
+    nc_radix_info_t info;
+    nc_radix_get_info(rc, &info);
+    assert(info.evict_leaves > 0);
+
+    mock_gpu_trash(&g, rc);
+    nc_radix_match_t m_last = nc_radix_match(rc, seq, 512);
+    assert(m_last.best_node != NULL && m_last.cached_len == 512);
+    float got_h[T_H_DIM];
+    assert(nc_radix_restore(rc, m_last.best_node, got_h, NULL) == 0);
+    verify_gpu_state(&g, seq, 512, got_h);
+
+    nc_radix_destroy(rc);
+    mock_gpu_free(&g);
+    printf("PASS test_pinned_ancestor_evicts_unpinned_siblings (evict_leaves=%llu)\n",
+           (unsigned long long)info.evict_leaves);
+}
+
 int main(void)
 {
     test_interleaved_and_branching();
     test_split_boundaries_and_eviction_fuzz();
     test_corner_cases();
+    test_pinned_ancestor_evicts_unpinned_siblings();
     return 0;
 }

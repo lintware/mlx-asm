@@ -245,8 +245,8 @@ static void nc_radix_prune_empty_ancestors(nc_radix_cache_t *rc, nc_radix_node_t
 
 static void nc_radix_find_lru_leaf_rec(nc_radix_node_t *n, nc_radix_node_t **best_out)
 {
-    if (n->pin_count > 0) return;
     if (n->n_children == 0) {
+        if (n->pin_count > 0) return;
         if (!*best_out) {
             *best_out = n;
         } else {
