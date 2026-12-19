@@ -22,6 +22,7 @@
 #define NC_GDP_R 3
 #define NC_GDP_QKV_C 16896
 #define NC_GDP_TOTAL 18432
+#define NC_GDP_REP_STRIDE 30816
 #define NC_MQA_H 16
 #define NC_MQA_D 256
 #define NC_MQA_QKV 4608
@@ -140,6 +141,7 @@ typedef struct {
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_1t;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t_pipe;
+    id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t_t16;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s8_1t;
     id<MTLComputePipelineState> p_matvec_q8_multi;
     id<MTLComputePipelineState> p_matvec_q8_multi_2r;
@@ -163,6 +165,17 @@ typedef struct {
     id<MTLComputePipelineState> p_gdp_rec_spec;
     id<MTLComputePipelineState> p_gdp_rec_tree;
     id<MTLComputePipelineState> p_gdp_onorm;
+    id<MTLComputePipelineState> p_gdp_wdecay_gb;
+    id<MTLComputePipelineState> p_gdp_wdecay_gb_gemm;
+    id<MTLComputePipelineState> p_gdp_fused_1024;
+    id<MTLComputePipelineState> p_gdp_conv_rec_96;
+    id<MTLComputePipelineState> p_gdp_o_norm_conv;
+    id<MTLComputePipelineState> p_gdp_conv_rec_tree_192;
+    id<MTLComputePipelineState> p_gdp_commit_S;
+    id<MTLComputePipelineState> p_gdp_commit_conv;
+    id<MTLComputePipelineState> p_gdp_conv_norm_pf2d;
+    id<MTLComputePipelineState> p_gdp_rec_pf_v2;
+    id<MTLComputePipelineState> p_gdp_onorm_pf;
     id<MTLComputePipelineState> p_mqa_kv;
     id<MTLComputePipelineState> p_mqa_attn;
     id<MTLComputePipelineState> p_mqa_kv_v4;
@@ -275,6 +288,12 @@ typedef struct {
     id<MTLBuffer> b_mtp_h_tree;
     id<MTLBuffer> b_spec_S;
     id<MTLBuffer> b_spec_conv;
+    id<MTLBuffer> b_gdp_replay[2];
+    uint32_t gdp_rep_cap_t;
+    uint32_t gdp_rep_parity;
+    uint32_t gdp_pending_n;
+    uint32_t gdp_commit_n;
+    uint32_t gdp_commit_path[16];
     id<MTLBuffer> b_norm_a;
     id<MTLBuffer> b_norm_b;
     id<MTLBuffer> b_tmp_d;
@@ -321,6 +340,7 @@ typedef struct {
     int debug;
     int profile;
     int legacy_mqa;
+    int gdn_mode;
     size_t scratch_cap;
 } nc_ctx_t;
 
@@ -873,6 +893,10 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         } else if (w->N >= 16384 && T <= 8) {
             pso = c->p_matvec_q8_regmma_s4_2t_pipe;
             gx = (w->N + 15) / 16;
+        } else if (c->gdn_mode > 0 && w->N >= 16384 && T > 8) {
+            pso = c->p_matvec_q8_regmma_s4_2t_t16;
+            gx = (w->N + 15) / 16;
+            gy = 1;
         } else if (w->N <= 3072 && T <= 8) {
             pso = c->p_matvec_q8_regmma_s4_1t;
             gx = (w->N + 7) / 8;
@@ -953,6 +977,9 @@ static void nc_reset_states(nc_ctx_t *c)
         if (c->layers[i].gdp_S) memset(c->layers[i].gdp_S.contents, 0, c->layers[i].gdp_S.length);
         if (c->layers[i].gdp_conv) memset(c->layers[i].gdp_conv.contents, 0, c->layers[i].gdp_conv.length);
     }
+    c->gdp_rep_parity = 0;
+    c->gdp_pending_n = 0;
+    c->gdp_commit_n = 0;
 }
 
 static int nc_load_layer_experts_prefix(nc_ctx_t *c, nc_layer_t *ly, const char *prefix)
@@ -1035,6 +1062,7 @@ static void nc_residency_update_scratch(nc_ctx_t *c, int add)
         id<MTLBuffer> bufs[] = {
             c->b_streams, c->b_h_final, c->b_mtp_emb, c->b_mtp_cat, c->b_mtp_res,
             c->b_mtp_h, c->b_mtp_h_prev, c->b_mtp_h_tree, c->b_spec_S, c->b_spec_conv,
+            c->b_gdp_replay[0], c->b_gdp_replay[1],
             c->b_norm_a, c->b_norm_b, c->b_tmp_d, c->b_tmp_d2, c->b_tmp_d3,
             c->b_qkv_gate, c->b_qkv_conv, c->b_db, c->b_gdp_o, c->b_gdp_on,
             c->b_mqa_out, c->b_mqa_part_o, c->b_mqa_part_ml,
@@ -1146,6 +1174,9 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     if (prof_env && atoi(prof_env) > 0) c->profile = atoi(prof_env);
     const char *mqa_env = getenv("MLXASM_NC_MQA_LEGACY");
     if (mqa_env && atoi(mqa_env) > 0) c->legacy_mqa = 1;
+    c->gdn_mode = 2;
+    const char *gdn_env = getenv("MLXASM_GDN_MODE");
+    if (gdn_env && gdn_env[0] != '\0') c->gdn_mode = atoi(gdn_env);
 
     double t0 = nc_now();
     if (st_model_open(&c->st, model_dir) != 0) {
@@ -1204,6 +1235,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_matvec_q8_regmma_s4_1t = nc_make_pso(c, "nc_matvec_q8_regmma_s4_1t");
     c->p_matvec_q8_regmma_s4_2t = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t");
     c->p_matvec_q8_regmma_s4_2t_pipe = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t_pipe");
+    c->p_matvec_q8_regmma_s4_2t_t16 = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t_t16");
     c->p_matvec_q8_regmma_s8_1t = nc_make_pso(c, "nc_matvec_q8_regmma_s8_1t");
     c->p_matvec_q8_multi = nc_make_pso(c, "nc_matvec_q8_multi");
     c->p_matvec_q8_multi_2r = nc_make_pso(c, "nc_matvec_q8_multi_2r");
@@ -1227,6 +1259,17 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_gdp_rec_spec = nc_make_pso(c, "nc_gdp_recurrence_spec");
     c->p_gdp_rec_tree = nc_make_pso(c, "nc_gdp_recurrence_tree");
     c->p_gdp_onorm = nc_make_pso(c, "nc_gdp_o_norm");
+    c->p_gdp_wdecay_gb = nc_make_pso(c, "nc_gdp_wdecay_gb");
+    c->p_gdp_wdecay_gb_gemm = nc_make_pso(c, "nc_gdp_wdecay_gb_gemm");
+    c->p_gdp_fused_1024 = nc_make_pso(c, "nc_gdp_fused_1024");
+    c->p_gdp_conv_rec_96 = nc_make_pso(c, "nc_gdp_conv_rec_96");
+    c->p_gdp_o_norm_conv = nc_make_pso(c, "nc_gdp_o_norm_conv");
+    c->p_gdp_conv_rec_tree_192 = nc_make_pso(c, "nc_gdp_conv_rec_tree_192");
+    c->p_gdp_commit_S = nc_make_pso(c, "nc_gdp_commit_S");
+    c->p_gdp_commit_conv = nc_make_pso(c, "nc_gdp_commit_conv");
+    c->p_gdp_conv_norm_pf2d = nc_make_pso(c, "nc_gdp_conv_norm_prefill_2d");
+    c->p_gdp_rec_pf_v2 = nc_make_pso(c, "nc_gdp_rec_prefill_v2");
+    c->p_gdp_onorm_pf = nc_make_pso(c, "nc_gdp_o_norm_pf");
     c->p_mqa_kv = nc_make_pso(c, "nc_mqa_kv_write");
     c->p_mqa_attn = nc_make_pso(c, "nc_mqa_attn");
     c->p_mqa_kv_v4 = nc_make_pso(c, "nc_mqa_kv_write_v4");
@@ -1272,8 +1315,8 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     memset(c->b_sentinel.contents, 0, 16);
     c->sent_seq = 0;
     c->ver_sent_seq = 0;
-    c->b_tree_meta = [c->dev newBufferWithLength:256 options:uopts];
-    memset(c->b_tree_meta.contents, 0, 256);
+    c->b_tree_meta = [c->dev newBufferWithLength:384 options:uopts];
+    memset(c->b_tree_meta.contents, 0, 384);
 
     c->tok_emb_t = st_find(&c->st, "tok_embeddings.weight");
     c->lm_head_t = st_find(&c->st, "output.weight");
@@ -1511,6 +1554,41 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     return 0;
 }
 
+static void nc_run_gdp_commit_only(nc_ctx_t *c, double *out_gpu_sec);
+
+static void nc_ensure_gdp_replay(nc_ctx_t *c, uint32_t min_t)
+{
+    if (c->gdn_mode <= 0 || c->n_gdp <= 0) return;
+    if (min_t < 4u) min_t = 4u;
+    if (min_t > 16u) min_t = 16u;
+    if (min_t <= c->gdp_rep_cap_t && c->b_gdp_replay[0] && c->b_gdp_replay[1]) return;
+    if (c->gdp_commit_n > 0u && c->b_gdp_replay[0]) {
+        nc_run_gdp_commit_only(c, NULL);
+    }
+    uint32_t cap = (min_t <= 8u) ? 8u : 16u;
+    if (c->use_residency > 0 && c->residency_set) {
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)c->residency_set;
+            if (c->b_gdp_replay[0]) [rset removeAllocation:c->b_gdp_replay[0]];
+            if (c->b_gdp_replay[1]) [rset removeAllocation:c->b_gdp_replay[1]];
+            [rset commit];
+        }
+    }
+    MTLResourceOptions uopts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    size_t bytes = (size_t)c->n_gdp * (size_t)cap * (size_t)NC_GDP_REP_STRIDE * sizeof(float);
+    c->b_gdp_replay[0] = [c->dev newBufferWithLength:bytes options:uopts];
+    c->b_gdp_replay[1] = [c->dev newBufferWithLength:bytes options:uopts];
+    c->gdp_rep_cap_t = cap;
+    if (c->use_residency > 0 && c->residency_set) {
+        if (@available(macOS 15.0, *)) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)c->residency_set;
+            if (c->b_gdp_replay[0]) [rset addAllocation:c->b_gdp_replay[0]];
+            if (c->b_gdp_replay[1]) [rset addAllocation:c->b_gdp_replay[1]];
+            [rset commit];
+        }
+    }
+}
+
 static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
 {
     if (C < 64) C = 64;
@@ -1528,10 +1606,14 @@ static void nc_alloc_scratch(nc_ctx_t *c, size_t C)
         c->b_mtp_h = [c->dev newBufferWithLength:NC_MAX_SPEC_T * NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_h_prev = [c->dev newBufferWithLength:NC_DIM * sizeof(float) options:uopts];
         c->b_mtp_h_tree = [c->dev newBufferWithLength:NC_DRAFT_TREE_H_CAP * NC_DIM * sizeof(float) options:uopts];
-        c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
-                                         options:uopts];
-        c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float)
-                                            options:uopts];
+        if (c->gdn_mode == 0) {
+            c->b_spec_S = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_H * NC_GDP_V * NC_GDP_K * sizeof(float)
+                                             options:uopts];
+            c->b_spec_conv = [c->dev newBufferWithLength:(size_t)c->n_gdp * NC_MAX_SPEC_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float)
+                                                options:uopts];
+        } else {
+            nc_ensure_gdp_replay(c, 8u);
+        }
     }
     c->b_norm_a = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
     c->b_norm_b = [c->dev newBufferWithLength:C * NC_DIM * sizeof(float) options:uopts];
@@ -1960,11 +2042,290 @@ static void nc_encode_mqa_attn_only(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     }
 }
 
+static void nc_set_gdp_commit_path_i(nc_ctx_t *c, const int *path, uint32_t n)
+{
+    if (n > 16u) n = 16u;
+    c->gdp_commit_n = n;
+    for (uint32_t i = 0; i < n; i++) c->gdp_commit_path[i] = (uint32_t)path[i];
+}
+
+static void nc_set_gdp_commit_linear(nc_ctx_t *c, uint32_t n)
+{
+    if (n > 16u) n = 16u;
+    c->gdp_commit_n = n;
+    for (uint32_t i = 0; i < n; i++) c->gdp_commit_path[i] = i;
+}
+
+static inline void nc_gdp_on_model_commit(nc_ctx_t *c, uint32_t T, int save_spec)
+{
+    if (c->gdn_mode > 0 && T <= 16u) {
+        if (save_spec && T > 1u) {
+            c->gdp_rep_parity ^= 1u;
+            c->gdp_pending_n = T;
+            c->gdp_commit_n = 0;
+        } else {
+            c->gdp_pending_n = 0;
+            c->gdp_commit_n = 0;
+        }
+    }
+}
+
+static inline void nc_fill_gdp_cfg(const nc_ctx_t *c, uint32_t T, int save_spec, uint32_t cfg[20])
+{
+    memset(cfg, 0, 20 * sizeof(uint32_t));
+    cfg[0] = T;
+    cfg[1] = c->gdp_commit_n;
+    cfg[2] = (save_spec && T > 1u) ? 1u : 0u;
+    for (uint32_t p = 0; p < c->gdp_commit_n && p < 16u; p++) cfg[4 + p] = c->gdp_commit_path[p];
+}
+
+static void nc_fill_gdp_tcfg(uint32_t T, const int *parents, int32_t tcfg[28])
+{
+    memset(tcfg, 0, 28 * sizeof(int32_t));
+    uint32_t later[8] = {0};
+    for (uint32_t t = 0; t < T && t < 8u; t++) {
+        int32_t p1 = parents ? (int32_t)parents[t] : ((t > 0u) ? (int32_t)(t - 1u) : -1);
+        int32_t p2 = (p1 >= 0) ? (parents ? (int32_t)parents[p1] : (p1 - 1)) : -2;
+        int32_t p3 = (p2 >= 0) ? (parents ? (int32_t)parents[p2] : (p2 - 1)) : (p2 - 1);
+        tcfg[t * 3u + 0u] = p3;
+        tcfg[t * 3u + 1u] = p2;
+        tcfg[t * 3u + 2u] = p1;
+        if (p1 >= 0 && t > (uint32_t)p1 + 1u) later[p1]++;
+    }
+    int32_t slot_owner[6] = { -1, -1, -1, -1, -1, -1 };
+    uint32_t slot_rem[6] = { 0, 0, 0, 0, 0, 0 };
+    uint32_t save_lo = 0xFFFFFFFFu, save_hi = 0xFFFFFFFFu;
+    uint32_t load_lo = 0xFFFFFFFFu, load_hi = 0xFFFFFFFFu;
+    for (uint32_t t = 0; t < T && t < 8u; t++) {
+        int32_t par = parents ? (int32_t)parents[t] : ((t > 0u) ? (int32_t)(t - 1u) : -1);
+        uint32_t lslot = 0xFFu;
+        if (t > 0u && par >= 0 && par != (int32_t)(t - 1u)) {
+            for (uint32_t s = 0; s < 6u; s++) {
+                if (slot_owner[s] == par) {
+                    lslot = s;
+                    if (slot_rem[s] > 0u && --slot_rem[s] == 0u) slot_owner[s] = -1;
+                    break;
+                }
+            }
+        }
+        uint32_t sslot = 0xFFu;
+        if (later[t] > 0u) {
+            for (uint32_t s = 0; s < 6u; s++) {
+                if (slot_owner[s] < 0) {
+                    sslot = s;
+                    slot_owner[s] = (int32_t)t;
+                    slot_rem[s] = later[t];
+                    break;
+                }
+            }
+        }
+        uint32_t sh = (t & 3u) * 8u;
+        if (t < 4u) {
+            load_lo = (load_lo & ~(0xFFu << sh)) | (lslot << sh);
+            save_lo = (save_lo & ~(0xFFu << sh)) | (sslot << sh);
+        } else {
+            load_hi = (load_hi & ~(0xFFu << sh)) | (lslot << sh);
+            save_hi = (save_hi & ~(0xFFu << sh)) | (sslot << sh);
+        }
+    }
+    memcpy(&tcfg[24], &save_lo, 4);
+    memcpy(&tcfg[25], &save_hi, 4);
+    memcpy(&tcfg[26], &load_lo, 4);
+    memcpy(&tcfg[27], &load_hi, 4);
+}
+
+static void nc_encode_gdp_wdecay_gb(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                    const nc_layer_t *ly, uint32_t T)
+{
+    uint32_t wcfg[4] = { ly->w_decay.K, T, 0, 0 };
+    if (T <= 64u) {
+        [enc setComputePipelineState:c->p_gdp_wdecay_gb];
+        [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
+        [enc setBuffer:ly->w_decay.buf offset:ly->w_decay.off atIndex:1];
+        [enc setBuffer:c->b_norm_a offset:0 atIndex:2];
+        [enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+        [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+        [enc setBuffer:c->b_db offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(96, (T + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:c->p_gdp_wdecay_gb_gemm];
+        [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
+        [enc setBuffer:ly->w_decay.buf offset:ly->w_decay.off atIndex:1];
+        [enc setBuffer:c->b_norm_a offset:0 atIndex:2];
+        [enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+        [enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+        [enc setBuffer:c->b_db offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(3, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+static void nc_encode_gdp_fused_1024(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                     const nc_layer_t *ly, uint32_t T, int save_spec)
+{
+    uint32_t cfg[20];
+    nc_fill_gdp_cfg(c, T, save_spec, cfg);
+    id<MTLBuffer> rep_rd = c->b_gdp_replay[c->gdp_rep_parity] ? c->b_gdp_replay[c->gdp_rep_parity] : c->b_db;
+    id<MTLBuffer> rep_wr = c->b_gdp_replay[c->gdp_rep_parity ^ 1u] ? c->b_gdp_replay[c->gdp_rep_parity ^ 1u] : c->b_db;
+    uint64_t rep_off = c->b_gdp_replay[0]
+        ? ((uint64_t)ly->gdp_idx * (uint64_t)c->gdp_rep_cap_t * NC_GDP_REP_STRIDE * sizeof(float))
+        : 0ULL;
+    [enc setComputePipelineState:c->p_gdp_fused_1024];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+    [enc setBuffer:c->b_db offset:0 atIndex:2];
+    [enc setBuffer:ly->gdp_conv offset:0 atIndex:3];
+    [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:4];
+    [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:5];
+    [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:6];
+    [enc setBuffer:ly->o_norm.buf offset:ly->o_norm.off atIndex:7];
+    [enc setBuffer:ly->gdp_S offset:0 atIndex:8];
+    [enc setBuffer:c->b_gdp_on offset:0 atIndex:9];
+    [enc setBuffer:rep_rd offset:rep_off atIndex:10];
+    [enc setBuffer:rep_wr offset:rep_off atIndex:11];
+    [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_H, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+}
+
+static void nc_encode_gdp_conv_rec_96(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                      const nc_layer_t *ly, uint32_t T, int save_spec)
+{
+    uint32_t cfg[20];
+    nc_fill_gdp_cfg(c, T, save_spec, cfg);
+    id<MTLBuffer> rep_rd = c->b_gdp_replay[c->gdp_rep_parity] ? c->b_gdp_replay[c->gdp_rep_parity] : c->b_db;
+    id<MTLBuffer> rep_wr = c->b_gdp_replay[c->gdp_rep_parity ^ 1u] ? c->b_gdp_replay[c->gdp_rep_parity ^ 1u] : c->b_db;
+    uint64_t rep_off = c->b_gdp_replay[0]
+        ? ((uint64_t)ly->gdp_idx * (uint64_t)c->gdp_rep_cap_t * NC_GDP_REP_STRIDE * sizeof(float))
+        : 0ULL;
+    [enc setComputePipelineState:c->p_gdp_conv_rec_96];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+    [enc setBuffer:c->b_db offset:0 atIndex:2];
+    [enc setBuffer:ly->gdp_conv offset:0 atIndex:3];
+    [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:4];
+    [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:5];
+    [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:6];
+    [enc setBuffer:ly->gdp_S offset:0 atIndex:7];
+    [enc setBuffer:c->b_gdp_o offset:0 atIndex:8];
+    [enc setBuffer:rep_rd offset:rep_off atIndex:9];
+    [enc setBuffer:rep_wr offset:rep_off atIndex:10];
+    [enc dispatchThreadgroups:MTLSizeMake(4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void nc_encode_gdp_o_norm_conv(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                      const nc_layer_t *ly, uint32_t T, int save_spec)
+{
+    uint32_t cfg[20];
+    nc_fill_gdp_cfg(c, T, save_spec, cfg);
+    id<MTLBuffer> rep_rd = c->b_gdp_replay[c->gdp_rep_parity] ? c->b_gdp_replay[c->gdp_rep_parity] : c->b_db;
+    uint64_t rep_off = c->b_gdp_replay[0]
+        ? ((uint64_t)ly->gdp_idx * (uint64_t)c->gdp_rep_cap_t * NC_GDP_REP_STRIDE * sizeof(float))
+        : 0ULL;
+    [enc setComputePipelineState:c->p_gdp_o_norm_conv];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:c->b_gdp_o offset:0 atIndex:1];
+    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:2];
+    [enc setBuffer:ly->o_norm.buf offset:ly->o_norm.off atIndex:3];
+    [enc setBuffer:c->b_gdp_on offset:0 atIndex:4];
+    [enc setBuffer:ly->gdp_conv offset:0 atIndex:5];
+    [enc setBuffer:rep_rd offset:rep_off atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void nc_encode_gdp_conv_rec_tree_only(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+                                             const nc_layer_t *ly, uint32_t T,
+                                             const int *parents, id<MTLBuffer> tree_meta_buf,
+                                             uint64_t tcfg_off, int save_spec)
+{
+    uint32_t cfg[20];
+    nc_fill_gdp_cfg(c, T, save_spec, cfg);
+    id<MTLBuffer> rep_rd = c->b_gdp_replay[c->gdp_rep_parity] ? c->b_gdp_replay[c->gdp_rep_parity] : c->b_db;
+    id<MTLBuffer> rep_wr = c->b_gdp_replay[c->gdp_rep_parity ^ 1u] ? c->b_gdp_replay[c->gdp_rep_parity ^ 1u] : c->b_db;
+    uint64_t rep_off = c->b_gdp_replay[0]
+        ? ((uint64_t)ly->gdp_idx * (uint64_t)c->gdp_rep_cap_t * NC_GDP_REP_STRIDE * sizeof(float))
+        : 0ULL;
+    [enc setComputePipelineState:c->p_gdp_conv_rec_tree_192];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+    [enc setBuffer:c->b_db offset:0 atIndex:2];
+    [enc setBuffer:ly->gdp_conv offset:0 atIndex:3];
+    [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:4];
+    [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:5];
+    [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:6];
+    [enc setBuffer:ly->gdp_S offset:0 atIndex:7];
+    [enc setBuffer:c->b_gdp_o offset:0 atIndex:8];
+    [enc setBuffer:rep_rd offset:rep_off atIndex:9];
+    [enc setBuffer:rep_wr offset:rep_off atIndex:10];
+    if (tree_meta_buf) {
+        [enc setBuffer:tree_meta_buf offset:tcfg_off atIndex:11];
+    } else {
+        int32_t tcfg[28];
+        nc_fill_gdp_tcfg(T, parents, tcfg);
+        [enc setBytes:tcfg length:sizeof(tcfg) atIndex:11];
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(8, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void nc_encode_gdp_commit(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc)
+{
+    if (c->gdn_mode <= 0 || c->gdp_commit_n == 0u || !c->b_gdp_replay[0]) return;
+    uint32_t cfg[20];
+    memset(cfg, 0, sizeof(cfg));
+    cfg[1] = c->gdp_commit_n;
+    for (uint32_t p = 0; p < c->gdp_commit_n && p < 16u; p++) cfg[4 + p] = c->gdp_commit_path[p];
+    id<MTLBuffer> rep_rd = c->b_gdp_replay[c->gdp_rep_parity];
+    size_t rep_layer_bytes = (size_t)c->gdp_rep_cap_t * NC_GDP_REP_STRIDE * sizeof(float);
+    for (int g = 0; g < c->n_gdp; g++) {
+        nc_layer_t *ly = &c->layers[c->gdp_layers[g]];
+        uint64_t rep_off = (uint64_t)g * rep_layer_bytes;
+        [enc setComputePipelineState:c->p_gdp_commit_S];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+        [enc setBuffer:ly->gdp_S offset:0 atIndex:1];
+        [enc setBuffer:rep_rd offset:rep_off atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:c->p_gdp_commit_conv];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+        [enc setBuffer:ly->gdp_conv offset:0 atIndex:1];
+        [enc setBuffer:rep_rd offset:rep_off atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    nc_barrier(c, enc);
+    c->gdp_commit_n = 0;
+    c->gdp_pending_n = 0;
+}
+
+static void nc_run_gdp_commit_only(nc_ctx_t *c, double *out_gpu_sec)
+{
+    if (c->gdn_mode <= 0 || c->gdp_commit_n == 0u) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        nc_encode_gdp_commit(c, enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) {
+            fprintf(stderr, "METAL ERROR gdp_commit: %s\n", cb.error.localizedDescription.UTF8String);
+        }
+        if (out_gpu_sec) {
+            double dt = cb.GPUEndTime - cb.GPUStartTime;
+            if (dt > 0.0) *out_gpu_sec += dt;
+        }
+    }
+}
+
+static inline int nc_gdn_use_f1024(const nc_ctx_t *c, uint32_t T)
+{
+    if (c->gdn_mode == 2) return (T <= 4u);
+    if (c->gdn_mode == 3) return 1;
+    if (c->gdn_mode == 4) return (T == 1u);
+    return 0;
+}
+
 static void nc_encode_layer_fused_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li,
                                      uint32_t T, uint32_t pos0, int save_spec,
                                      int skip_read, int next_li, int final_h_mode,
-                                     const int *tree_tmeta, const uint32_t *tree_masks,
-                                     id<MTLBuffer> tree_meta_buf)
+                                     const int *tree_parents, const int *tree_tmeta,
+                                     const uint32_t *tree_masks, id<MTLBuffer> tree_meta_buf)
 {
     nc_layer_t *ly = &c->layers[li];
     if (ly->kind == 'E') return;
@@ -2016,6 +2377,79 @@ static void nc_encode_layer_fused_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder> e
     }
 
     if (ly->kind == 'M' && !ly->has_moe) {
+        if (c->gdn_mode > 0 && T <= 16u) {
+            int use_tree_gdn = (save_spec && T > 1u && T <= 8u && (tree_parents || tree_meta_buf));
+            int use_f1024 = (!use_tree_gdn && nc_gdn_use_f1024(c, T));
+            nc_enc_linear(c, enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
+            nc_encode_gdp_wdecay_gb(c, enc, ly, T);
+            nc_barrier(c, enc);
+
+            if (use_f1024) {
+                nc_encode_gdp_fused_1024(c, enc, ly, T, save_spec);
+                nc_barrier(c, enc);
+            } else {
+                if (use_tree_gdn) {
+                    nc_encode_gdp_conv_rec_tree_only(c, enc, ly, T, tree_parents, tree_meta_buf, 256, save_spec);
+                } else {
+                    nc_encode_gdp_conv_rec_96(c, enc, ly, T, save_spec);
+                }
+                nc_barrier(c, enc);
+                nc_encode_gdp_o_norm_conv(c, enc, ly, T, save_spec);
+                nc_barrier(c, enc);
+            }
+
+            nc_enc_linear(c, enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0);
+            nc_barrier(c, enc);
+
+            nc_enc_layer_epilogue(c, enc, ly->attn_w_logit, ly->attn_ret_logit,
+                                  c->b_tmp_d, c->b_tmp_d, 0, T, next_li, final_h_mode);
+            return;
+        }
+        if (c->gdn_mode > 0 && T > 16u) {
+            nc_enc_linear(c, enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
+            nc_encode_gdp_wdecay_gb(c, enc, ly, T);
+            nc_barrier(c, enc);
+
+            uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
+            [enc setComputePipelineState:c->p_gdp_conv_norm_pf2d];
+            [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+            [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+            [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+            [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(33, (T + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            nc_barrier(c, enc);
+
+            uint32_t rcfg[4] = { T, 0, 0, 0 };
+            [enc setComputePipelineState:c->p_gdp_rec_pf_v2];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+            [enc setBuffer:c->b_db offset:0 atIndex:2];
+            [enc setBuffer:ly->gdp_S offset:0 atIndex:3];
+            [enc setBuffer:c->b_gdp_o offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(8, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            nc_barrier(c, enc);
+
+            uint32_t ocfg[4] = { NC_GDP_TOTAL, T, 0, 0 };
+            [enc setComputePipelineState:c->p_gdp_onorm_pf];
+            [enc setBytes:ocfg length:sizeof(ocfg) atIndex:0];
+            [enc setBuffer:c->b_gdp_o offset:0 atIndex:1];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:2];
+            [enc setBuffer:ly->o_norm.buf offset:ly->o_norm.off atIndex:3];
+            [enc setBuffer:c->b_gdp_on offset:0 atIndex:4];
+            [enc setBuffer:ly->gdp_conv offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_H, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            nc_barrier(c, enc);
+
+            nc_enc_linear(c, enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0);
+            nc_barrier(c, enc);
+
+            nc_enc_layer_epilogue(c, enc, ly->attn_w_logit, ly->attn_ret_logit,
+                                  c->b_tmp_d, c->b_tmp_d, 0, T, next_li, final_h_mode);
+            return;
+        }
         nc_enc_linear(c, enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
         nc_enc_linear(c, enc, &ly->w_decay, c->b_norm_a, 0, c->b_db, 0, T, 0);
         nc_barrier(c, enc);
@@ -2111,6 +2545,209 @@ static void nc_encode_layer_fused_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder> e
     }
 
     if (ly->kind == 'M' && ly->has_moe) {
+        if (c->gdn_mode > 0 && T <= 16u) {
+            int use_tree_gdn = (save_spec && T > 1u && T <= 8u && (tree_parents || tree_meta_buf));
+            int use_f1024 = (!use_tree_gdn && nc_gdn_use_f1024(c, T));
+            nc_enc_linear(c, enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
+            nc_encode_gdp_wdecay_gb(c, enc, ly, T);
+            nc_enc_linear(c, enc, &ly->gate, c->b_norm_b, 0, c->b_router_logits, 0, T, 0);
+            nc_enc_linear(c, enc, &ly->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, T, 0);
+            nc_barrier(c, enc);
+
+            if (use_f1024) {
+                nc_encode_gdp_fused_1024(c, enc, ly, T, save_spec);
+                nc_enc_router_step(c, enc, ly, T);
+                nc_barrier(c, enc);
+
+                nc_enc_linear(c, enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0);
+                if (T <= 8) {
+                    nc_enc_moe_w1_step(c, enc, ly, T);
+                } else {
+                    nc_enc_moe_sort_step(c, enc, T);
+                }
+                nc_barrier(c, enc);
+
+                uint32_t wcfg[4] = { NC_DIM, T, 0, 0 };
+                [enc setComputePipelineState:c->p_wide_write_read_norm];
+                [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
+                [enc setBuffer:c->b_streams offset:0 atIndex:1];
+                [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+                [enc setBuffer:c->b_tmp_d offset:0 atIndex:3];
+                [enc setBuffer:ly->attn_w_logit.buf offset:ly->attn_w_logit.off atIndex:4];
+                [enc setBuffer:ly->attn_ret_logit.buf offset:ly->attn_ret_logit.off atIndex:5];
+                [enc setBuffer:ly->ffn_r_logit.buf offset:ly->ffn_r_logit.off atIndex:6];
+                [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:7];
+                [enc setBuffer:c->b_norm_a offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (T <= 8) {
+                    nc_enc_moe_w2_step(c, enc, ly, T);
+                } else {
+                    nc_enc_moe_gather_step(c, enc, T);
+                }
+                nc_barrier(c, enc);
+
+                nc_enc_linear(c, enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
+                if (T <= 8) {
+                    nc_enc_moe_red10_step(c, enc, ly, T);
+                } else {
+                    nc_enc_moe_w1_step(c, enc, ly, T);
+                }
+                nc_barrier(c, enc);
+
+                nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
+                if (T <= 8) {
+                    nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
+                } else {
+                    nc_enc_moe_w2_step(c, enc, ly, T);
+                }
+                nc_barrier(c, enc);
+
+                if (T > 8) {
+                    nc_enc_moe_red10_step(c, enc, ly, T);
+                    nc_barrier(c, enc);
+                    nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
+                    nc_barrier(c, enc);
+                }
+            } else {
+                if (use_tree_gdn) {
+                    nc_encode_gdp_conv_rec_tree_only(c, enc, ly, T, tree_parents, tree_meta_buf, 256, save_spec);
+                } else {
+                    nc_encode_gdp_conv_rec_96(c, enc, ly, T, save_spec);
+                }
+                nc_enc_router_step(c, enc, ly, T);
+                nc_barrier(c, enc);
+
+                nc_encode_gdp_o_norm_conv(c, enc, ly, T, save_spec);
+                if (T <= 8) {
+                    nc_enc_moe_w1_step(c, enc, ly, T);
+                } else {
+                    nc_enc_moe_sort_step(c, enc, T);
+                }
+                nc_barrier(c, enc);
+
+                nc_enc_linear(c, enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0);
+                if (T <= 8) {
+                    nc_enc_moe_w2_step(c, enc, ly, T);
+                } else {
+                    nc_enc_moe_gather_step(c, enc, T);
+                }
+                nc_barrier(c, enc);
+
+                uint32_t wcfg[4] = { NC_DIM, T, 0, 0 };
+                [enc setComputePipelineState:c->p_wide_write_read_norm];
+                [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
+                [enc setBuffer:c->b_streams offset:0 atIndex:1];
+                [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+                [enc setBuffer:c->b_tmp_d offset:0 atIndex:3];
+                [enc setBuffer:ly->attn_w_logit.buf offset:ly->attn_w_logit.off atIndex:4];
+                [enc setBuffer:ly->attn_ret_logit.buf offset:ly->attn_ret_logit.off atIndex:5];
+                [enc setBuffer:ly->ffn_r_logit.buf offset:ly->ffn_r_logit.off atIndex:6];
+                [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:7];
+                [enc setBuffer:c->b_norm_a offset:0 atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (T <= 8) {
+                    nc_enc_moe_red10_step(c, enc, ly, T);
+                } else {
+                    nc_enc_moe_w1_step(c, enc, ly, T);
+                }
+                nc_barrier(c, enc);
+
+                nc_enc_linear(c, enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
+                if (T <= 8) {
+                    nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
+                } else {
+                    nc_enc_moe_w2_step(c, enc, ly, T);
+                }
+                nc_barrier(c, enc);
+
+                nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
+                if (T > 8) nc_enc_moe_red10_step(c, enc, ly, T);
+                nc_barrier(c, enc);
+
+                if (T > 8) {
+                    nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
+                    nc_barrier(c, enc);
+                }
+            }
+
+            nc_enc_layer_epilogue(c, enc, ly->ffn_w_logit, ly->ffn_ret_logit,
+                                  c->b_tmp_d3, c->b_tmp_d2, 1, T, next_li, final_h_mode);
+            return;
+        }
+        if (c->gdn_mode > 0 && T > 16u) {
+            nc_enc_linear(c, enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
+            nc_encode_gdp_wdecay_gb(c, enc, ly, T);
+            nc_enc_linear(c, enc, &ly->gate, c->b_norm_b, 0, c->b_router_logits, 0, T, 0);
+            nc_enc_linear(c, enc, &ly->lat_down, c->b_norm_b, 0, c->b_lat_in, 0, T, 0);
+            nc_barrier(c, enc);
+
+            uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
+            [enc setComputePipelineState:c->p_gdp_conv_norm_pf2d];
+            [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+            [enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+            [enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+            [enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(33, (T + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            nc_enc_router_step(c, enc, ly, T);
+            nc_barrier(c, enc);
+
+            uint32_t rcfg[4] = { T, 0, 0, 0 };
+            [enc setComputePipelineState:c->p_gdp_rec_pf_v2];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+            [enc setBuffer:c->b_db offset:0 atIndex:2];
+            [enc setBuffer:ly->gdp_S offset:0 atIndex:3];
+            [enc setBuffer:c->b_gdp_o offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(8, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            nc_enc_moe_sort_step(c, enc, T);
+            nc_barrier(c, enc);
+
+            uint32_t ocfg[4] = { NC_GDP_TOTAL, T, 0, 0 };
+            [enc setComputePipelineState:c->p_gdp_onorm_pf];
+            [enc setBytes:ocfg length:sizeof(ocfg) atIndex:0];
+            [enc setBuffer:c->b_gdp_o offset:0 atIndex:1];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:2];
+            [enc setBuffer:ly->o_norm.buf offset:ly->o_norm.off atIndex:3];
+            [enc setBuffer:c->b_gdp_on offset:0 atIndex:4];
+            [enc setBuffer:ly->gdp_conv offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(NC_GDP_H, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            nc_enc_moe_gather_step(c, enc, T);
+            nc_barrier(c, enc);
+
+            nc_enc_linear(c, enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0);
+            nc_enc_moe_w1_step(c, enc, ly, T);
+            nc_barrier(c, enc);
+
+            uint32_t wcfg[4] = { NC_DIM, T, 0, 0 };
+            [enc setComputePipelineState:c->p_wide_write_read_norm];
+            [enc setBytes:wcfg length:sizeof(wcfg) atIndex:0];
+            [enc setBuffer:c->b_streams offset:0 atIndex:1];
+            [enc setBuffer:c->b_tmp_d offset:0 atIndex:2];
+            [enc setBuffer:c->b_tmp_d offset:0 atIndex:3];
+            [enc setBuffer:ly->attn_w_logit.buf offset:ly->attn_w_logit.off atIndex:4];
+            [enc setBuffer:ly->attn_ret_logit.buf offset:ly->attn_ret_logit.off atIndex:5];
+            [enc setBuffer:ly->ffn_r_logit.buf offset:ly->ffn_r_logit.off atIndex:6];
+            [enc setBuffer:ly->ffn_norm.buf offset:ly->ffn_norm.off atIndex:7];
+            [enc setBuffer:c->b_norm_a offset:0 atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            nc_enc_moe_w2_step(c, enc, ly, T);
+            nc_barrier(c, enc);
+
+            nc_enc_linear(c, enc, &ly->sh_w1, c->b_norm_a, 0, c->b_dense_hid, 0, T, 1);
+            nc_enc_moe_red10_step(c, enc, ly, T);
+            nc_barrier(c, enc);
+
+            nc_enc_linear(c, enc, &ly->sh_w2, c->b_dense_hid, 0, c->b_tmp_d2, 0, T, 0);
+            nc_enc_linear(c, enc, &ly->lat_up, c->b_lat_norm, 0, c->b_tmp_d3, 0, T, 0);
+            nc_barrier(c, enc);
+
+            nc_enc_layer_epilogue(c, enc, ly->ffn_w_logit, ly->ffn_ret_logit,
+                                  c->b_tmp_d3, c->b_tmp_d2, 1, T, next_li, final_h_mode);
+            return;
+        }
         nc_enc_linear(c, enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0);
         nc_enc_linear(c, enc, &ly->w_decay, c->b_norm_a, 0, c->b_db, 0, T, 0);
         nc_enc_linear(c, enc, &ly->gate, c->b_norm_b, 0, c->b_router_logits, 0, T, 0);
@@ -2337,12 +2974,12 @@ static void nc_encode_layer_fused(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                                   uint32_t T, uint32_t pos0, int save_spec,
                                   int skip_read, int next_li, int final_h_mode)
 {
-    nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, skip_read, next_li, final_h_mode, NULL, NULL, nil);
+    nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, skip_read, next_li, final_h_mode, NULL, NULL, NULL, nil);
 }
 
 static void nc_encode_layer(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int li, uint32_t T, uint32_t pos0, int save_spec)
 {
-    nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, 0, -1, 0, NULL, NULL, nil);
+    nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, 0, -1, 0, NULL, NULL, NULL, nil);
 }
 
 static void nc_encode_gdp_rollback(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc, int slot)
@@ -2563,9 +3200,10 @@ static void nc_encode_draft_lm_head_topk(nc_ctx_t *c, id<MTLComputeCommandEncode
 static void nc_encode_full_model_cpu_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
                                         uint32_t T, uint32_t pos0, int save_spec,
                                         int compute_logits, int save_all_h, float sample_delta,
-                                        const int *tree_tmeta, const uint32_t *tree_masks,
-                                        id<MTLBuffer> tree_meta_buf)
+                                        const int *tree_parents, const int *tree_tmeta,
+                                        const uint32_t *tree_masks, id<MTLBuffer> tree_meta_buf)
 {
+    if (c->gdn_mode > 0 && save_spec && T > 1u && T <= 16u) nc_ensure_gdp_replay(c, T);
     int need_final_h = (compute_logits || save_all_h);
     int first = 1;
     for (int li = 0; li < NC_NLAYERS; li++) {
@@ -2574,7 +3212,8 @@ static void nc_encode_full_model_cpu_ex(nc_ctx_t *c, id<MTLComputeCommandEncoder
         first = 0;
         int nli = c->next_active[li];
         int fh = (nli < 0 && need_final_h) ? 1 : 0;
-        nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, skip_read, nli, fh, tree_tmeta, tree_masks, tree_meta_buf);
+        nc_encode_layer_fused_ex(c, enc, li, T, pos0, save_spec, skip_read, nli, fh,
+                                 tree_parents, tree_tmeta, tree_masks, tree_meta_buf);
     }
     if (compute_logits) {
         if (save_all_h && save_spec) {
@@ -2590,7 +3229,7 @@ static void nc_encode_full_model_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> e
                                      uint32_t T, uint32_t pos0, int save_spec,
                                      int compute_logits, int save_all_h, float sample_delta)
 {
-    nc_encode_full_model_cpu_ex(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta, NULL, NULL, nil);
+    nc_encode_full_model_cpu_ex(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta, NULL, NULL, NULL, nil);
 }
 
 static void nc_encode_mtp_kv_last_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
@@ -2943,7 +3582,8 @@ static int32_t nc_mtp_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t
     @autoreleasepool {
         id<MTLCommandBuffer> cb = nil;
         id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-        if (gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+        if (c->gdn_mode == 0 && gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+        else if (c->gdn_mode > 0 && gdp_rollback_slot == -2) nc_encode_gdp_commit(c, enc);
         nc_encode_mtp_layer_cpu(c, enc, T, pos0, h_buf, h_off,
                                 c->b_mtp_h, 0, compute_logits, c->b_argmax_out, 0);
         [enc endEncoding];
@@ -2971,6 +3611,7 @@ static void nc_forward_verify_ex(nc_ctx_t *c, const int32_t *ids, uint32_t T, ui
         nc_encode_full_model_cpu(c, enc, T, pos0, 1, 1, 1, sample_delta);
         [enc endEncoding];
         [cb commit];
+        nc_gdp_on_model_commit(c, T, 1);
         [cb waitUntilCompleted];
         if (cb.error) {
             fprintf(stderr, "METAL ERROR verify: %s\n", cb.error.localizedDescription.UTF8String);
@@ -3018,7 +3659,8 @@ static id<MTLCommandBuffer> nc_mtp_step_root_launch(nc_ctx_t *c, const int32_t *
     nc_fill_mtp_emb_cpu(c, ids, T);
     id<MTLCommandBuffer> cb = nil;
     id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-    if (gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+    if (c->gdn_mode == 0 && gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
+    else if (c->gdn_mode > 0 && gdp_rollback_slot == -2) nc_encode_gdp_commit(c, enc);
     if (compact_mqa && win_path) nc_encode_mqa_kv_compact(c, enc, pos0, win_path, T);
     nc_encode_mtp_kv_last_cpu(c, enc, T, pos0, h_buf, h_off, c->b_mtp_h_tree, 0, compute_logits, k_out);
     uint32_t seq = 0;
@@ -3098,7 +3740,8 @@ static id<MTLCommandBuffer> nc_build_model_cb(nc_ctx_t *c, uint32_t T, uint32_t 
     id<MTLCommandBuffer> cb = nil;
     @autoreleasepool {
         id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-        if (rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
+        if (c->gdn_mode == 0 && rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
+        else if (c->gdn_mode > 0 && rollback_slot == -2) nc_encode_gdp_commit(c, enc);
         nc_encode_full_model_cpu(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta);
         if (sent_target > 0) nc_encode_sentinel(c, enc, 0, sent_target);
         [enc endEncoding];
@@ -3107,11 +3750,13 @@ static id<MTLCommandBuffer> nc_build_model_cb(nc_ctx_t *c, uint32_t T, uint32_t 
 }
 
 static id<MTLCommandBuffer> nc_preencode_verify_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
-                                                   float sample_delta, uint32_t *out_seq)
+                                                   int use_tree_meta, float sample_delta,
+                                                   uint32_t *out_seq)
 {
     id<MTLCommandBuffer> cb = nil;
     id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-    nc_encode_full_model_cpu_ex(c, enc, T, pos0, 1, 1, 1, sample_delta, NULL, NULL, c->b_tree_meta);
+    nc_encode_full_model_cpu_ex(c, enc, T, pos0, 1, 1, 1, sample_delta,
+                                NULL, NULL, NULL, use_tree_meta ? c->b_tree_meta : nil);
     uint32_t seq = 0;
     if (c->use_spin && out_seq) {
         seq = ++c->ver_sent_seq;
@@ -3127,7 +3772,8 @@ static void nc_mtp_finalize_state(nc_ctx_t *c, uint32_t pos0, int T_prev, int is
                                   __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
 {
     int win_node = win_path[m_acc - 1u];
-    int rb_slot = (win_node < T_prev - 1) ? win_node : -1;
+    int need_gdp_commit = (c->gdn_mode > 0 && c->gdp_commit_n > 0u);
+    int rb_slot = (c->gdn_mode == 0 && win_node < T_prev - 1) ? win_node : -1;
     int need_cmp = 0;
     if (is_tree && m_acc > 1u) {
         for (uint32_t j = 0; j < m_acc; j++) {
@@ -3135,7 +3781,7 @@ static void nc_mtp_finalize_state(nc_ctx_t *c, uint32_t pos0, int T_prev, int is
         }
     }
     int need_mtp = (m_acc > 1u);
-    if (rb_slot < 0 && !need_cmp && !need_mtp) return;
+    if (rb_slot < 0 && !need_gdp_commit && !need_cmp && !need_mtp) return;
     if (need_mtp) {
         nc_fill_mtp_emb_cpu(c, v_ids_win + 1, m_acc - 1u);
         const float *hf = (const float *)c->b_h_final.contents;
@@ -3148,6 +3794,7 @@ static void nc_mtp_finalize_state(nc_ctx_t *c, uint32_t pos0, int T_prev, int is
         id<MTLCommandBuffer> cb = nil;
         id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
         if (rb_slot >= 0) nc_encode_gdp_rollback(c, enc, rb_slot);
+        if (need_gdp_commit) nc_encode_gdp_commit(c, enc);
         if (need_cmp) nc_encode_mqa_kv_compact(c, enc, pos0, win_path, m_acc);
         if (need_mtp) {
             nc_encode_mtp_kv_last_cpu(c, enc, m_acc - 1u, pos0, c->b_mtp_h, 0, c->b_mtp_h_tree, 0, 0, 1u);
@@ -3157,8 +3804,9 @@ static void nc_mtp_finalize_state(nc_ctx_t *c, uint32_t pos0, int T_prev, int is
 }
 
 static void nc_forward_verify_tree(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
-                                   int is_tree, const int *tmeta, const uint32_t *tree_masks,
-                                   float sample_delta, int32_t *out_preds,
+                                   int is_tree, const int *tree_parents, const int *tmeta,
+                                   const uint32_t *tree_masks, float sample_delta,
+                                   int32_t *out_preds,
                                    __strong id<MTLCommandBuffer> *pre_cbs, const uint32_t *pre_seqs,
                                    __strong id<MTLCommandBuffer> *prev_cb, double *out_gpu_sec)
 {
@@ -3166,6 +3814,9 @@ static void nc_forward_verify_tree(nc_ctx_t *c, const int32_t *ids, uint32_t T, 
     if (c->b_tree_meta) {
         memcpy(c->b_tree_meta.contents, tmeta, 24 * sizeof(int));
         memcpy((uint8_t *)c->b_tree_meta.contents + 128, tree_masks, (size_t)T * sizeof(uint32_t));
+        if (c->gdn_mode > 0 && T <= 8u) {
+            nc_fill_gdp_tcfg(T, tree_parents, (int32_t *)((uint8_t *)c->b_tree_meta.contents + 256));
+        }
     }
     id<MTLCommandBuffer> hit_cb = (pre_cbs && T <= NC_MAX_SPEC_T) ? pre_cbs[T] : nil;
     uint32_t hit_seq = (hit_cb && pre_seqs) ? pre_seqs[T] : 0;
@@ -3175,6 +3826,7 @@ static void nc_forward_verify_tree(nc_ctx_t *c, const int32_t *ids, uint32_t T, 
     volatile _Atomic uint32_t *sent = (volatile _Atomic uint32_t *)c->b_sentinel.contents;
     if (hit_cb) {
         [hit_cb commit];
+        nc_gdp_on_model_commit(c, T, 1);
         if (c->use_spin && prev_cb && hit_seq != 0) {
             nc_spin_wait_cb(hit_cb, &sent[1], hit_seq);
             nc_collect_gpu_time(*prev_cb, out_gpu_sec);
@@ -3188,6 +3840,7 @@ static void nc_forward_verify_tree(nc_ctx_t *c, const int32_t *ids, uint32_t T, 
             id<MTLCommandBuffer> cb = nil;
             id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
             nc_encode_full_model_cpu_ex(c, enc, T, pos0, 1, 1, 1, sample_delta,
+                                        is_tree ? tree_parents : NULL,
                                         is_tree ? tmeta : NULL,
                                         is_tree ? tree_masks : NULL,
                                         nil);
@@ -3196,12 +3849,14 @@ static void nc_forward_verify_tree(nc_ctx_t *c, const int32_t *ids, uint32_t T, 
                 nc_encode_sentinel(c, enc, 1, seq);
                 [enc endEncoding];
                 [cb commit];
+                nc_gdp_on_model_commit(c, T, 1);
                 nc_spin_wait_cb(cb, &sent[1], seq);
                 nc_collect_gpu_time(*prev_cb, out_gpu_sec);
                 *prev_cb = cb;
             } else {
                 [enc endEncoding];
                 [cb commit];
+                nc_gdp_on_model_commit(c, T, 1);
                 [cb waitUntilCompleted];
                 nc_collect_gpu_time(cb, out_gpu_sec);
             }
@@ -3254,6 +3909,9 @@ static int32_t nc_forward_chunk_ex(nc_ctx_t *c, const int32_t *ids, uint32_t T, 
                                    int compute_logits, int save_all_h, float sample_delta,
                                    double *out_gpu_sec)
 {
+    if (c->gdn_mode > 0 && c->gdp_commit_n > 0u && (T > 16u || c->debug || c->cb_splits > 1)) {
+        nc_run_gdp_commit_only(c, out_gpu_sec);
+    }
     if (c->debug) {
         nc_fill_embed_cpu(c, ids, T);
         for (int li = 0; li < NC_NLAYERS; li++) {
@@ -3328,6 +3986,7 @@ static int32_t nc_forward_chunk_ex(nc_ctx_t *c, const int32_t *ids, uint32_t T, 
             nc_encode_full_model_cpu(c, enc, T, pos0, 0, compute_logits, save_all_h, sample_delta);
             [enc endEncoding];
             [cb commit];
+            nc_gdp_on_model_commit(c, T, 0);
             [cb waitUntilCompleted];
             if (cb.error) fprintf(stderr, "METAL ERROR forward: %s\n", cb.error.localizedDescription.UTF8String);
             if (out_gpu_sec) {
@@ -3438,30 +4097,64 @@ static void nc_profile_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_
             } \
         } while (0)
         NC_TIME_PF("wqkv_gate", nc_enc_linear(c, _enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0));
-        NC_TIME_PF("gdp_conv", {
-            uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
-            [_enc setComputePipelineState:c->p_gdp_conv];
-            [_enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
-            [_enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
-            [_enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
-            [_enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
-            [_enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
-            [_enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
-            [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
-            [_enc dispatchThreads:MTLSizeMake(NC_GDP_QKV_C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        });
-        NC_TIME_PF("gdp_rec", {
-            uint32_t rcfg[4] = { T, 0, 0, 0 };
-            [_enc setComputePipelineState:c->p_gdp_rec];
-            [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
-            [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
-            [_enc setBuffer:c->b_db offset:0 atIndex:2];
-            [_enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
-            [_enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
-            [_enc setBuffer:ly->gdp_S offset:0 atIndex:5];
-            [_enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
-            [_enc dispatchThreadgroups:MTLSizeMake(NC_GDP_V / 4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        });
+        if (c->gdn_mode > 0 && T > 16u) {
+            NC_TIME_PF("w_decay_gb", nc_encode_gdp_wdecay_gb(c, _enc, ly, T));
+            NC_TIME_PF("gdp_conv2d", {
+                uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
+                [_enc setComputePipelineState:c->p_gdp_conv_norm_pf2d];
+                [_enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+                [_enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+                [_enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+                [_enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+                [_enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+                [_enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+                [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+                [_enc dispatchThreadgroups:MTLSizeMake(33, (T + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+            NC_TIME_PF("gdp_rec_v2", {
+                uint32_t rcfg[4] = { T, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_gdp_rec_pf_v2];
+                [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+                [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+                [_enc setBuffer:c->b_db offset:0 atIndex:2];
+                [_enc setBuffer:ly->gdp_S offset:0 atIndex:3];
+                [_enc setBuffer:c->b_gdp_o offset:0 atIndex:4];
+                [_enc dispatchThreadgroups:MTLSizeMake(8, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+        } else if (c->gdn_mode > 0) {
+            NC_TIME_PF("w_decay_gb", nc_encode_gdp_wdecay_gb(c, _enc, ly, T));
+            if (nc_gdn_use_f1024(c, T)) {
+                NC_TIME_PF("gdp_f1024", nc_encode_gdp_fused_1024(c, _enc, ly, T, 0));
+            } else {
+                NC_TIME_PF("gdp_cr96", nc_encode_gdp_conv_rec_96(c, _enc, ly, T, 0));
+                NC_TIME_PF("gdp_onorm_c", nc_encode_gdp_o_norm_conv(c, _enc, ly, T, 0));
+            }
+        } else {
+            NC_TIME_PF("gdp_conv", {
+                uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
+                [_enc setComputePipelineState:c->p_gdp_conv];
+                [_enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+                [_enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+                [_enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+                [_enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+                [_enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+                [_enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+                [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+                [_enc dispatchThreads:MTLSizeMake(NC_GDP_QKV_C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            NC_TIME_PF("gdp_rec", {
+                uint32_t rcfg[4] = { T, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_gdp_rec];
+                [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+                [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+                [_enc setBuffer:c->b_db offset:0 atIndex:2];
+                [_enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+                [_enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+                [_enc setBuffer:ly->gdp_S offset:0 atIndex:5];
+                [_enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
+                [_enc dispatchThreadgroups:MTLSizeMake(NC_GDP_V / 4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+        }
         NC_TIME_PF("wo", nc_enc_linear(c, _enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0));
         NC_TIME_PF("moe_sort+gath", {
             uint32_t np = T * NC_MOE_K;
@@ -3527,31 +4220,41 @@ static void nc_profile_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_
             } \
         } while (0)
         NC_TIME_OP("wqkv_gate", nc_enc_linear(c, _enc, &ly->wqkv_gate, c->b_norm_a, 0, c->b_qkv_gate, 0, T, 0));
-        NC_TIME_OP("w_decay", nc_enc_linear(c, _enc, &ly->w_decay, c->b_norm_a, 0, c->b_db, 0, T, 0));
-        NC_TIME_OP("gdp_conv", {
-            uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
-            [_enc setComputePipelineState:c->p_gdp_conv];
-            [_enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
-            [_enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
-            [_enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
-            [_enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
-            [_enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
-            [_enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
-            [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
-            [_enc dispatchThreads:MTLSizeMake(NC_GDP_QKV_C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        });
-        NC_TIME_OP("gdp_rec", {
-            uint32_t rcfg[4] = { T, 0, 0, 0 };
-            [_enc setComputePipelineState:c->p_gdp_rec];
-            [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
-            [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
-            [_enc setBuffer:c->b_db offset:0 atIndex:2];
-            [_enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
-            [_enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
-            [_enc setBuffer:ly->gdp_S offset:0 atIndex:5];
-            [_enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
-            [_enc dispatchThreadgroups:MTLSizeMake(NC_GDP_V / 4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        });
+        if (c->gdn_mode > 0) {
+            NC_TIME_OP("w_decay_gb", nc_encode_gdp_wdecay_gb(c, _enc, ly, T));
+            if (nc_gdn_use_f1024(c, T)) {
+                NC_TIME_OP("gdp_f1024", nc_encode_gdp_fused_1024(c, _enc, ly, T, 0));
+            } else {
+                NC_TIME_OP("gdp_cr96", nc_encode_gdp_conv_rec_96(c, _enc, ly, T, 0));
+                NC_TIME_OP("gdp_onorm_c", nc_encode_gdp_o_norm_conv(c, _enc, ly, T, 0));
+            }
+        } else {
+            NC_TIME_OP("w_decay", nc_enc_linear(c, _enc, &ly->w_decay, c->b_norm_a, 0, c->b_db, 0, T, 0));
+            NC_TIME_OP("gdp_conv", {
+                uint32_t ccfg[4] = { T, NC_GDP_TOTAL, 0, 0 };
+                [_enc setComputePipelineState:c->p_gdp_conv];
+                [_enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+                [_enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+                [_enc setBuffer:ly->gdp_conv offset:0 atIndex:2];
+                [_enc setBuffer:ly->q_conv.buf offset:ly->q_conv.off atIndex:3];
+                [_enc setBuffer:ly->k_conv.buf offset:ly->k_conv.off atIndex:4];
+                [_enc setBuffer:ly->v_conv.buf offset:ly->v_conv.off atIndex:5];
+                [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:6];
+                [_enc dispatchThreads:MTLSizeMake(NC_GDP_QKV_C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            });
+            NC_TIME_OP("gdp_rec", {
+                uint32_t rcfg[4] = { T, 0, 0, 0 };
+                [_enc setComputePipelineState:c->p_gdp_rec];
+                [_enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+                [_enc setBuffer:c->b_qkv_conv offset:0 atIndex:1];
+                [_enc setBuffer:c->b_db offset:0 atIndex:2];
+                [_enc setBuffer:ly->a_log.buf offset:ly->a_log.off atIndex:3];
+                [_enc setBuffer:ly->dt_bias.buf offset:ly->dt_bias.off atIndex:4];
+                [_enc setBuffer:ly->gdp_S offset:0 atIndex:5];
+                [_enc setBuffer:c->b_gdp_o offset:0 atIndex:6];
+                [_enc dispatchThreadgroups:MTLSizeMake(NC_GDP_V / 4, NC_GDP_H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            });
+        }
         NC_TIME_OP("wo", nc_enc_linear(c, _enc, &ly->wo, c->b_gdp_on, 0, c->b_tmp_d, 0, T, 0));
         NC_TIME_OP("gate", nc_enc_linear(c, _enc, &ly->gate, c->b_norm_b, 0, c->b_router_logits, 0, T, 0));
         NC_TIME_OP("router_top10", {
@@ -4248,7 +4951,7 @@ static void nc_spec_build_tree(nc_ctx_t *c, nc_radix_cache_t *radix,
                 c, 1, pos, (uint32_t)kv_used, (uint32_t)h_used,
                 &rtok, &hsrc, &kmsk, k_out, (c->use_spin && prev_mtp_cb) ? &rseq : NULL);
             if (d == 1 && c->use_preencode && pre_cbs && pre_seqs && cur_d + 1 <= NC_MAX_SPEC_T && !pre_cbs[cur_d + 1]) {
-                pre_cbs[cur_d + 1] = nc_preencode_verify_cb(c, (uint32_t)(cur_d + 1), pos, sample_delta, &pre_seqs[cur_d + 1]);
+                pre_cbs[cur_d + 1] = nc_preencode_verify_cb(c, (uint32_t)(cur_d + 1), pos, 0, sample_delta, &pre_seqs[cur_d + 1]);
             }
             nc_mtp_step_root_wait(c, rcb, rseq, prev_mtp_cb, gpu_mtp);
             kv_used++;
@@ -4342,7 +5045,7 @@ static void nc_spec_build_tree(nc_ctx_t *c, nc_radix_cache_t *radix,
                 c, (uint32_t)B, pos, (uint32_t)kv_used, (uint32_t)h_used,
                 r_toks, r_hsrc, r_kmsk, k_out, (c->use_spin && prev_mtp_cb) ? &rseq : NULL);
             if (d == 1 && c->use_preencode && pre_cbs && pre_seqs && st_n <= NC_MAX_SPEC_T && !pre_cbs[st_n]) {
-                pre_cbs[st_n] = nc_preencode_verify_cb(c, (uint32_t)st_n, pos, sample_delta, &pre_seqs[st_n]);
+                pre_cbs[st_n] = nc_preencode_verify_cb(c, (uint32_t)st_n, pos, 1, sample_delta, &pre_seqs[st_n]);
             }
             nc_mtp_step_root_wait(c, rcb, rseq, prev_mtp_cb, gpu_mtp);
             kv_used += B;
@@ -4511,7 +5214,7 @@ static void nc_spec_build_tree(nc_ctx_t *c, nc_radix_cache_t *radix,
         if (c->use_preencode && pre_cbs && pre_seqs && r == 0 && pos >= 64u) {
             int t_cand = (hint_t >= 2 && hint_t <= T_lim) ? hint_t : T_lim;
             if (t_cand >= 2 && t_cand <= NC_MAX_SPEC_T && !pre_cbs[t_cand]) {
-                pre_cbs[t_cand] = nc_preencode_verify_cb(c, (uint32_t)t_cand, pos, sample_delta, &pre_seqs[t_cand]);
+                pre_cbs[t_cand] = nc_preencode_verify_cb(c, (uint32_t)t_cand, pos, 1, sample_delta, &pre_seqs[t_cand]);
             }
         }
         nc_mtp_step_root_wait(c, rcb, rseq, prev_mtp_cb, gpu_mtp);
@@ -4900,6 +5603,10 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 nc_reset_states(c);
                 nc_radix_mark_gdn_dirty(eng->radix);
                 cached_prefix = 0;
+            } else {
+                c->gdp_rep_parity = 0;
+                c->gdp_pending_n = 0;
+                c->gdp_commit_n = 0;
             }
         } else {
             nc_reset_states(c);
@@ -5059,6 +5766,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         cur_cb = nc_build_model_cb(c, 1, pos, 0, 1, 0, -1, cur_seq, sample_delta);
                     }
                     [cur_cb commit];
+                    nc_gdp_on_model_commit(c, 1, 0);
                     if (eng->live_ids && pos < eng->live_cap) {
                         eng->live_ids[pos] = next;
                         eng->live_len = (size_t)pos + 1;
@@ -5185,7 +5893,8 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     int32_t v_pred[NC_MAX_SPEC_T];
                     if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, T_v);
                     nc_forward_verify_tree(c, plan.v_ids, T_v, pos, plan.is_tree,
-                                           plan.tmeta, plan.v_tree_mask, sample_delta, v_pred,
+                                           plan.v_parent, plan.tmeta, plan.v_tree_mask,
+                                           sample_delta, v_pred,
                                            pre_cbs, pre_seqs, &prev_ver_cb, &gpu_ver);
                     n_verify_steps++;
                     sum_tree_t += plan.T;
@@ -5207,7 +5916,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
 
                     if (!will_stop) {
                         int win_node = win_path[n_acc - 1];
-                        int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                        if (c->gdn_mode > 0) nc_set_gdp_commit_path_i(c, win_path, (uint32_t)n_acc);
+                        size_t next_live_len = (size_t)pos + (size_t)n_acc;
+                        int want_dec_ckpt = (eng->radix && eng->live_ids && next_live_len <= eng->live_cap &&
+                            (next_live_len - last_dec_ckpt >= 1024 ||
+                             (n_acc > 0 && plan.v_ids[win_node] == 35 && next_live_len > last_dec_ckpt + 32)));
+                        int rollback_slot = (c->gdn_mode > 0)
+                            ? (want_dec_ckpt ? -2 : -1)
+                            : ((win_node < plan.T - 1) ? win_node : -1);
                         int contig = 1;
                         for (int j = 0; j < n_acc; j++) {
                             if (win_path[j] != j) { contig = 0; break; }
@@ -5242,16 +5958,16 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                             for (int j = 0; j < n_acc && pos + (uint32_t)j < eng->live_cap; j++) {
                                 eng->live_ids[pos + (uint32_t)j] = plan.v_ids[win_path[j]];
                             }
-                            eng->live_len = (size_t)pos + (size_t)n_acc;
+                            eng->live_len = next_live_len;
                         }
                         nc_mtp_step_root_wait(c, root_cb, root_seq, &prev_mtp_cb, &gpu_mtp);
                         pos += (uint32_t)n_acc;
                         cur_tok = acc_pred[k];
                         if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
-                            (cb_abort || eng->live_len - last_dec_ckpt >= 1024 ||
-                             (n_acc > 0 && plan.v_ids[win_node] == 35 && eng->live_len > last_dec_ckpt + 32))) {
+                            (cb_abort || want_dec_ckpt)) {
                             if (prev_ver_cb) [prev_ver_cb waitUntilCompleted];
                             if (prev_mtp_cb) [prev_mtp_cb waitUntilCompleted];
+                            if (c->gdn_mode > 0 && c->gdp_commit_n > 0u) nc_run_gdp_commit_only(c, &gpu_mtp);
                             const float *h_last = (const float *)c->b_h_final.contents + (size_t)win_node * NC_DIM;
                             nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
                                             h_last, NC_RADIX_PRIO_DECODE);
@@ -5280,6 +5996,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         uint32_t m_acc = (uint32_t)((emitted + 1 <= n_acc) ? (emitted + 1) : n_acc);
                         int32_t v_win[NC_MAX_SPEC_T];
                         for (uint32_t j = 0; j < m_acc; j++) v_win[j] = plan.v_ids[win_path[j]];
+                        if (c->gdn_mode > 0) nc_set_gdp_commit_path_i(c, win_path, m_acc);
                         if (m_acc > 1u && eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, m_acc - 1u);
                         nc_mtp_finalize_state(c, pos, plan.T, plan.is_tree, win_path, v_win, m_acc,
                                               &prev_mtp_cb, &gpu_mtp);
@@ -5294,6 +6011,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                             eng->live_len <= eng->live_cap) {
                             if (prev_ver_cb) [prev_ver_cb waitUntilCompleted];
                             if (prev_mtp_cb) [prev_mtp_cb waitUntilCompleted];
+                            if (c->gdn_mode > 0 && c->gdp_commit_n > 0u) nc_run_gdp_commit_only(c, &gpu_mtp);
                             int wn = win_path[m_acc - 1u];
                             const float *h_last = (const float *)c->b_h_final.contents + (size_t)wn * NC_DIM;
                             nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
@@ -5304,7 +6022,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     } else {
 
                     int win_node = win_path[n_acc - 1];
-                    int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                    if (c->gdn_mode > 0) nc_set_gdp_commit_path_i(c, win_path, (uint32_t)n_acc);
+                    size_t next_live_len = (size_t)pos + (size_t)n_acc;
+                    int want_dec_ckpt = (eng->radix && eng->live_ids && next_live_len <= eng->live_cap &&
+                        (next_live_len - last_dec_ckpt >= 1024 ||
+                         (n_acc > 0 && plan.v_ids[win_node] == 35 && next_live_len > last_dec_ckpt + 32)));
+                    int rollback_slot = (c->gdn_mode > 0)
+                        ? (want_dec_ckpt ? -2 : -1)
+                        : ((win_node < plan.T - 1) ? win_node : -1);
                     int contig = 1;
                     for (int j = 0; j < n_acc; j++) {
                         if (win_path[j] != j) { contig = 0; break; }
@@ -5325,13 +6050,14 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         for (int j = 0; j < n_acc && pos + (uint32_t)j < eng->live_cap; j++) {
                             eng->live_ids[pos + (uint32_t)j] = plan.v_ids[win_path[j]];
                         }
-                        eng->live_len = (size_t)pos + (size_t)n_acc;
+                        eng->live_len = next_live_len;
                     }
                     pos += (uint32_t)n_acc;
                     cur_tok = acc_pred[k];
-                    if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
-                        (eng->live_len - last_dec_ckpt >= 1024 ||
-                         (n_acc > 0 && plan.v_ids[win_node] == 35 && eng->live_len > last_dec_ckpt + 32))) {
+                    if (want_dec_ckpt) {
+                        if (prev_ver_cb) [prev_ver_cb waitUntilCompleted];
+                        if (prev_mtp_cb) [prev_mtp_cb waitUntilCompleted];
+                        if (c->gdn_mode > 0 && c->gdp_commit_n > 0u) nc_run_gdp_commit_only(c, &gpu_mtp);
                         const float *h_last = (const float *)c->b_h_final.contents + (size_t)win_node * NC_DIM;
                         nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
                                         h_last, NC_RADIX_PRIO_DECODE);
@@ -5348,6 +6074,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
             nc_collect_gpu_time(prev_mtp_cb, &gpu_mtp);
             prev_ver_cb = nil;
             prev_mtp_cb = nil;
+            if (c->gdn_mode > 0 && c->gdp_commit_n > 0u) nc_run_gdp_commit_only(c, &gpu_mtp);
             gpu_dec = gpu_ver + gpu_mtp;
             if (c->tree_stats && n_verify_steps > 0) {
                 fprintf(stderr, "[tree] steps=%d tok/step=%.2f avg_T=%.2f avg_rnd=%.2f ver=%.1fms mtp=%.1fms extra=%u%s\n",
@@ -5432,9 +6159,17 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                 int32_t vp[4] = { 0, 0, 0, 0 };
                 double gv = 0.0, gm = 0.0;
                 nc_profile_step(&c, v4, 4, pt);
-                nc_forward_verify(&c, v4, 4, pt, vp, &gv);
-                nc_mtp_step(&c, &dtok, 1, pt, c.b_h_final, 0, 1, 0, &gm);
-                fprintf(stderr, "[profile MTP] verify_T4=%.2fms | mtp_T1+rollback=%.2fms\n", gv * 1e3, gm * 1e3);
+                if (c.gdn_mode > 0) {
+                    nc_forward_verify(&c, v4, 4, pt, vp, NULL);
+                    nc_set_gdp_commit_linear(&c, 3u);
+                    nc_forward_verify(&c, v4, 4, pt, vp, &gv);
+                    nc_mtp_step(&c, &dtok, 1, pt, c.b_h_final, 0, 1, -1, &gm);
+                    fprintf(stderr, "[profile MTP] verify_T4+rep3=%.2fms | mtp_T1=%.2fms\n", gv * 1e3, gm * 1e3);
+                } else {
+                    nc_forward_verify(&c, v4, 4, pt, vp, &gv);
+                    nc_mtp_step(&c, &dtok, 1, pt, c.b_h_final, 0, 1, 0, &gm);
+                    fprintf(stderr, "[profile MTP] verify_T4=%.2fms | mtp_T1+rollback=%.2fms\n", gv * 1e3, gm * 1e3);
+                }
             }
             nc_reset_states(&c);
         }
@@ -5510,6 +6245,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                         cur_cb = nc_build_model_cb(&c, 1, pos, 0, 1, 0, -1, cur_seq, sample_delta);
                     }
                     [cur_cb commit];
+                    nc_gdp_on_model_commit(&c, 1, 0);
                 }
                 size_t bl = tekken_decode(&c.tk, next, piece, sizeof(piece));
                 fwrite(piece, 1, bl, stdout);
@@ -5590,7 +6326,8 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                     uint32_t T_v = (uint32_t)plan.T;
                     int32_t v_pred[NC_MAX_SPEC_T];
                     nc_forward_verify_tree(&c, plan.v_ids, T_v, pos, plan.is_tree,
-                                           plan.tmeta, plan.v_tree_mask, sample_delta, v_pred,
+                                           plan.v_parent, plan.tmeta, plan.v_tree_mask,
+                                           sample_delta, v_pred,
                                            pre_cbs, pre_seqs, &prev_ver_cb, &gpu_ver);
                     n_verify_steps++;
                     sum_tree_t += plan.T;
@@ -5612,7 +6349,8 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
 
                     if (!will_stop) {
                         int win_node = win_path[n_acc - 1];
-                        int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                        if (c.gdn_mode > 0) nc_set_gdp_commit_path_i(&c, win_path, (uint32_t)n_acc);
+                        int rollback_slot = (c.gdn_mode == 0 && win_node < plan.T - 1) ? win_node : -1;
                         int contig = 1;
                         for (int j = 0; j < n_acc; j++) {
                             if (win_path[j] != j) { contig = 0; break; }
@@ -5656,7 +6394,8 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                     } else {
 
                     int win_node = win_path[n_acc - 1];
-                    int rollback_slot = (win_node < plan.T - 1) ? win_node : -1;
+                    if (c.gdn_mode > 0) nc_set_gdp_commit_path_i(&c, win_path, (uint32_t)n_acc);
+                    int rollback_slot = (c.gdn_mode == 0 && win_node < plan.T - 1) ? win_node : -1;
                     int contig = 1;
                     for (int j = 0; j < n_acc; j++) {
                         if (win_path[j] != j) { contig = 0; break; }
