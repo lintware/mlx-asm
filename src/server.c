@@ -2168,6 +2168,15 @@ static void nc_tb_special(nc_tok_buf_t *tb, const char *tag)
     nc_tb_append(tb, tag, strlen(tag), 1);
 }
 
+static void nc_tb_append_trimmed(nc_tok_buf_t *tb, const char *s)
+{
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[0])) { s++; len--; }
+    while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
+    if (len > 0) nc_tb_append(tb, s, len, 0);
+}
+
 static size_t tokenize_nemochonk_prompt(const nc_engine_t *eng, const chat_req_t *r,
                                         int32_t *out_ids, size_t max_out)
 {
@@ -2195,23 +2204,122 @@ static size_t tokenize_nemochonk_prompt(const nc_engine_t *eng, const chat_req_t
     }
     sb_free(&sys);
 
-    if (r->n_tools > 0) {
-        nc_tb_special(&tb, "[AVAILABLE_TOOLS]");
-        nc_tb_append(&tb, "[", 1, 0);
-        for (size_t i = 0; i < r->n_tools; i++) {
-            if (i > 0) nc_tb_append(&tb, ",", 1, 0);
-            nc_tb_append(&tb, r->tools_json[i], strlen(r->tools_json[i]), 0);
+    size_t *order = malloc((r->n_msgs + 1) * sizeof(size_t));
+    if (!order) return tb.len;
+    for (size_t i = 0; i < r->n_msgs; i++) order[i] = i;
+    const chat_msg_t *last_asst = NULL;
+    for (size_t i = 0; i < r->n_msgs; ) {
+        if (strcmp(r->msgs[i].role, "assistant") == 0) {
+            last_asst = &r->msgs[i];
+            i++;
+        } else if (strcmp(r->msgs[i].role, "tool") == 0) {
+            size_t j = i;
+            while (j < r->n_msgs && strcmp(r->msgs[j].role, "tool") == 0) j++;
+            size_t run_len = j - i;
+            if (run_len > 1 && last_asst && last_asst->n_tool_calls > 0) {
+                int all_ok = 1;
+                size_t *pos_arr = malloc(run_len * sizeof(size_t));
+                if (pos_arr) {
+                    for (size_t k = 0; k < run_len; k++) {
+                        const char *cid = r->msgs[i + k].tool_call_id;
+                        size_t found = (size_t)-1;
+                        if (cid && cid[0]) {
+                            for (size_t c = 0; c < last_asst->n_tool_calls; c++) {
+                                if (last_asst->tool_calls[c].id &&
+                                    strcmp(last_asst->tool_calls[c].id, cid) == 0) {
+                                    found = c;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found == (size_t)-1) { all_ok = 0; break; }
+                        pos_arr[k] = found;
+                    }
+                    if (all_ok) {
+                        for (size_t a = 1; a < run_len; a++) {
+                            size_t key_pos = pos_arr[a], key_idx = order[i + a];
+                            size_t b = a;
+                            while (b > 0 && pos_arr[b - 1] > key_pos) {
+                                pos_arr[b] = pos_arr[b - 1];
+                                order[i + b] = order[i + b - 1];
+                                b--;
+                            }
+                            pos_arr[b] = key_pos;
+                            order[i + b] = key_idx;
+                        }
+                    }
+                    free(pos_arr);
+                }
+            }
+            i = j;
+        } else {
+            i++;
         }
-        nc_tb_append(&tb, "]", 1, 0);
-        nc_tb_special(&tb, "[/AVAILABLE_TOOLS]");
     }
 
-    for (size_t i = 0; i < r->n_msgs; i++) {
-        const chat_msg_t *m = &r->msgs[i];
+    int has_user = 0;
+    for (size_t oi = 0; oi < r->n_msgs; oi++) {
+        if (strcmp(r->msgs[order[oi]].role, "user") == 0) {
+            has_user = 1;
+            break;
+        }
+    }
+
+    const char *effort = "high";
+    if (strcmp(r->reasoning_effort, "low") == 0) {
+        effort = "low";
+    } else if (strcmp(r->reasoning_effort, "high") == 0) {
+        effort = "high";
+    } else if (strcmp(r->reasoning_effort, "max") == 0 || strcmp(r->reasoning_effort, "xhigh") == 0) {
+        effort = "max";
+    } else if (strcmp(r->reasoning_effort, "off") == 0 || strcmp(r->reasoning_effort, "none") == 0 ||
+               r->enable_thinking == 0) {
+        effort = "low";
+    }
+    char settings_json[64];
+    int settings_len = snprintf(settings_json, sizeof(settings_json),
+                                "{\"reasoning_effort\": \"%s\"}", effort);
+
+    int emitted_tools_settings = 0;
+    if (!has_user) {
+        if (r->n_tools > 0) {
+            nc_tb_special(&tb, "[AVAILABLE_TOOLS]");
+            nc_tb_append(&tb, "[", 1, 0);
+            for (size_t i = 0; i < r->n_tools; i++) {
+                if (i > 0) nc_tb_append(&tb, ", ", 2, 0);
+                nc_tb_append(&tb, r->tools_json[i], strlen(r->tools_json[i]), 0);
+            }
+            nc_tb_append(&tb, "]", 1, 0);
+            nc_tb_special(&tb, "[/AVAILABLE_TOOLS]");
+        }
+        nc_tb_special(&tb, "[MODEL_SETTINGS]");
+        nc_tb_append(&tb, settings_json, (size_t)settings_len, 0);
+        nc_tb_special(&tb, "[/MODEL_SETTINGS]");
+        emitted_tools_settings = 1;
+    }
+
+    for (size_t oi = 0; oi < r->n_msgs; oi++) {
+        const chat_msg_t *m = &r->msgs[order[oi]];
         const char *role = m->role;
         if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
             continue;
         } else if (strcmp(role, "user") == 0) {
+            if (!emitted_tools_settings) {
+                if (r->n_tools > 0) {
+                    nc_tb_special(&tb, "[AVAILABLE_TOOLS]");
+                    nc_tb_append(&tb, "[", 1, 0);
+                    for (size_t i = 0; i < r->n_tools; i++) {
+                        if (i > 0) nc_tb_append(&tb, ", ", 2, 0);
+                        nc_tb_append(&tb, r->tools_json[i], strlen(r->tools_json[i]), 0);
+                    }
+                    nc_tb_append(&tb, "]", 1, 0);
+                    nc_tb_special(&tb, "[/AVAILABLE_TOOLS]");
+                }
+                nc_tb_special(&tb, "[MODEL_SETTINGS]");
+                nc_tb_append(&tb, settings_json, (size_t)settings_len, 0);
+                nc_tb_special(&tb, "[/MODEL_SETTINGS]");
+                emitted_tools_settings = 1;
+            }
             nc_tb_special(&tb, "[INST]");
             if (m->content && m->content[0]) {
                 nc_tb_append(&tb, m->content, strlen(m->content), 0);
@@ -2229,16 +2337,15 @@ static size_t tokenize_nemochonk_prompt(const nc_engine_t *eng, const chat_req_t
             for (size_t j = 0; j < m->n_tool_calls; j++) {
                 const chat_tool_call_t *tc = &m->tool_calls[j];
                 nc_tb_special(&tb, "[TOOL_CALLS]");
-                if (tc->name && tc->name[0]) {
-                    nc_tb_append(&tb, tc->name, strlen(tc->name), 0);
-                }
-                if (tc->id && tc->id[0]) {
-                    nc_tb_special(&tb, "[CALL_ID]");
-                    nc_tb_append(&tb, tc->id, strlen(tc->id), 0);
-                }
+                nc_tb_append_trimmed(&tb, tc->name);
                 nc_tb_special(&tb, "[ARGS]");
                 if (tc->arguments_json && tc->arguments_json[0]) {
-                    nc_tb_append(&tb, tc->arguments_json, strlen(tc->arguments_json), 0);
+                    const char *as = tc->arguments_json;
+                    size_t al = strlen(as);
+                    while (al > 0 && isspace((unsigned char)as[0])) { as++; al--; }
+                    while (al > 0 && isspace((unsigned char)as[al - 1])) al--;
+                    if (al > 0) nc_tb_append(&tb, as, al, 0);
+                    else nc_tb_append(&tb, "{}", 2, 0);
                 } else {
                     nc_tb_append(&tb, "{}", 2, 0);
                 }
@@ -2246,11 +2353,6 @@ static size_t tokenize_nemochonk_prompt(const nc_engine_t *eng, const chat_req_t
             nc_tb_special(&tb, "</s>");
         } else if (strcmp(role, "tool") == 0) {
             nc_tb_special(&tb, "[TOOL_RESULTS]");
-            if (m->tool_call_id && m->tool_call_id[0]) {
-                nc_tb_special(&tb, "[CALL_ID]");
-                nc_tb_append(&tb, m->tool_call_id, strlen(m->tool_call_id), 0);
-                nc_tb_special(&tb, "[TOOL_CONTENT]");
-            }
             if (m->content && m->content[0]) {
                 nc_tb_append(&tb, m->content, strlen(m->content), 0);
             }
@@ -2258,6 +2360,7 @@ static size_t tokenize_nemochonk_prompt(const nc_engine_t *eng, const chat_req_t
         }
     }
 
+    free(order);
     return tb.len;
 }
 
@@ -2272,28 +2375,114 @@ typedef struct {
     double          last_decode_tps;
 } nc_srv_ctx_t;
 
+enum {
+    NC_TC_NONE    = 0,
+    NC_TC_NAME    = 1,
+    NC_TC_CALL_ID = 2,
+    NC_TC_ARGS    = 3,
+    NC_TC_JSON    = 4
+};
+
 typedef struct {
-    int    fd;
-    int    stream;
-    int    sent_role;
-    int    in_think;
-    int    in_tool_call;
-    int    strip_nl;
-    char   tag_buf[16];
-    size_t tag_len;
-    char   req_id[48];
-    char   model[128];
-    long   created;
-    double last_ka_t;
-    sbuf_t acc_think;
-    sbuf_t acc_content;
-    sbuf_t tc_body;
-    sbuf_t acc_tool_calls_json;
-    int    n_tool_calls;
-    int    write_err;
+    int     fd;
+    int     stream;
+    int     has_tools;
+    int     sent_role;
+    int     in_think;
+    int     strip_nl;
+    int     tc_state;
+    int     tc_streamed_hdr;
+    int     tc_cur_idx;
+    int     tc_args_started;
+    int     tc_args_done;
+    int     tc_json_tracking;
+    int     tc_json_depth;
+    int     tc_json_in_str;
+    int     tc_json_esc;
+    char    tag_buf[16];
+    size_t  tag_len;
+    uint8_t text_utf8_buf[4];
+    size_t  text_utf8_len;
+    uint8_t tc_utf8_buf[4];
+    size_t  tc_utf8_len;
+    char    req_id[48];
+    char    model[128];
+    long    created;
+    double  last_ka_t;
+    double  cur_elapsed;
+    sbuf_t  acc_think;
+    sbuf_t  acc_content;
+    sbuf_t  tc_name;
+    sbuf_t  tc_id;
+    sbuf_t  tc_args;
+    sbuf_t  acc_tool_calls_json;
+    int     n_tool_calls;
+    int     write_err;
 } nc_stream_state_t;
 
-static int nc_emit_delta(nc_stream_state_t *st, int is_think, const char *data, size_t len)
+static size_t nc_utf8_complete_len(const uint8_t *s, size_t len)
+{
+    if (len == 0) return 0;
+    size_t back = 0;
+    while (back < len && back < 4 && (s[len - 1 - back] & 0xC0) == 0x80) back++;
+    if (back == len) return len;
+    uint8_t lead = s[len - 1 - back];
+    size_t need = 1;
+    if ((lead & 0x80) == 0) need = 1;
+    else if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    else return len;
+    size_t have = back + 1;
+    return (have < need) ? (len - have) : len;
+}
+
+static size_t nc_gen_tool_id(const nc_stream_state_t *st, int idx, char out[16])
+{
+    static const char ALNUM[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint64_t x = ((uint64_t)(unsigned long)st->created << 20) ^
+                 ((uint64_t)(uintptr_t)st * 0x9e3779b97f4a7c15ULL) ^
+                 ((uint64_t)(unsigned int)idx * 0xbf58476d1ce4e5b9ULL);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    for (int i = 0; i < 9; i++) {
+        out[i] = ALNUM[x % 62ULL];
+        x /= 62ULL;
+        if (x == 0) x = (uint64_t)(idx + i + 1) * 0x9e3779b97f4a7c15ULL;
+    }
+    out[9] = '\0';
+    return 9;
+}
+
+static int nc_is_valid_tool_name(const char *s, size_t len)
+{
+    if (!s || len == 0 || len > 128) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == ':')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void nc_trim_sbuf(sbuf_t *b)
+{
+    if (!b || !b->data || b->len == 0) return;
+    size_t start = 0;
+    while (start < b->len && isspace((unsigned char)b->data[start])) start++;
+    size_t end = b->len;
+    while (end > start && isspace((unsigned char)b->data[end - 1])) end--;
+    size_t nlen = end - start;
+    if (start > 0 && nlen > 0) memmove(b->data, b->data + start, nlen);
+    b->len = nlen;
+    b->data[nlen] = '\0';
+}
+
+static int nc_emit_delta_raw(nc_stream_state_t *st, int is_think, const char *data, size_t len)
 {
     if (!data || len == 0) return 0;
     if (!is_think && st->strip_nl) {
@@ -2311,7 +2500,7 @@ static int nc_emit_delta(nc_stream_state_t *st, int is_think, const char *data, 
     sbuf_t ev;
     sb_init(&ev, len + 256);
     const char *field = is_think ? "reasoning_content" : "content";
-    char hdr[256];
+    char hdr[512];
     if (!st->sent_role) {
         snprintf(hdr, sizeof(hdr),
             "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
@@ -2336,6 +2525,164 @@ static int nc_emit_delta(nc_stream_state_t *st, int is_think, const char *data, 
     return rc;
 }
 
+static int nc_emit_delta(nc_stream_state_t *st, int is_think, const char *data, size_t len)
+{
+    if (!data || len == 0) return 0;
+    if (!st->stream) return nc_emit_delta_raw(st, is_think, data, len);
+    if (st->text_utf8_len == 0) {
+        size_t clen = nc_utf8_complete_len((const uint8_t *)data, len);
+        int rc = 0;
+        if (clen > 0) rc = nc_emit_delta_raw(st, is_think, data, clen);
+        if (rc == 0 && clen < len) {
+            size_t rem = len - clen;
+            if (rem > sizeof(st->text_utf8_buf)) rem = sizeof(st->text_utf8_buf);
+            memcpy(st->text_utf8_buf, data + clen, rem);
+            st->text_utf8_len = rem;
+        }
+        return rc;
+    }
+    sbuf_t tmp;
+    sb_init(&tmp, st->text_utf8_len + len);
+    sb_append_n(&tmp, (const char *)st->text_utf8_buf, st->text_utf8_len);
+    sb_append_n(&tmp, data, len);
+    st->text_utf8_len = 0;
+    size_t clen = nc_utf8_complete_len((const uint8_t *)tmp.data, tmp.len);
+    int rc = 0;
+    if (clen > 0) rc = nc_emit_delta_raw(st, is_think, tmp.data, clen);
+    if (rc == 0 && clen < tmp.len) {
+        size_t rem = tmp.len - clen;
+        if (rem > sizeof(st->text_utf8_buf)) rem = sizeof(st->text_utf8_buf);
+        memcpy(st->text_utf8_buf, tmp.data + clen, rem);
+        st->text_utf8_len = rem;
+    }
+    sb_free(&tmp);
+    return rc;
+}
+
+static int nc_flush_text_pending(nc_stream_state_t *st)
+{
+    int rc = 0;
+    if (st->tag_len > 0) {
+        rc = nc_emit_delta(st, st->in_think, st->tag_buf, st->tag_len);
+        st->tag_len = 0;
+        if (rc != 0) return rc;
+    }
+    if (st->text_utf8_len > 0) {
+        rc = nc_emit_delta_raw(st, st->in_think, (const char *)st->text_utf8_buf, st->text_utf8_len);
+        st->text_utf8_len = 0;
+    }
+    return rc;
+}
+
+static int nc_emit_tc_hdr(nc_stream_state_t *st)
+{
+    if (st->tc_streamed_hdr) return 0;
+    nc_trim_sbuf(&st->tc_name);
+    nc_trim_sbuf(&st->tc_id);
+    if (st->tc_name.len == 0) return 0;
+    int idx = st->n_tool_calls++;
+    st->tc_cur_idx = idx;
+    if (st->tc_id.len == 0) {
+        char gen_id[16];
+        size_t n = nc_gen_tool_id(st, idx, gen_id);
+        sb_append_n(&st->tc_id, gen_id, n);
+    }
+    st->tc_streamed_hdr = 1;
+    if (!st->stream) return 0;
+
+    sbuf_t ev;
+    sb_init(&ev, st->tc_name.len + st->tc_id.len + 512);
+    char hdr[512];
+    if (!st->sent_role) {
+        snprintf(hdr, sizeof(hdr),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":%d,\"id\":",
+            st->req_id, st->created, st->model, idx);
+        st->sent_role = 1;
+    } else {
+        snprintf(hdr, sizeof(hdr),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":",
+            st->req_id, st->created, st->model, idx);
+    }
+    sb_append(&ev, hdr);
+    sb_append_json_str(&ev, st->tc_id.data, st->tc_id.len);
+    sb_append(&ev, ",\"type\":\"function\",\"function\":{\"name\":");
+    sb_append_json_str(&ev, st->tc_name.data, st->tc_name.len);
+    sb_append(&ev, ",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+    int rc = 0;
+    if (send_all(st->fd, ev.data, ev.len) != 0) {
+        st->write_err = 1;
+        rc = 1;
+    } else {
+        st->last_ka_t = st->cur_elapsed;
+    }
+    sb_free(&ev);
+    return rc;
+}
+
+static int nc_emit_tc_arg_delta_raw(nc_stream_state_t *st, const char *data, size_t len)
+{
+    if (!data || len == 0) return 0;
+    if (!st->stream) {
+        sb_append_n(&st->tc_args, data, len);
+        return 0;
+    }
+    sbuf_t ev;
+    sb_init(&ev, len + 512);
+    char hdr[512];
+    snprintf(hdr, sizeof(hdr),
+        "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"function\":{\"arguments\":",
+        st->req_id, st->created, st->model, st->tc_cur_idx);
+    sb_append(&ev, hdr);
+    sb_append_json_str(&ev, data, len);
+    sb_append(&ev, "}}]},\"finish_reason\":null}]}\n\n");
+    int rc = 0;
+    if (send_all(st->fd, ev.data, ev.len) != 0) {
+        st->write_err = 1;
+        rc = 1;
+    } else {
+        st->last_ka_t = st->cur_elapsed;
+    }
+    sb_free(&ev);
+    return rc;
+}
+
+static int nc_emit_tc_arg_delta(nc_stream_state_t *st, const char *data, size_t len)
+{
+    if (!data || len == 0) return 0;
+    if (!st->stream) return nc_emit_tc_arg_delta_raw(st, data, len);
+    if (st->tc_utf8_len == 0) {
+        size_t clen = nc_utf8_complete_len((const uint8_t *)data, len);
+        int rc = 0;
+        if (clen > 0) rc = nc_emit_tc_arg_delta_raw(st, data, clen);
+        if (rc == 0 && clen < len) {
+            size_t rem = len - clen;
+            if (rem > sizeof(st->tc_utf8_buf)) rem = sizeof(st->tc_utf8_buf);
+            memcpy(st->tc_utf8_buf, data + clen, rem);
+            st->tc_utf8_len = rem;
+        }
+        return rc;
+    }
+    sbuf_t tmp;
+    sb_init(&tmp, st->tc_utf8_len + len);
+    sb_append_n(&tmp, (const char *)st->tc_utf8_buf, st->tc_utf8_len);
+    sb_append_n(&tmp, data, len);
+    st->tc_utf8_len = 0;
+    size_t clen = nc_utf8_complete_len((const uint8_t *)tmp.data, tmp.len);
+    int rc = 0;
+    if (clen > 0) rc = nc_emit_tc_arg_delta_raw(st, tmp.data, clen);
+    if (rc == 0 && clen < tmp.len) {
+        size_t rem = tmp.len - clen;
+        if (rem > sizeof(st->tc_utf8_buf)) rem = sizeof(st->tc_utf8_buf);
+        memcpy(st->tc_utf8_buf, tmp.data + clen, rem);
+        st->tc_utf8_len = rem;
+    }
+    sb_free(&tmp);
+    return rc;
+}
+
 static int nc_emit_one_tool_call(nc_stream_state_t *st, const char *id, size_t id_len,
                                  const char *name, size_t name_len,
                                  const char *args, size_t args_len)
@@ -2353,12 +2700,10 @@ static int nc_emit_one_tool_call(nc_stream_state_t *st, const char *id, size_t i
     }
 
     int idx = st->n_tool_calls++;
-    char gen_id[64];
+    char gen_id[16];
     if (!id || id_len == 0) {
-        int n = snprintf(gen_id, sizeof(gen_id), "call_%lx_%d",
-                         (unsigned long)st->created & 0xffffffUL, idx);
+        id_len = nc_gen_tool_id(st, idx, gen_id);
         id = gen_id;
-        id_len = (size_t)n;
     }
 
     if (!st->stream) {
@@ -2374,8 +2719,8 @@ static int nc_emit_one_tool_call(nc_stream_state_t *st, const char *id, size_t i
     }
 
     sbuf_t ev;
-    sb_init(&ev, name_len + args_len + 320);
-    char hdr[320];
+    sb_init(&ev, name_len + args_len + 512);
+    char hdr[512];
     if (!st->sent_role) {
         snprintf(hdr, sizeof(hdr),
             "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
@@ -2399,6 +2744,8 @@ static int nc_emit_one_tool_call(nc_stream_state_t *st, const char *id, size_t i
     if (send_all(st->fd, ev.data, ev.len) != 0) {
         st->write_err = 1;
         rc = 1;
+    } else {
+        st->last_ka_t = st->cur_elapsed;
     }
     sb_free(&ev);
     return rc;
@@ -2484,83 +2831,253 @@ fail:
     return -1;
 }
 
-static int nc_parse_tool_call_segment(nc_stream_state_t *st, const char *raw, size_t raw_len)
+static void nc_reset_tc_state(nc_stream_state_t *st)
 {
-    while (raw_len > 0 && isspace((unsigned char)raw[0])) { raw++; raw_len--; }
-    while (raw_len > 0 && isspace((unsigned char)raw[raw_len - 1])) raw_len--;
-    if (raw_len == 0) return 0;
+    st->tc_state = NC_TC_NONE;
+    st->tc_streamed_hdr = 0;
+    st->tc_cur_idx = 0;
+    st->tc_args_started = 0;
+    st->tc_args_done = 0;
+    st->tc_json_tracking = 0;
+    st->tc_json_depth = 0;
+    st->tc_json_in_str = 0;
+    st->tc_json_esc = 0;
+    st->tc_utf8_len = 0;
+    st->tc_name.len = 0;
+    if (st->tc_name.data) st->tc_name.data[0] = '\0';
+    st->tc_id.len = 0;
+    if (st->tc_id.data) st->tc_id.data[0] = '\0';
+    st->tc_args.len = 0;
+    if (st->tc_args.data) st->tc_args.data[0] = '\0';
+}
 
-    char *copy = malloc(raw_len + 1);
-    if (!copy) return 0;
-    memcpy(copy, raw, raw_len);
-    copy[raw_len] = '\0';
+static void nc_begin_tool_call(nc_stream_state_t *st, double elapsed_sec)
+{
+    nc_reset_tc_state(st);
+    st->tc_state = NC_TC_NAME;
+    st->last_ka_t = elapsed_sec;
+}
 
-    int rc = 0;
-    if (copy[0] == '[') {
-        const char *p = js_skip_ws(copy + 1);
-        while (*p && *p != ']') {
-            const char *next = NULL;
-            rc = nc_parse_json_tool_obj(st, p, &next);
-            if (rc != 0 || !next) break;
-            p = js_skip_ws(next);
-            if (*p == ',') p++;
+static void nc_split_call_id_from_name(nc_stream_state_t *st)
+{
+    if (st->tc_name.len == 0) return;
+    const char *cid = strstr(st->tc_name.data, "[CALL_ID]");
+    if (!cid) return;
+    size_t nlen = (size_t)(cid - st->tc_name.data);
+    const char *ids = cid + 9;
+    size_t idl = st->tc_name.len - nlen - 9;
+    if (idl > 0 && st->tc_id.len == 0) {
+        sb_append_n(&st->tc_id, ids, idl);
+    }
+    st->tc_name.len = nlen;
+    st->tc_name.data[nlen] = '\0';
+}
+
+static int nc_feed_tc_args(nc_stream_state_t *st, const char *data, size_t len)
+{
+    if (!data || len == 0 || st->tc_args_done) return 0;
+    if (!st->tc_args_started) {
+        while (len > 0 && isspace((unsigned char)data[0])) { data++; len--; }
+        if (len == 0) return 0;
+        if (!st->tc_streamed_hdr) {
+            int rc = nc_emit_tc_hdr(st);
+            if (rc != 0) return rc;
+            if (!st->tc_streamed_hdr) return 0;
         }
-    } else if (copy[0] == '{') {
-        rc = nc_parse_json_tool_obj(st, copy, NULL);
-    } else {
-        const char *args_tag = strstr(copy, "[ARGS]");
-        const char *name_s = copy;
-        size_t name_l = 0;
-        const char *id_s = NULL;
-        size_t id_l = 0;
-        const char *args_s = "{}";
-        size_t args_l = 2;
-        if (args_tag) {
-            name_l = (size_t)(args_tag - copy);
-            args_s = args_tag + 6;
-            args_l = strlen(args_s);
+        st->tc_args_started = 1;
+        if (data[0] == '{' || data[0] == '[') {
+            st->tc_json_tracking = 1;
+            st->tc_json_depth = 0;
+            st->tc_json_in_str = 0;
+            st->tc_json_esc = 0;
+        }
+    }
+    if (!st->tc_json_tracking) {
+        return nc_emit_tc_arg_delta(st, data, len);
+    }
+    size_t emit_len = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = data[i];
+        emit_len = i + 1;
+        if (st->tc_json_in_str) {
+            if (st->tc_json_esc) {
+                st->tc_json_esc = 0;
+            } else if (c == '\\') {
+                st->tc_json_esc = 1;
+            } else if (c == '\"') {
+                st->tc_json_in_str = 0;
+            }
         } else {
-            const char *brace = strchr(copy, '{');
-            if (brace) {
-                name_l = (size_t)(brace - copy);
-                args_s = brace;
-                args_l = strlen(brace);
-            } else {
-                name_l = raw_len;
+            if (c == '\"') {
+                st->tc_json_in_str = 1;
+            } else if (c == '{' || c == '[') {
+                st->tc_json_depth++;
+            } else if (c == '}' || c == ']') {
+                if (st->tc_json_depth > 0) st->tc_json_depth--;
+                if (st->tc_json_depth == 0) {
+                    st->tc_args_done = 1;
+                    break;
+                }
             }
         }
-        const char *cid_tag = strstr(name_s, "[CALL_ID]");
-        if (cid_tag && (size_t)(cid_tag - name_s) < name_l) {
-            size_t orig_l = name_l;
-            name_l = (size_t)(cid_tag - name_s);
-            id_s = cid_tag + 9;
-            id_l = orig_l - name_l - 9;
-        }
-        rc = nc_emit_one_tool_call(st, id_s, id_l, name_s, name_l, args_s, args_l);
     }
-
-    free(copy);
+    int rc = nc_emit_tc_arg_delta(st, data, emit_len);
+    if (rc == 0 && st->tc_args_done && st->tc_utf8_len > 0) {
+        rc = nc_emit_tc_arg_delta_raw(st, (const char *)st->tc_utf8_buf, st->tc_utf8_len);
+        st->tc_utf8_len = 0;
+    }
     return rc;
 }
 
-static int nc_flush_tool_calls(nc_stream_state_t *st)
+static int nc_feed_tc_call_id(nc_stream_state_t *st, const char *data, size_t len)
 {
-    if (st->tc_body.len == 0) return 0;
-    const char *p = st->tc_body.data;
-    const char *end = st->tc_body.data + st->tc_body.len;
-    int rc = 0;
-    while (p < end && rc == 0) {
-        const char *sep = strstr(p, "[TOOL_CALLS]");
-        if (sep && sep < end) {
-            rc = nc_parse_tool_call_segment(st, p, (size_t)(sep - p));
-            p = sep + 12;
-        } else {
-            rc = nc_parse_tool_call_segment(st, p, (size_t)(end - p));
-            break;
+    for (size_t i = 0; i < len; i++) {
+        char c = data[i];
+        if (c == '{') {
+            st->tc_state = NC_TC_ARGS;
+            int rc = nc_emit_tc_hdr(st);
+            if (rc != 0) return rc;
+            return nc_feed_tc_args(st, data + i, len - i);
+        }
+        sb_append_n(&st->tc_id, &c, 1);
+        if (st->tc_id.len >= 6 &&
+            memcmp(st->tc_id.data + st->tc_id.len - 6, "[ARGS]", 6) == 0) {
+            st->tc_id.len -= 6;
+            st->tc_id.data[st->tc_id.len] = '\0';
+            st->tc_state = NC_TC_ARGS;
+            int rc = nc_emit_tc_hdr(st);
+            if (rc != 0) return rc;
+            return nc_feed_tc_args(st, data + i + 1, len - (i + 1));
         }
     }
-    st->tc_body.len = 0;
-    if (st->tc_body.data) st->tc_body.data[0] = '\0';
+    return 0;
+}
+
+static int nc_feed_tc_name(nc_stream_state_t *st, const char *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        char c = data[i];
+        if (st->tc_name.len == 0) {
+            if (isspace((unsigned char)c)) continue;
+            if (c == '[' || c == '{') {
+                st->tc_state = NC_TC_JSON;
+                sb_append_n(&st->tc_args, data + i, len - i);
+                return 0;
+            }
+        }
+        if (c == '{') {
+            nc_split_call_id_from_name(st);
+            st->tc_state = NC_TC_ARGS;
+            int rc = nc_emit_tc_hdr(st);
+            if (rc != 0) return rc;
+            return nc_feed_tc_args(st, data + i, len - i);
+        }
+        sb_append_n(&st->tc_name, &c, 1);
+        if (st->tc_name.len >= 6 &&
+            memcmp(st->tc_name.data + st->tc_name.len - 6, "[ARGS]", 6) == 0) {
+            st->tc_name.len -= 6;
+            st->tc_name.data[st->tc_name.len] = '\0';
+            nc_split_call_id_from_name(st);
+            st->tc_state = NC_TC_ARGS;
+            int rc = nc_emit_tc_hdr(st);
+            if (rc != 0) return rc;
+            return nc_feed_tc_args(st, data + i + 1, len - (i + 1));
+        }
+        if (st->tc_name.len >= 9 &&
+            memcmp(st->tc_name.data + st->tc_name.len - 9, "[CALL_ID]", 9) == 0) {
+            st->tc_name.len -= 9;
+            st->tc_name.data[st->tc_name.len] = '\0';
+            st->tc_state = NC_TC_CALL_ID;
+            return nc_feed_tc_call_id(st, data + i + 1, len - (i + 1));
+        }
+    }
+    return 0;
+}
+
+static int nc_feed_tc_bytes(nc_stream_state_t *st, const char *data, size_t len)
+{
+    if (!data || len == 0) return 0;
+    if (st->tc_state == NC_TC_NAME) return nc_feed_tc_name(st, data, len);
+    if (st->tc_state == NC_TC_CALL_ID) return nc_feed_tc_call_id(st, data, len);
+    if (st->tc_state == NC_TC_ARGS) return nc_feed_tc_args(st, data, len);
+    if (st->tc_state == NC_TC_JSON) {
+        sb_append_n(&st->tc_args, data, len);
+        return 0;
+    }
+    return 0;
+}
+
+static int nc_finish_tool_call(nc_stream_state_t *st)
+{
+    int rc = 0;
+    if (st->tc_state == NC_TC_NONE) return 0;
+
+    if (st->tc_state == NC_TC_JSON) {
+        nc_trim_sbuf(&st->tc_args);
+        if (st->tc_args.len > 0) {
+            const char *p = st->tc_args.data;
+            if (*p == '[') {
+                p = js_skip_ws(p + 1);
+                while (*p && *p != ']') {
+                    const char *next = NULL;
+                    rc = nc_parse_json_tool_obj(st, p, &next);
+                    if (rc != 0 || !next) break;
+                    p = js_skip_ws(next);
+                    if (*p == ',') p++;
+                }
+            } else if (*p == '{') {
+                rc = nc_parse_json_tool_obj(st, p, NULL);
+            }
+        }
+        nc_reset_tc_state(st);
+        return rc;
+    }
+
+    if (st->tc_state == NC_TC_ARGS) {
+        if (st->tc_utf8_len > 0 && st->tc_streamed_hdr) {
+            rc = nc_emit_tc_arg_delta_raw(st, (const char *)st->tc_utf8_buf, st->tc_utf8_len);
+            st->tc_utf8_len = 0;
+            if (rc != 0) { nc_reset_tc_state(st); return rc; }
+        }
+        if (!st->tc_streamed_hdr) {
+            rc = nc_emit_tc_hdr(st);
+            if (rc != 0) { nc_reset_tc_state(st); return rc; }
+        }
+        if (st->tc_streamed_hdr) {
+            if (!st->tc_args_started) {
+                rc = nc_emit_tc_arg_delta_raw(st, "{}", 2);
+                if (rc != 0) { nc_reset_tc_state(st); return rc; }
+            }
+            if (!st->stream) {
+                nc_trim_sbuf(&st->tc_args);
+                const char *as = st->tc_args.len > 0 ? st->tc_args.data : "{}";
+                size_t al = st->tc_args.len > 0 ? st->tc_args.len : 2;
+                if (st->acc_tool_calls_json.len > 0) sb_append_n(&st->acc_tool_calls_json, ",", 1);
+                sb_append(&st->acc_tool_calls_json, "{\"id\":");
+                sb_append_json_str(&st->acc_tool_calls_json, st->tc_id.data, st->tc_id.len);
+                sb_append(&st->acc_tool_calls_json, ",\"type\":\"function\",\"function\":{\"name\":");
+                sb_append_json_str(&st->acc_tool_calls_json, st->tc_name.data, st->tc_name.len);
+                sb_append(&st->acc_tool_calls_json, ",\"arguments\":");
+                sb_append_json_str(&st->acc_tool_calls_json, as, al);
+                sb_append(&st->acc_tool_calls_json, "}}");
+            }
+        }
+        nc_reset_tc_state(st);
+        return 0;
+    }
+
+    nc_split_call_id_from_name(st);
+    nc_trim_sbuf(&st->tc_name);
+    nc_trim_sbuf(&st->tc_id);
+    if (st->tc_name.len > 0) {
+        if (nc_is_valid_tool_name(st->tc_name.data, st->tc_name.len)) {
+            rc = nc_emit_one_tool_call(st, st->tc_id.data, st->tc_id.len,
+                                       st->tc_name.data, st->tc_name.len, "{}", 2);
+        } else {
+            rc = nc_emit_delta(st, 0, st->tc_name.data, st->tc_name.len);
+        }
+    }
+    nc_reset_tc_state(st);
     return rc;
 }
 
@@ -2568,13 +3085,14 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
                               int n_gen, double elapsed_sec, void *user_ctx)
 {
     nc_stream_state_t *st = (nc_stream_state_t *)user_ctx;
+    st->cur_elapsed = elapsed_sec;
 
     if ((n_gen & 15) == 0 && socket_peer_closed(st->fd)) {
         st->write_err = 1;
         return 1;
     }
 
-    if (st->in_tool_call && st->stream && elapsed_sec - st->last_ka_t >= 1.0) {
+    if (st->tc_state != NC_TC_NONE && st->stream && elapsed_sec - st->last_ka_t >= 1.0) {
         if (send_all(st->fd, ": keepalive\n\n", 13) != 0) {
             st->write_err = 1;
             return 1;
@@ -2582,46 +3100,73 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
         st->last_ka_t = elapsed_sec;
     }
 
-    if (token_id == 34) {
-        if (st->tag_len > 0) {
-            int rc = nc_emit_delta(st, st->in_think, st->tag_buf, st->tag_len);
-            st->tag_len = 0;
+    if (token_id == 9) {
+        int rc = nc_flush_text_pending(st);
+        if (rc != 0) return rc;
+        if (st->tc_state != NC_TC_NONE) {
+            rc = nc_finish_tool_call(st);
             if (rc != 0) return rc;
         }
+        st->in_think = 0;
+        nc_begin_tool_call(st, elapsed_sec);
+        return 0;
+    }
+    if (token_id == 33) {
+        if (st->tc_state == NC_TC_NAME) {
+            st->tc_state = NC_TC_CALL_ID;
+        }
+        return 0;
+    }
+    if (token_id == 32) {
+        if (st->tc_state == NC_TC_NAME || st->tc_state == NC_TC_CALL_ID) {
+            nc_split_call_id_from_name(st);
+            st->tc_state = NC_TC_ARGS;
+            return nc_emit_tc_hdr(st);
+        }
+        return 0;
+    }
+    if (token_id == 34) {
+        if (st->tc_state == NC_TC_ARGS && !st->tc_args_done) {
+            return nc_feed_tc_args(st, "[THINK]", 7);
+        }
+        if (st->tc_state == NC_TC_JSON) {
+            sb_append_n(&st->tc_args, "[THINK]", 7);
+            return 0;
+        }
+        if (st->tc_state != NC_TC_NONE) {
+            int rc = nc_finish_tool_call(st);
+            if (rc != 0) return rc;
+        }
+        int rc = nc_flush_text_pending(st);
+        if (rc != 0) return rc;
         st->in_think = 1;
         return 0;
     }
     if (token_id == 35) {
-        if (st->tag_len > 0) {
-            int rc = nc_emit_delta(st, st->in_think, st->tag_buf, st->tag_len);
-            st->tag_len = 0;
-            if (rc != 0) return rc;
+        if (st->tc_state == NC_TC_ARGS && !st->tc_args_done) {
+            return nc_feed_tc_args(st, "[/THINK]", 8);
         }
+        if (st->tc_state == NC_TC_JSON) {
+            sb_append_n(&st->tc_args, "[/THINK]", 8);
+            return 0;
+        }
+        if (st->tc_state != NC_TC_NONE) {
+            return 0;
+        }
+        int rc = nc_flush_text_pending(st);
+        if (rc != 0) return rc;
         st->in_think = 0;
         st->strip_nl = 1;
         return 0;
     }
-    if (token_id == 9) {
-        if (st->tag_len > 0) {
-            int rc = nc_emit_delta(st, st->in_think, st->tag_buf, st->tag_len);
-            st->tag_len = 0;
-            if (rc != 0) return rc;
-        }
-        if (st->in_tool_call && st->tc_body.len > 0) {
-            int rc = nc_flush_tool_calls(st);
-            if (rc != 0) return rc;
-        }
-        st->in_think = 0;
-        st->in_tool_call = 1;
-        st->last_ka_t = elapsed_sec;
+    if (token_id >= 0 && token_id < 1000) {
         return 0;
     }
 
     if (piece_len == 0) return 0;
 
-    if (st->in_tool_call) {
-        sb_append_n(&st->tc_body, piece, piece_len);
-        return 0;
+    if (st->tc_state != NC_TC_NONE) {
+        return nc_feed_tc_bytes(st, piece, piece_len);
     }
 
     if (st->tag_len == 0 && memchr(piece, '[', piece_len) == NULL) {
@@ -2637,8 +3182,8 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
     int rc = 0;
     size_t i = 0;
     while (i < piece_len) {
-        if (st->in_tool_call) {
-            sb_append_n(&st->tc_body, piece + i, piece_len - i);
+        if (st->tc_state != NC_TC_NONE) {
+            rc = nc_feed_tc_bytes(st, piece + i, piece_len - i);
             break;
         }
         if (st->tag_len == 0) {
@@ -2659,6 +3204,8 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
                 if (rc != 0) break;
             }
             st->tag_len = 0;
+            rc = nc_flush_text_pending(st);
+            if (rc != 0) break;
             st->in_think = 1;
         } else if (st->tag_len == 8 && memcmp(st->tag_buf, T_CLOSE, 8) == 0) {
             if (batch.len > 0) {
@@ -2667,22 +3214,27 @@ static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
                 if (rc != 0) break;
             }
             st->tag_len = 0;
+            rc = nc_flush_text_pending(st);
+            if (rc != 0) break;
             st->in_think = 0;
             st->strip_nl = 1;
-        } else if (st->tag_len == 12 && memcmp(st->tag_buf, T_TC, 12) == 0) {
+        } else if (!st->in_think && st->has_tools && st->tag_len == 12 &&
+                   memcmp(st->tag_buf, T_TC, 12) == 0) {
             if (batch.len > 0) {
                 rc = nc_emit_delta(st, st->in_think, batch.data, batch.len);
                 batch.len = 0;
                 if (rc != 0) break;
             }
             st->tag_len = 0;
+            rc = nc_flush_text_pending(st);
+            if (rc != 0) break;
             st->in_think = 0;
-            st->in_tool_call = 1;
-            st->last_ka_t = elapsed_sec;
+            nc_begin_tool_call(st, elapsed_sec);
         } else {
             int m1 = (st->tag_len <= 7  && memcmp(st->tag_buf, T_OPEN,  st->tag_len) == 0);
             int m2 = (st->tag_len <= 8  && memcmp(st->tag_buf, T_CLOSE, st->tag_len) == 0);
-            int m3 = (st->tag_len <= 12 && memcmp(st->tag_buf, T_TC,    st->tag_len) == 0);
+            int m3 = (!st->in_think && st->has_tools && st->tag_len <= 12 &&
+                      memcmp(st->tag_buf, T_TC, st->tag_len) == 0);
             if (!m1 && !m2 && !m3) {
                 if (st->tag_len > 1 && c == '[') {
                     sb_append_n(&batch, st->tag_buf, st->tag_len - 1);
@@ -2715,7 +3267,7 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
     nc_gen_params_t gp = {0};
     gp.temperature = req.has_temp       ? req.temperature : 0.0f;
     gp.top_p       = req.has_top_p      ? req.top_p       : 1.0f;
-    gp.max_tokens  = req.has_max_tokens ? req.max_tokens  : 2048;
+    gp.max_tokens  = req.has_max_tokens ? req.max_tokens  : 8192;
     gp.seed        = req.seed;
 
     uint32_t max_ctx = nc_engine_max_ctx(srv->eng);
@@ -2739,13 +3291,16 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
     memset(&st, 0, sizeof(st));
     st.fd = fd;
     st.stream = req.stream;
+    st.has_tools = (req.n_tools > 0);
     st.created = (long)time(NULL);
     snprintf(st.req_id, sizeof(st.req_id), "chatcmpl-%lx",
              (unsigned long)st.created ^ (unsigned long)(uintptr_t)&st);
     snprintf(st.model, sizeof(st.model), "%s", "nemochonk-nano");
     sb_init(&st.acc_think, 512);
     sb_init(&st.acc_content, 2048);
-    sb_init(&st.tc_body, 256);
+    sb_init(&st.tc_name, 64);
+    sb_init(&st.tc_id, 32);
+    sb_init(&st.tc_args, 256);
     sb_init(&st.acc_tool_calls_json, 256);
 
     if (req.stream) {
@@ -2763,12 +3318,11 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
     int rc = nc_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, nc_stream_token_cb, &st, &gs);
     free(prompt_ids);
 
-    if (st.tag_len > 0 && !st.write_err) {
-        nc_emit_delta(&st, st.in_think, st.tag_buf, st.tag_len);
-        st.tag_len = 0;
-    }
-    if (st.in_tool_call && st.tc_body.len > 0 && !st.write_err) {
-        nc_flush_tool_calls(&st);
+    if (!st.write_err) {
+        if (st.tc_state != NC_TC_NONE) {
+            nc_finish_tool_call(&st);
+        }
+        nc_flush_text_pending(&st);
     }
 
     pthread_mutex_lock(&srv->stats_mu);
@@ -2810,8 +3364,8 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
         send_all(fd, tail, strlen(tail));
     } else if (!req.stream) {
         sbuf_t resp;
-        sb_init(&resp, st.acc_content.len + st.acc_think.len + st.acc_tool_calls_json.len + 768);
-        char h[256];
+        sb_init(&resp, st.acc_content.len + st.acc_think.len + st.acc_tool_calls_json.len + 1024);
+        char h[512];
         snprintf(h, sizeof(h),
             "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":",
@@ -2849,7 +3403,9 @@ static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
 
     sb_free(&st.acc_think);
     sb_free(&st.acc_content);
-    sb_free(&st.tc_body);
+    sb_free(&st.tc_name);
+    sb_free(&st.tc_id);
+    sb_free(&st.tc_args);
     sb_free(&st.acc_tool_calls_json);
     chat_req_free(&req);
 }
