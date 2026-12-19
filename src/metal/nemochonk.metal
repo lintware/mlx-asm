@@ -3204,16 +3204,14 @@ static inline float nc_df_read_w(device const uchar *w, uint idx, uint wtype)
 
 kernel void nc_df_tap_hidden(
     constant uint *cfg [[buffer(0)]],
-    device const float *streams [[buffer(1)]],
+    device const float *src [[buffer(1)]],
     device float *feats [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
 {
     uint D = cfg[0], T = cfg[1], tap_idx = cfg[2];
     uint d = gid.x, t = gid.y;
     if (d >= D || t >= T) return;
-    ulong sbase = ulong(t) * 3 * D + d;
-    float v = (streams[sbase] + streams[sbase + D] + streams[sbase + 2 * D]) * (1.0f / 3.0f);
-    feats[(ulong(t) * 5 + tap_idx) * D + d] = v;
+    feats[(ulong(t) * 5 + tap_idx) * D + d] = src[ulong(t) * D + d];
 }
 
 kernel void nc_df_matvec(
@@ -3334,19 +3332,18 @@ kernel void nc_df_conv(
     uint2 gid [[thread_position_in_grid]])
 {
     uint D = cfg[0], B = cfg[1], conv_dim = cfg[2], side = cfg[3];
+    uint K = cfg[4], G = cfg[5], bsize = cfg[6], bwt = cfg[7];
     uint d = gid.x, b = gid.y;
     if (d >= D || b >= B) return;
-    uint K = 4u;
-    uint G = max(1u, conv_dim / K);
+    (void)bsize;
     uint g = (d * G) / D;
     float acc = 0.0f;
-    device const float *dw = dyn + ulong(b) * conv_dim + g * K;
     for (uint k = 0; k < K; ++k) {
-        int src_b = int(b) + int(k) - int(K - 1u);
-        if (src_b >= 0 && src_b < int(B)) {
-            float w = dw[k] + nc_df_read_w(base_w, g * K + k, 0u);
-            acc += w * X[ulong(src_b) * D + d];
-        }
+        if (k > b) break;
+        uint p = b - k;
+        ulong dyn_idx = ulong(b) * conv_dim + (ulong(side) * K + k) * G + g;
+        float w = dyn[dyn_idx] + nc_df_read_w(base_w, (ulong(side) * K + k) * D + d, bwt);
+        acc += w * X[ulong(p) * D + d];
     }
     if (side == 0u) {
         Y[ulong(b) * D + d] = acc;
@@ -3468,7 +3465,8 @@ kernel void nc_df_gqa(
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    uint nq = cfg[0], nkv = cfg[1], hd = cfg[2], n_ctx = cfg[3], B = cfg[4];
+    uint nq = cfg[0], nkv = cfg[1], hd = cfg[2], anchor = cfg[3], B = cfg[4];
+    uint window = cfg[5], is_causal = cfg[6];
     uint hq = tgpig.x, b = tgpig.y;
     if (hq >= nq || b >= B) return;
     uint hkv = (hq * nkv) / nq;
@@ -3479,16 +3477,24 @@ kernel void nc_df_gqa(
     float m = -INFINITY;
     float l = 0.0f;
     threadgroup float sm[4];
-    uint total = n_ctx + B;
+    uint total = anchor + B;
     for (uint s = 0; s < total; ++s) {
+        uint in_ctx = (s < anchor);
+        if (in_ctx) {
+            uint dist = (anchor + b) - s;
+            if (window > 0u && dist >= window) continue;
+        } else {
+            uint nb = s - anchor;
+            if (is_causal && nb > b) continue;
+        }
         float kv = 0.0f, vv = 0.0f;
         if (tid < hd) {
-            if (s < n_ctx) {
+            if (in_ctx) {
                 ulong off = (ulong(s) * nkv + hkv) * hd + tid;
                 kv = float(K_cache[off]);
                 vv = float(V_cache[off]);
             } else {
-                ulong off = (ulong(s - n_ctx) * nkv + hkv) * hd + tid;
+                ulong off = (ulong(s - anchor) * nkv + hkv) * hd + tid;
                 kv = K_cur[off];
                 vv = V_cur[off];
             }
@@ -3508,6 +3514,7 @@ kernel void nc_df_gqa(
         acc = acc * alpha + p * vv;
         l = l * alpha + p;
         m = m_new;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid < hd) {
         O[(ulong(b) * nq + hq) * hd + tid] = (l > 0.0f) ? (acc / l) : 0.0f;
