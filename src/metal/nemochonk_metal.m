@@ -2052,7 +2052,7 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
                                     uint32_t T, uint32_t pos0,
                                     id<MTLBuffer> h_in, uint64_t h_in_off,
                                     id<MTLBuffer> h_out, uint64_t h_out_off,
-                                    int compute_logits,
+                                    int compute_logits, int copy_last_to_prev,
                                     id<MTLBuffer> argmax_dst, uint64_t argmax_off)
 {
     nc_layer_t *ml = &c->mtp_layer;
@@ -2146,11 +2146,55 @@ static void nc_encode_mtp_layer_cpu(nc_ctx_t *c, id<MTLComputeCommandEncoder> en
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     nc_barrier(c, enc);
 
+    if (copy_last_to_prev) {
+        uint32_t n4 = NC_DIM >> 2;
+        uint32_t ccfg[4] = { n4, 0, 0, 0 };
+        [enc setComputePipelineState:c->p_copy_buf_v4];
+        [enc setBytes:ccfg length:sizeof(ccfg) atIndex:0];
+        [enc setBuffer:h_out offset:h_out_off + (size_t)(T - 1) * NC_DIM * sizeof(float) atIndex:1];
+        [enc setBuffer:c->b_mtp_h_prev offset:0 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     if (compute_logits) {
         nc_encode_lm_head_custom(c, enc, &c->lm_head_draft,
                                  h_out, h_out_off + (size_t)(T - 1) * NC_DIM * sizeof(float),
                                  1, argmax_dst, argmax_off, 0.0f);
     }
+}
+
+static id<MTLCommandBuffer> nc_build_mtp_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
+                                            id<MTLBuffer> h_in, uint64_t h_in_off,
+                                            id<MTLBuffer> h_out, uint64_t h_out_off,
+                                            int compute_logits, int copy_last_to_prev,
+                                            int rollback_slot, uint32_t sent_target) NS_RETURNS_RETAINED
+{
+    id<MTLCommandBuffer> cb = nil;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        if (rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
+        nc_encode_mtp_layer_cpu(c, enc, T, pos0, h_in, h_in_off, h_out, h_out_off,
+                                compute_logits, copy_last_to_prev, c->b_argmax_out, 0);
+        if (sent_target > 0) nc_encode_sentinel(c, enc, 0, sent_target);
+        [enc endEncoding];
+    }
+    return cb;
+}
+
+static id<MTLCommandBuffer> nc_build_model_cb(nc_ctx_t *c, uint32_t T, uint32_t pos0,
+                                              int save_spec, int compute_logits, int save_all_h,
+                                              int rollback_slot, uint32_t sent_target,
+                                              float sample_delta) NS_RETURNS_RETAINED
+{
+    id<MTLCommandBuffer> cb = nil;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
+        if (rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, rollback_slot);
+        nc_encode_full_model_cpu(c, enc, T, pos0, save_spec, compute_logits, save_all_h, sample_delta);
+        if (sent_target > 0) nc_encode_sentinel(c, enc, 0, sent_target);
+        [enc endEncoding];
+    }
+    return cb;
 }
 
 static int32_t nc_mtp_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t pos0,
@@ -2159,12 +2203,8 @@ static int32_t nc_mtp_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_t
 {
     nc_fill_mtp_emb_cpu(c, ids, T);
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = nil;
-        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-        if (gdp_rollback_slot >= 0) nc_encode_gdp_rollback(c, enc, gdp_rollback_slot);
-        nc_encode_mtp_layer_cpu(c, enc, T, pos0, h_buf, h_off,
-                                c->b_mtp_h, 0, compute_logits, c->b_argmax_out, 0);
-        [enc endEncoding];
+        id<MTLCommandBuffer> cb = nc_build_mtp_cb(c, T, pos0, h_buf, h_off, c->b_mtp_h, 0,
+                                                  compute_logits, 0, gdp_rollback_slot, 0);
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) {
@@ -2184,10 +2224,7 @@ static void nc_forward_verify_ex(nc_ctx_t *c, const int32_t *ids, uint32_t T, ui
 {
     nc_fill_embed_cpu(c, ids, T);
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = nil;
-        id<MTLComputeCommandEncoder> enc = nc_begin_enc(c, &cb);
-        nc_encode_full_model_cpu(c, enc, T, pos0, 1, 1, 1, sample_delta);
-        [enc endEncoding];
+        id<MTLCommandBuffer> cb = nc_build_model_cb(c, T, pos0, 1, 1, 1, -1, 0, sample_delta);
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.error) {
@@ -3302,37 +3339,89 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
         size_t last_dec_ckpt = n_prompt;
         char piece[256];
         float sample_delta = do_sample ? fmaxf(20.0f * temp, 16.0f) : 0.0f;
+        if (c->sent_seq > 0xF0000000u) {
+            c->sent_seq = 0;
+            *(uint32_t *)c->b_sentinel.contents = 0;
+        }
+        volatile _Atomic uint32_t *sent_ptr = (volatile _Atomic uint32_t *)c->b_sentinel.contents;
 
         if (!c->use_mtp) {
+            id<MTLCommandBuffer> cur_cb = nil;
+            id<MTLCommandBuffer> pre_cb = nil;
+            id<MTLCommandBuffer> prev_cb = nil;
+            uint32_t cur_seq = 0;
+            int aborted = 0;
             for (int step = 0; step < max_new; step++) {
                 if (next < 0 || next == c->tk.eos_id) { stop_reason = 1; break; }
+                int has_next = (step + 1 < max_new && pos < c->max_ctx);
+                if (has_next && !c->debug && c->cb_splits <= 1) {
+                    if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
+                    nc_fill_embed_cpu(c, &next, 1);
+                    cur_seq = c->use_spin ? ++c->sent_seq : 0;
+                    if (pre_cb) {
+                        cur_cb = pre_cb;
+                        pre_cb = nil;
+                    } else {
+                        cur_cb = nc_build_model_cb(c, 1, pos, 0, 1, 0, -1, cur_seq, sample_delta);
+                    }
+                    [cur_cb commit];
+                    if (eng->live_ids && pos < eng->live_cap) {
+                        eng->live_ids[pos] = next;
+                        eng->live_len = (size_t)pos + 1;
+                    }
+                }
                 size_t bl = tekken_decode(&c->tk, next, piece, sizeof(piece));
                 n_gen++;
                 if (cb && cb(next, piece, bl, n_gen, nc_now() - t_dec0, user_ctx) != 0) {
                     stop_reason = 2;
-                    break;
+                    aborted = 1;
                 }
-                if (step + 1 >= max_new || pos >= c->max_ctx) break;
-                int32_t feed_tok = next;
-                if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
-                next = nc_forward_chunk_ex(c, &feed_tok, 1, pos, 1, 0, sample_delta, &gpu_dec);
-                if (eng->live_ids && pos < eng->live_cap) {
-                    eng->live_ids[pos] = feed_tok;
-                    eng->live_len = (size_t)pos + 1;
+                if (!has_next) break;
+                if (!aborted && c->use_preencode && !c->debug && c->cb_splits <= 1 &&
+                    step + 2 < max_new && pos + 1 < c->max_ctx) {
+                    pre_cb = nc_build_model_cb(c, 1, pos + 1, 0, 1, 0, -1,
+                                               c->use_spin ? (c->sent_seq + 1) : 0, sample_delta);
                 }
-                if (do_sample) {
-                    nc_dist_t dn;
-                    nc_build_dist_fast(c, 0, temp, top_p, &dn);
-                    next = nc_sample_dist(&dn, &rng);
+                if (cur_cb) {
+                    if (c->use_spin) nc_spin_wait_cb(cur_cb, &sent_ptr[0], cur_seq);
+                    else [cur_cb waitUntilCompleted];
+                    nc_collect_gpu_time(prev_cb, &gpu_dec);
+                    prev_cb = cur_cb;
+                    cur_cb = nil;
+                    if (aborted) break;
+                    next = *(const int32_t *)c->b_argmax_out.contents;
+                    if (do_sample) {
+                        nc_dist_t dn;
+                        nc_build_dist_fast(c, 0, temp, top_p, &dn);
+                        next = nc_sample_dist(&dn, &rng);
+                    }
+                } else {
+                    if (aborted) break;
+                    int32_t feed_tok = next;
+                    if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
+                    next = nc_forward_chunk_ex(c, &feed_tok, 1, pos, 1, 0, sample_delta, &gpu_dec);
+                    if (eng->live_ids && pos < eng->live_cap) {
+                        eng->live_ids[pos] = feed_tok;
+                        eng->live_len = (size_t)pos + 1;
+                    }
+                    if (do_sample) {
+                        nc_dist_t dn;
+                        nc_build_dist_fast(c, 0, temp, top_p, &dn);
+                        next = nc_sample_dist(&dn, &rng);
+                    }
                 }
                 pos++;
                 if (eng->radix && eng->live_ids && eng->live_len - last_dec_ckpt >= 1024 &&
                     eng->live_len <= eng->live_cap) {
+                    if (prev_cb) [prev_cb waitUntilCompleted];
                     nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
                                     (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
                     last_dec_ckpt = eng->live_len;
                 }
             }
+            pre_cb = nil;
+            nc_collect_gpu_time(prev_cb, &gpu_dec);
+            prev_cb = nil;
             if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
                 eng->live_len <= eng->live_cap) {
                 nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
@@ -3347,15 +3436,29 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                 int aborted = (cb && cb(next, piece, bl, n_gen, nc_now() - t_dec0, user_ctx) != 0);
                 if (aborted) stop_reason = 2;
                 int32_t cur_tok = next;
+                int pending_rb = -1;
+                id<MTLCommandBuffer> prev_cb = nil;
+                double *prev_acc = NULL;
+                id<MTLCommandBuffer> pre_d1 = nil;
+                uint32_t pre_d1_seq = 0;
+                uint32_t pre_d1_pos = UINT32_MAX;
                 while (!aborted && n_gen < max_new && pos < c->max_ctx &&
                        cur_tok >= 0 && cur_tok != c->tk.eos_id) {
-                    int rem = max_new - n_gen;
-                    int cur_d = c->n_draft;
-                    if (cur_d > rem - 1) cur_d = rem - 1;
-                    if (pos + (uint32_t)cur_d >= c->max_ctx) cur_d = (int)(c->max_ctx - pos) - 1;
+                    int cur_d = nc_calc_draft(c->n_draft, n_gen, max_new, pos, c->max_ctx);
                     if (cur_d <= 0) {
+                        pre_d1 = nil;
                         if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, 1);
-                        int32_t nt = nc_forward_chunk_ex(c, &cur_tok, 1, pos, 1, 0, sample_delta, &gpu_ver);
+                        nc_fill_embed_cpu(c, &cur_tok, 1);
+                        uint32_t s_v = c->use_spin ? ++c->sent_seq : 0;
+                        id<MTLCommandBuffer> cb_t1 = nc_build_model_cb(c, 1, pos, 0, 1, 0, pending_rb, s_v, sample_delta);
+                        pending_rb = -1;
+                        [cb_t1 commit];
+                        if (c->use_spin) nc_spin_wait_cb(cb_t1, &sent_ptr[0], s_v);
+                        else [cb_t1 waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_t1;
+                        prev_acc = &gpu_ver;
+                        int32_t nt = *(const int32_t *)c->b_argmax_out.contents;
                         if (eng->live_ids && pos < eng->live_cap) {
                             eng->live_ids[pos] = cur_tok;
                             eng->live_len = (size_t)pos + 1;
@@ -3368,6 +3471,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         pos++;
                         if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
                             eng->live_len <= eng->live_cap) {
+                            [cb_t1 waitUntilCompleted];
                             nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
                                             (const float *)c->b_h_final.contents, NC_RADIX_PRIO_DECODE);
                             last_dec_ckpt = eng->live_len;
@@ -3380,19 +3484,96 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         }
                         break;
                     }
-                    for (int d = 1; d < cur_d; d++) {
-                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos + (uint32_t)(d - 1), 1);
-                        draft[d] = nc_mtp_step(c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
-                                               c->b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
-                        memcpy(c->b_mtp_h_prev.contents, c->b_mtp_h.contents, NC_DIM * sizeof(float));
+
+                    id<MTLCommandBuffer> pre_d2 = nil;
+                    id<MTLCommandBuffer> pre_ver = nil;
+                    uint32_t d2_seq = 0;
+                    uint32_t ver_seq = 0;
+                    if (cur_d >= 2) {
+                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, 1);
+                        nc_fill_mtp_emb_cpu(c, &draft[0], 1);
+                        uint32_t d1_seq = 0;
+                        id<MTLCommandBuffer> cb_d1 = nil;
+                        if (pre_d1 && pre_d1_pos == pos) {
+                            cb_d1 = pre_d1;
+                            d1_seq = pre_d1_seq;
+                            pre_d1 = nil;
+                            if (c->use_spin) c->sent_seq = d1_seq;
+                        } else {
+                            pre_d1 = nil;
+                            d1_seq = c->use_spin ? ++c->sent_seq : 0;
+                            cb_d1 = nc_build_mtp_cb(c, 1, pos, c->b_mtp_h_prev, 0,
+                                                    c->b_mtp_h, 0, 1, 1, -1, d1_seq);
+                        }
+                        [cb_d1 commit];
+                        if (c->use_preencode) {
+                            if (cur_d >= 3) {
+                                d2_seq = c->use_spin ? ++c->sent_seq : 0;
+                                pre_d2 = nc_build_mtp_cb(c, 1, pos + 1, c->b_mtp_h_prev, 0,
+                                                         c->b_mtp_h, 0, 1, 1, -1, d2_seq);
+                            }
+                            ver_seq = c->use_spin ? ++c->sent_seq : 0;
+                            pre_ver = nc_build_model_cb(c, (uint32_t)(cur_d + 1), pos, 1, 1, 1, -1, ver_seq, sample_delta);
+                        }
+                        if (c->use_spin) nc_spin_wait_cb(cb_d1, &sent_ptr[0], d1_seq);
+                        else [cb_d1 waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_d1;
+                        prev_acc = &gpu_mtp;
+                        draft[1] = *(const int32_t *)c->b_argmax_out.contents;
+                    } else {
+                        pre_d1 = nil;
                     }
+                    if (cur_d >= 3) {
+                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos + 1, 1);
+                        nc_fill_mtp_emb_cpu(c, &draft[1], 1);
+                        id<MTLCommandBuffer> cb_d2 = pre_d2;
+                        if (!cb_d2) {
+                            d2_seq = c->use_spin ? ++c->sent_seq : 0;
+                            cb_d2 = nc_build_mtp_cb(c, 1, pos + 1, c->b_mtp_h_prev, 0,
+                                                    c->b_mtp_h, 0, 1, 1, -1, d2_seq);
+                        }
+                        pre_d2 = nil;
+                        [cb_d2 commit];
+                        if (c->use_spin) nc_spin_wait_cb(cb_d2, &sent_ptr[0], d2_seq);
+                        else [cb_d2 waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_d2;
+                        prev_acc = &gpu_mtp;
+                        draft[2] = *(const int32_t *)c->b_argmax_out.contents;
+                    }
+
                     int32_t v_ids[4];
                     int32_t v_pred[4];
                     v_ids[0] = cur_tok;
                     for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
                     uint32_t T_v = (uint32_t)(cur_d + 1);
                     if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, T_v);
-                    nc_forward_verify_ex(c, v_ids, T_v, pos, sample_delta, v_pred, &gpu_ver);
+                    nc_fill_embed_cpu(c, v_ids, T_v);
+                    id<MTLCommandBuffer> cb_ver = pre_ver;
+                    if (!cb_ver) {
+                        ver_seq = c->use_spin ? ++c->sent_seq : 0;
+                        cb_ver = nc_build_model_cb(c, T_v, pos, 1, 1, 1, -1, ver_seq, sample_delta);
+                    }
+                    pre_ver = nil;
+                    [cb_ver commit];
+
+                    id<MTLCommandBuffer> pre_catch[4] = { nil, nil, nil, nil };
+                    uint32_t catch_pseq = c->use_spin ? (c->sent_seq + 1) : 0;
+                    if (c->use_preencode) {
+                        for (int ck = 0; ck <= cur_d; ck++) {
+                            pre_catch[ck] = nc_build_mtp_cb(c, (uint32_t)(ck + 1), pos,
+                                                            c->b_h_final, 0, c->b_mtp_h, 0,
+                                                            1, 1, (ck < cur_d) ? ck : -1, catch_pseq);
+                        }
+                    }
+
+                    if (c->use_spin) nc_spin_wait_cb(cb_ver, &sent_ptr[0], ver_seq);
+                    else [cb_ver waitUntilCompleted];
+                    nc_collect_gpu_time(prev_cb, prev_acc);
+                    prev_cb = cb_ver;
+                    prev_acc = &gpu_ver;
+                    memcpy(v_pred, c->b_argmax_out.contents, (size_t)T_v * sizeof(int32_t));
                     total_drafted += cur_d;
 
                     int k = 0;
@@ -3420,9 +3601,37 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                     }
                     total_accepted += k;
 
+                    int emit_cnt = k + 1;
+                    int hit_eos = 0;
+                    for (int j = 0; j < emit_cnt; j++) {
+                        if (v_pred[j] < 0 || v_pred[j] == c->tk.eos_id) { hit_eos = 1; break; }
+                    }
+                    uint32_t n_acc = (uint32_t)(k + 1);
+                    uint32_t next_pos = pos + n_acc;
+                    int next_d = (!hit_eos) ? nc_calc_draft(c->n_draft, n_gen + (int)n_acc, max_new, next_pos, c->max_ctx) : -1;
+                    int do_catch = (next_d > 0) || (next_d == 0 && eng->radix != NULL);
+
+                    id<MTLCommandBuffer> cb_catch = nil;
+                    uint32_t catch_seq = 0;
+                    if (do_catch) {
+                        if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, n_acc);
+                        nc_fill_mtp_emb_cpu(c, v_pred, n_acc);
+                        catch_seq = c->use_spin ? ++c->sent_seq : 0;
+                        if (pre_catch[k]) {
+                            cb_catch = pre_catch[k];
+                            pre_catch[k] = nil;
+                        } else {
+                            cb_catch = nc_build_mtp_cb(c, n_acc, pos, c->b_h_final, 0, c->b_mtp_h, 0,
+                                                       1, 1, (k < cur_d) ? k : -1, catch_seq);
+                        }
+                        [cb_catch commit];
+                    } else if (next_d == 0) {
+                        pending_rb = (k < cur_d) ? k : -1;
+                    }
+                    for (int j = 0; j < 4; j++) pre_catch[j] = nil;
+
                     int stop = 0;
                     int emitted = 0;
-                    int emit_cnt = k + 1;
                     for (int j = 0; j < emit_cnt; j++) {
                         int32_t tid = v_pred[j];
                         if (tid < 0 || tid == c->tk.eos_id) { stop_reason = 1; stop = 1; break; }
@@ -3430,13 +3639,48 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         n_gen++;
                         if (cb && cb(tid, piece, bl2, n_gen, nc_now() - t_dec0, user_ctx) != 0) {
                             stop_reason = 2;
+                            aborted = 1;
                             stop = 1;
                             break;
                         }
                         emitted++;
                         if (n_gen >= max_new) { stop = 1; break; }
                     }
-                    if (stop) {
+
+                    if (cb_catch) {
+                        if (!stop && next_d >= 2 && c->use_preencode) {
+                            pre_d1_seq = c->use_spin ? (c->sent_seq + 1) : 0;
+                            pre_d1_pos = next_pos;
+                            pre_d1 = nc_build_mtp_cb(c, 1, next_pos, c->b_mtp_h_prev, 0,
+                                                     c->b_mtp_h, 0, 1, 1, -1, pre_d1_seq);
+                        }
+                        if (c->use_spin) nc_spin_wait_cb(cb_catch, &sent_ptr[0], catch_seq);
+                        else [cb_catch waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_catch;
+                        prev_acc = &gpu_mtp;
+                        draft[0] = *(const int32_t *)c->b_argmax_out.contents;
+                        if (eng->live_ids) {
+                            for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
+                                eng->live_ids[pos + j] = v_ids[j];
+                            }
+                            eng->live_len = (size_t)next_pos;
+                        }
+                        pos = next_pos;
+                        if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
+                            (stop ? (eng->live_len > last_dec_ckpt)
+                                  : (eng->live_len - last_dec_ckpt >= 1024 ||
+                                     (n_acc > 0 && v_ids[n_acc - 1] == 35 && eng->live_len > last_dec_ckpt + 32)))) {
+                            [cb_catch waitUntilCompleted];
+                            const float *h_last = (const float *)c->b_h_final.contents
+                                                + (size_t)(n_acc - 1) * NC_DIM;
+                            nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
+                                            h_last, NC_RADIX_PRIO_DECODE);
+                            last_dec_ckpt = eng->live_len;
+                        }
+                        if (stop) break;
+                        cur_tok = v_pred[k];
+                    } else if (stop) {
                         uint32_t m_acc = (uint32_t)((emitted + 1 <= k + 1) ? (emitted + 1) : (k + 1));
                         int rb_slot = ((int)m_acc - 1 < cur_d) ? ((int)m_acc - 1) : -1;
                         if (m_acc > 1) {
@@ -3454,6 +3698,7 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                         pos += m_acc;
                         if (eng->radix && eng->live_ids && eng->live_len > last_dec_ckpt &&
                             eng->live_len <= eng->live_cap) {
+                            if (prev_cb) [prev_cb waitUntilCompleted];
                             const float *h_last = (const float *)c->b_h_final.contents
                                                 + (size_t)(m_acc - 1) * NC_DIM;
                             nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
@@ -3461,33 +3706,20 @@ int nc_engine_generate(nc_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
                             last_dec_ckpt = eng->live_len;
                         }
                         break;
-                    }
-
-                    int rollback_slot = (k < cur_d) ? k : -1;
-                    uint32_t n_acc = (uint32_t)(k + 1);
-                    if (eng->radix) nc_radix_mark_dirty_mtp(eng->radix, pos, n_acc);
-                    draft[0] = nc_mtp_step(c, v_pred, n_acc, pos, c->b_h_final, 0, 1, rollback_slot, &gpu_mtp);
-                    memcpy(c->b_mtp_h_prev.contents,
-                           (const float *)c->b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
-                           NC_DIM * sizeof(float));
-                    if (eng->live_ids) {
-                        for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
-                            eng->live_ids[pos + j] = v_ids[j];
+                    } else {
+                        if (eng->live_ids) {
+                            for (uint32_t j = 0; j < n_acc && pos + j < eng->live_cap; j++) {
+                                eng->live_ids[pos + j] = v_ids[j];
+                            }
+                            eng->live_len = (size_t)next_pos;
                         }
-                        eng->live_len = (size_t)pos + n_acc;
-                    }
-                    pos += n_acc;
-                    cur_tok = v_pred[k];
-                    if (eng->radix && eng->live_ids && eng->live_len <= eng->live_cap &&
-                        (eng->live_len - last_dec_ckpt >= 1024 ||
-                         (n_acc > 0 && v_ids[n_acc - 1] == 35 && eng->live_len > last_dec_ckpt + 32))) {
-                        const float *h_last = (const float *)c->b_h_final.contents
-                                            + (size_t)(n_acc - 1) * NC_DIM;
-                        nc_radix_insert(eng->radix, eng->live_ids, eng->live_len,
-                                        h_last, NC_RADIX_PRIO_DECODE);
-                        last_dec_ckpt = eng->live_len;
+                        pos = next_pos;
+                        cur_tok = v_pred[k];
                     }
                 }
+                pre_d1 = nil;
+                nc_collect_gpu_time(prev_cb, prev_acc);
+                prev_cb = nil;
             }
             gpu_dec = gpu_ver + gpu_mtp;
         }
@@ -3613,18 +3845,52 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         int total_drafted = 0;
         int total_accepted = 0;
         char piece[256];
+        volatile _Atomic uint32_t *sent_ptr = (volatile _Atomic uint32_t *)c.b_sentinel.contents;
 
         if (!c.use_mtp) {
+            id<MTLCommandBuffer> cur_cb = nil;
+            id<MTLCommandBuffer> pre_cb = nil;
+            id<MTLCommandBuffer> prev_cb = nil;
+            uint32_t cur_seq = 0;
             for (int step = 0; step < max_new; step++) {
                 if (next < 0 || next == c.tk.eos_id) break;
+                int has_next = (step + 1 < max_new && pos < c.max_ctx);
+                if (has_next && !c.debug && c.cb_splits <= 1) {
+                    nc_fill_embed_cpu(&c, &next, 1);
+                    cur_seq = c.use_spin ? ++c.sent_seq : 0;
+                    if (pre_cb) {
+                        cur_cb = pre_cb;
+                        pre_cb = nil;
+                    } else {
+                        cur_cb = nc_build_model_cb(&c, 1, pos, 0, 1, 0, -1, cur_seq, 0.0f);
+                    }
+                    [cur_cb commit];
+                }
                 size_t bl = tekken_decode(&c.tk, next, piece, sizeof(piece));
                 fwrite(piece, 1, bl, stdout);
                 fflush(stdout);
                 n_gen++;
-                if (step + 1 >= max_new || pos >= c.max_ctx) break;
-                next = nc_forward_chunk(&c, &next, 1, pos, 1, 0, &gpu_dec);
+                if (!has_next) break;
+                if (c.use_preencode && !c.debug && c.cb_splits <= 1 &&
+                    step + 2 < max_new && pos + 1 < c.max_ctx) {
+                    pre_cb = nc_build_model_cb(&c, 1, pos + 1, 0, 1, 0, -1,
+                                               c.use_spin ? (c.sent_seq + 1) : 0, 0.0f);
+                }
+                if (cur_cb) {
+                    if (c.use_spin) nc_spin_wait_cb(cur_cb, &sent_ptr[0], cur_seq);
+                    else [cur_cb waitUntilCompleted];
+                    nc_collect_gpu_time(prev_cb, &gpu_dec);
+                    prev_cb = cur_cb;
+                    cur_cb = nil;
+                    next = *(const int32_t *)c.b_argmax_out.contents;
+                } else {
+                    next = nc_forward_chunk(&c, &next, 1, pos, 1, 0, &gpu_dec);
+                }
                 pos++;
             }
+            pre_cb = nil;
+            nc_collect_gpu_time(prev_cb, &gpu_dec);
+            prev_cb = nil;
         } else {
             if (next >= 0 && next != c.tk.eos_id && max_new > 0) {
                 size_t bl = tekken_decode(&c.tk, next, piece, sizeof(piece));
@@ -3632,13 +3898,27 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                 fflush(stdout);
                 n_gen++;
                 int32_t cur_tok = next;
+                int pending_rb = -1;
+                id<MTLCommandBuffer> prev_cb = nil;
+                double *prev_acc = NULL;
+                id<MTLCommandBuffer> pre_d1 = nil;
+                uint32_t pre_d1_seq = 0;
+                uint32_t pre_d1_pos = UINT32_MAX;
                 while (n_gen < max_new && pos < c.max_ctx && cur_tok >= 0 && cur_tok != c.tk.eos_id) {
-                    int rem = max_new - n_gen;
-                    int cur_d = c.n_draft;
-                    if (cur_d > rem - 1) cur_d = rem - 1;
-                    if (pos + (uint32_t)cur_d >= c.max_ctx) cur_d = (int)(c.max_ctx - pos) - 1;
+                    int cur_d = nc_calc_draft(c.n_draft, n_gen, max_new, pos, c.max_ctx);
                     if (cur_d <= 0) {
-                        int32_t nt = nc_forward_chunk(&c, &cur_tok, 1, pos, 1, 0, &gpu_ver);
+                        pre_d1 = nil;
+                        nc_fill_embed_cpu(&c, &cur_tok, 1);
+                        uint32_t s_v = c.use_spin ? ++c.sent_seq : 0;
+                        id<MTLCommandBuffer> cb_t1 = nc_build_model_cb(&c, 1, pos, 0, 1, 0, pending_rb, s_v, 0.0f);
+                        pending_rb = -1;
+                        [cb_t1 commit];
+                        if (c.use_spin) nc_spin_wait_cb(cb_t1, &sent_ptr[0], s_v);
+                        else [cb_t1 waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_t1;
+                        prev_acc = &gpu_ver;
+                        int32_t nt = *(const int32_t *)c.b_argmax_out.contents;
                         pos++;
                         if (nt < 0 || nt == c.tk.eos_id) break;
                         size_t bl2 = tekken_decode(&c.tk, nt, piece, sizeof(piece));
@@ -3647,17 +3927,93 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                         n_gen++;
                         break;
                     }
-                    for (int d = 1; d < cur_d; d++) {
-                        draft[d] = nc_mtp_step(&c, &draft[d - 1], 1, pos + (uint32_t)(d - 1),
-                                               c.b_mtp_h_prev, 0, 1, -1, &gpu_mtp);
-                        memcpy(c.b_mtp_h_prev.contents, c.b_mtp_h.contents, NC_DIM * sizeof(float));
+
+                    id<MTLCommandBuffer> pre_d2 = nil;
+                    id<MTLCommandBuffer> pre_ver = nil;
+                    uint32_t d2_seq = 0;
+                    uint32_t ver_seq = 0;
+                    if (cur_d >= 2) {
+                        nc_fill_mtp_emb_cpu(&c, &draft[0], 1);
+                        uint32_t d1_seq = 0;
+                        id<MTLCommandBuffer> cb_d1 = nil;
+                        if (pre_d1 && pre_d1_pos == pos) {
+                            cb_d1 = pre_d1;
+                            d1_seq = pre_d1_seq;
+                            pre_d1 = nil;
+                            if (c.use_spin) c.sent_seq = d1_seq;
+                        } else {
+                            pre_d1 = nil;
+                            d1_seq = c.use_spin ? ++c.sent_seq : 0;
+                            cb_d1 = nc_build_mtp_cb(&c, 1, pos, c.b_mtp_h_prev, 0,
+                                                    c.b_mtp_h, 0, 1, 1, -1, d1_seq);
+                        }
+                        [cb_d1 commit];
+                        if (c.use_preencode) {
+                            if (cur_d >= 3) {
+                                d2_seq = c.use_spin ? ++c.sent_seq : 0;
+                                pre_d2 = nc_build_mtp_cb(&c, 1, pos + 1, c.b_mtp_h_prev, 0,
+                                                         c.b_mtp_h, 0, 1, 1, -1, d2_seq);
+                            }
+                            ver_seq = c.use_spin ? ++c.sent_seq : 0;
+                            pre_ver = nc_build_model_cb(&c, (uint32_t)(cur_d + 1), pos, 1, 1, 1, -1, ver_seq, 0.0f);
+                        }
+                        if (c.use_spin) nc_spin_wait_cb(cb_d1, &sent_ptr[0], d1_seq);
+                        else [cb_d1 waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_d1;
+                        prev_acc = &gpu_mtp;
+                        draft[1] = *(const int32_t *)c.b_argmax_out.contents;
+                    } else {
+                        pre_d1 = nil;
                     }
+                    if (cur_d >= 3) {
+                        nc_fill_mtp_emb_cpu(&c, &draft[1], 1);
+                        id<MTLCommandBuffer> cb_d2 = pre_d2;
+                        if (!cb_d2) {
+                            d2_seq = c.use_spin ? ++c.sent_seq : 0;
+                            cb_d2 = nc_build_mtp_cb(&c, 1, pos + 1, c.b_mtp_h_prev, 0,
+                                                    c.b_mtp_h, 0, 1, 1, -1, d2_seq);
+                        }
+                        pre_d2 = nil;
+                        [cb_d2 commit];
+                        if (c.use_spin) nc_spin_wait_cb(cb_d2, &sent_ptr[0], d2_seq);
+                        else [cb_d2 waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_d2;
+                        prev_acc = &gpu_mtp;
+                        draft[2] = *(const int32_t *)c.b_argmax_out.contents;
+                    }
+
                     int32_t v_ids[4];
                     int32_t v_pred[4];
                     v_ids[0] = cur_tok;
                     for (int d = 0; d < cur_d; d++) v_ids[d + 1] = draft[d];
                     uint32_t T_v = (uint32_t)(cur_d + 1);
-                    nc_forward_verify(&c, v_ids, T_v, pos, v_pred, &gpu_ver);
+                    nc_fill_embed_cpu(&c, v_ids, T_v);
+                    id<MTLCommandBuffer> cb_ver = pre_ver;
+                    if (!cb_ver) {
+                        ver_seq = c.use_spin ? ++c.sent_seq : 0;
+                        cb_ver = nc_build_model_cb(&c, T_v, pos, 1, 1, 1, -1, ver_seq, 0.0f);
+                    }
+                    pre_ver = nil;
+                    [cb_ver commit];
+
+                    id<MTLCommandBuffer> pre_catch[4] = { nil, nil, nil, nil };
+                    uint32_t catch_pseq = c.use_spin ? (c.sent_seq + 1) : 0;
+                    if (c.use_preencode) {
+                        for (int ck = 0; ck <= cur_d; ck++) {
+                            pre_catch[ck] = nc_build_mtp_cb(&c, (uint32_t)(ck + 1), pos,
+                                                            c.b_h_final, 0, c.b_mtp_h, 0,
+                                                            1, 1, (ck < cur_d) ? ck : -1, catch_pseq);
+                        }
+                    }
+
+                    if (c.use_spin) nc_spin_wait_cb(cb_ver, &sent_ptr[0], ver_seq);
+                    else [cb_ver waitUntilCompleted];
+                    nc_collect_gpu_time(prev_cb, prev_acc);
+                    prev_cb = cb_ver;
+                    prev_acc = &gpu_ver;
+                    memcpy(v_pred, c.b_argmax_out.contents, (size_t)T_v * sizeof(int32_t));
                     n_verify_steps++;
                     total_drafted += cur_d;
 
@@ -3668,8 +4024,34 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                     }
                     total_accepted += k;
 
-                    int stop = 0;
                     int emit_cnt = k + 1;
+                    int hit_eos = 0;
+                    for (int j = 0; j < emit_cnt; j++) {
+                        if (v_pred[j] < 0 || v_pred[j] == c.tk.eos_id) { hit_eos = 1; break; }
+                    }
+                    uint32_t n_acc = (uint32_t)(k + 1);
+                    uint32_t next_pos = pos + n_acc;
+                    int next_d = (!hit_eos) ? nc_calc_draft(c.n_draft, n_gen + (int)n_acc, max_new, next_pos, c.max_ctx) : -1;
+
+                    id<MTLCommandBuffer> cb_catch = nil;
+                    uint32_t catch_seq = 0;
+                    if (next_d > 0) {
+                        nc_fill_mtp_emb_cpu(&c, v_pred, n_acc);
+                        catch_seq = c.use_spin ? ++c.sent_seq : 0;
+                        if (pre_catch[k]) {
+                            cb_catch = pre_catch[k];
+                            pre_catch[k] = nil;
+                        } else {
+                            cb_catch = nc_build_mtp_cb(&c, n_acc, pos, c.b_h_final, 0, c.b_mtp_h, 0,
+                                                       1, 1, (k < cur_d) ? k : -1, catch_seq);
+                        }
+                        [cb_catch commit];
+                    } else if (next_d == 0) {
+                        pending_rb = (k < cur_d) ? k : -1;
+                    }
+                    for (int j = 0; j < 4; j++) pre_catch[j] = nil;
+
+                    int stop = 0;
                     for (int j = 0; j < emit_cnt; j++) {
                         int32_t tid = v_pred[j];
                         if (tid < 0 || tid == c.tk.eos_id) { stop = 1; break; }
@@ -3679,17 +4061,28 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
                         if (n_gen >= max_new) { stop = 1; break; }
                     }
                     fflush(stdout);
-                    if (stop) break;
 
-                    int rollback_slot = (k < cur_d) ? k : -1;
-                    uint32_t n_acc = (uint32_t)(k + 1);
-                    draft[0] = nc_mtp_step(&c, v_pred, n_acc, pos, c.b_h_final, 0, 1, rollback_slot, &gpu_mtp);
-                    memcpy(c.b_mtp_h_prev.contents,
-                           (const float *)c.b_mtp_h.contents + (size_t)(n_acc - 1) * NC_DIM,
-                           NC_DIM * sizeof(float));
-                    pos += n_acc;
+                    if (cb_catch) {
+                        if (!stop && next_d >= 2 && c.use_preencode) {
+                            pre_d1_seq = c.use_spin ? (c.sent_seq + 1) : 0;
+                            pre_d1_pos = next_pos;
+                            pre_d1 = nc_build_mtp_cb(&c, 1, next_pos, c.b_mtp_h_prev, 0,
+                                                     c.b_mtp_h, 0, 1, 1, -1, pre_d1_seq);
+                        }
+                        if (c.use_spin) nc_spin_wait_cb(cb_catch, &sent_ptr[0], catch_seq);
+                        else [cb_catch waitUntilCompleted];
+                        nc_collect_gpu_time(prev_cb, prev_acc);
+                        prev_cb = cb_catch;
+                        prev_acc = &gpu_mtp;
+                        draft[0] = *(const int32_t *)c.b_argmax_out.contents;
+                    }
+                    if (stop) break;
+                    pos = next_pos;
                     cur_tok = v_pred[k];
                 }
+                pre_d1 = nil;
+                nc_collect_gpu_time(prev_cb, prev_acc);
+                prev_cb = nil;
             }
             gpu_dec = gpu_ver + gpu_mtp;
         }
