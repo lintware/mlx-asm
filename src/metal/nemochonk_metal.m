@@ -146,6 +146,8 @@ typedef struct {
     id<MTLComputePipelineState> p_mqa_bk64_direct;
     id<MTLComputePipelineState> p_mqa_bk64_sk_part;
     id<MTLComputePipelineState> p_mqa_bk64_sk_comb;
+    id<MTLComputePipelineState> p_mqa_bk64_tree_direct;
+    id<MTLComputePipelineState> p_mqa_bk64_tree_sk_part;
     id<MTLComputePipelineState> p_moe_router;
     id<MTLComputePipelineState> p_moe_router_group_small;
     id<MTLComputePipelineState> p_moe_w1_dec;
@@ -941,6 +943,8 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_mqa_bk64_direct = nc_make_pso(c, "nc_mqa_attn_bk64_direct");
     c->p_mqa_bk64_sk_part = nc_make_pso(c, "nc_mqa_attn_bk64_sk_part");
     c->p_mqa_bk64_sk_comb = nc_make_pso(c, "nc_mqa_attn_bk64_sk_comb");
+    c->p_mqa_bk64_tree_direct = nc_make_pso(c, "nc_mqa_attn_bk64_tree_direct");
+    c->p_mqa_bk64_tree_sk_part = nc_make_pso(c, "nc_mqa_attn_bk64_tree_sk_part");
     c->p_moe_router = nc_make_pso(c, "nc_moe_router_top10");
     c->p_moe_router_group_small = nc_make_pso(c, "nc_moe_router_group_small");
     c->p_moe_w1_dec = nc_make_pso(c, "nc_moe_mxfp4_w1_relu2");
@@ -1468,9 +1472,9 @@ static inline uint32_t nc_mqa_pick_splits(uint32_t pos0, uint32_t T)
         if (sp > n_blk64) sp = n_blk64;
         return sp < 1u ? 1u : sp;
     }
-    if (T <= 4u) {
+    if (T <= 16u) {
         if (max_len <= 256u) return 1u;
-        uint32_t sp = 240u / T;
+        uint32_t sp = (240u + T - 1u) / T;
         if (sp > n_blk64) sp = n_blk64;
         if (T * sp > 384u) sp = 384u / T;
         return sp < 1u ? 1u : sp;
@@ -1503,6 +1507,50 @@ static void nc_encode_mqa_kv(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:ly->v_cache offset:0 atIndex:3];
         [enc dispatchThreads:MTLSizeMake(64, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
+}
+
+static void __attribute__((unused)) nc_encode_mqa_attn_tree_only(
+    nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+    const nc_layer_t *ly, uint32_t T, uint32_t pos0, const uint32_t *tree_masks)
+{
+    uint32_t sp = nc_mqa_pick_splits(pos0, T);
+    uint32_t acfg[4] = { pos0, T, sp, 0 };
+    if (sp <= 1u) {
+        [enc setComputePipelineState:c->p_mqa_bk64_tree_direct];
+        [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
+        [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+        [enc setBuffer:ly->k_cache offset:0 atIndex:2];
+        [enc setBuffer:ly->v_cache offset:0 atIndex:3];
+        [enc setBuffer:c->b_mqa_out offset:0 atIndex:4];
+        [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        [enc setComputePipelineState:c->p_mqa_bk64_tree_sk_part];
+        [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
+        [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+        [enc setBuffer:ly->k_cache offset:0 atIndex:2];
+        [enc setBuffer:ly->v_cache offset:0 atIndex:3];
+        [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:4];
+        [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:5];
+        [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(T, sp, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        nc_barrier(c, enc);
+        [enc setComputePipelineState:c->p_mqa_bk64_sk_comb];
+        [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
+        [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:1];
+        [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:2];
+        [enc setBuffer:c->b_mqa_out offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(NC_MQA_H, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+static void __attribute__((unused)) nc_encode_mqa_attn_tree(
+    nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
+    const nc_layer_t *ly, uint32_t T, uint32_t pos0, const uint32_t *tree_masks)
+{
+    nc_encode_mqa_kv(c, enc, ly, T, pos0);
+    nc_barrier(c, enc);
+    nc_encode_mqa_attn_tree_only(c, enc, ly, T, pos0, tree_masks);
 }
 
 static void nc_encode_mqa_attn_only(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,

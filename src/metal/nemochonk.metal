@@ -2862,7 +2862,7 @@ kernel void nc_mqa_attn_bk64_sk_part(
     ushort lane [[thread_index_in_simdgroup]])
 {
     uint pos0 = cfg[0], T = cfg[1], n_splits = cfg[2];
-    uint tok = (T <= 4u) ? tgpig.x : ((T - 1u) - tgpig.x);
+    uint tok = (T <= 16u) ? tgpig.x : ((T - 1u) - tgpig.x);
     uint sp = tgpig.y;
     uint sg_q = sg >> 1, sg_d = sg & 1u;
     uint h0 = sg_q * 8u, d0 = sg_d * 128u;
@@ -2950,6 +2950,154 @@ kernel void nc_mqa_attn_bk64_sk_comb(
     }
 }
 
+#define NC_BK64_TREE_TAIL(S_BEG, S_END, POS0, TMASK) \
+    for (uint s = (S_BEG); s < (S_END); ++s) { \
+        if (!(((TMASK) >> (s - (POS0))) & 1u)) continue; \
+        device const half *kp = k_cache + ulong(s) * 256 + d0 + cn; \
+        float dot = 0.0f; \
+        dot += float(mq0.thread_elements()[0])  * float(kp[0])   + float(mq0.thread_elements()[1])  * float(kp[1]); \
+        dot += float(mq1.thread_elements()[0])  * float(kp[8])   + float(mq1.thread_elements()[1])  * float(kp[9]); \
+        dot += float(mq2.thread_elements()[0])  * float(kp[16])  + float(mq2.thread_elements()[1])  * float(kp[17]); \
+        dot += float(mq3.thread_elements()[0])  * float(kp[24])  + float(mq3.thread_elements()[1])  * float(kp[25]); \
+        dot += float(mq4.thread_elements()[0])  * float(kp[32])  + float(mq4.thread_elements()[1])  * float(kp[33]); \
+        dot += float(mq5.thread_elements()[0])  * float(kp[40])  + float(mq5.thread_elements()[1])  * float(kp[41]); \
+        dot += float(mq6.thread_elements()[0])  * float(kp[48])  + float(mq6.thread_elements()[1])  * float(kp[49]); \
+        dot += float(mq7.thread_elements()[0])  * float(kp[56])  + float(mq7.thread_elements()[1])  * float(kp[57]); \
+        dot += float(mq8.thread_elements()[0])  * float(kp[64])  + float(mq8.thread_elements()[1])  * float(kp[65]); \
+        dot += float(mq9.thread_elements()[0])  * float(kp[72])  + float(mq9.thread_elements()[1])  * float(kp[73]); \
+        dot += float(mq10.thread_elements()[0]) * float(kp[80])  + float(mq10.thread_elements()[1]) * float(kp[81]); \
+        dot += float(mq11.thread_elements()[0]) * float(kp[88])  + float(mq11.thread_elements()[1]) * float(kp[89]); \
+        dot += float(mq12.thread_elements()[0]) * float(kp[96])  + float(mq12.thread_elements()[1]) * float(kp[97]); \
+        dot += float(mq13.thread_elements()[0]) * float(kp[104]) + float(mq13.thread_elements()[1]) * float(kp[105]); \
+        dot += float(mq14.thread_elements()[0]) * float(kp[112]) + float(mq14.thread_elements()[1]) * float(kp[113]); \
+        dot += float(mq15.thread_elements()[0]) * float(kp[120]) + float(mq15.thread_elements()[1]) * float(kp[121]); \
+        dot += simd_shuffle_xor(dot, 1); \
+        dot += simd_shuffle_xor(dot, 8); \
+        my_s[0] = float2(dot, 0.0f); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        float sc = (dot + ot_s[0].x) * sc_log2; \
+        float m_new = (l_cur > 0.0f) ? max(m_cur, sc) : sc; \
+        float alpha = (l_cur > 0.0f) ? fast::exp2(m_cur - m_new) : 0.0f; \
+        float p = fast::exp2(sc - m_new); \
+        if (l_cur > 0.0f) NC_BK64_RESCALE_O(alpha); \
+        l_cur = l_cur * alpha + p; \
+        m_cur = m_new; \
+        device const half *vp = v_cache + ulong(s) * 256 + d0 + cn; \
+        mo0.thread_elements()[0]  += p * float(vp[0]);   mo0.thread_elements()[1]  += p * float(vp[1]); \
+        mo1.thread_elements()[0]  += p * float(vp[8]);   mo1.thread_elements()[1]  += p * float(vp[9]); \
+        mo2.thread_elements()[0]  += p * float(vp[16]);  mo2.thread_elements()[1]  += p * float(vp[17]); \
+        mo3.thread_elements()[0]  += p * float(vp[24]);  mo3.thread_elements()[1]  += p * float(vp[25]); \
+        mo4.thread_elements()[0]  += p * float(vp[32]);  mo4.thread_elements()[1]  += p * float(vp[33]); \
+        mo5.thread_elements()[0]  += p * float(vp[40]);  mo5.thread_elements()[1]  += p * float(vp[41]); \
+        mo6.thread_elements()[0]  += p * float(vp[48]);  mo6.thread_elements()[1]  += p * float(vp[49]); \
+        mo7.thread_elements()[0]  += p * float(vp[56]);  mo7.thread_elements()[1]  += p * float(vp[57]); \
+        mo8.thread_elements()[0]  += p * float(vp[64]);  mo8.thread_elements()[1]  += p * float(vp[65]); \
+        mo9.thread_elements()[0]  += p * float(vp[72]);  mo9.thread_elements()[1]  += p * float(vp[73]); \
+        mo10.thread_elements()[0] += p * float(vp[80]);  mo10.thread_elements()[1] += p * float(vp[81]); \
+        mo11.thread_elements()[0] += p * float(vp[88]);  mo11.thread_elements()[1] += p * float(vp[89]); \
+        mo12.thread_elements()[0] += p * float(vp[96]);  mo12.thread_elements()[1] += p * float(vp[97]); \
+        mo13.thread_elements()[0] += p * float(vp[104]); mo13.thread_elements()[1] += p * float(vp[105]); \
+        mo14.thread_elements()[0] += p * float(vp[112]); mo14.thread_elements()[1] += p * float(vp[113]); \
+        mo15.thread_elements()[0] += p * float(vp[120]); mo15.thread_elements()[1] += p * float(vp[121]); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    }
+
+kernel void nc_mqa_attn_bk64_tree_direct(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv [[buffer(1)]],
+    device const half *k_cache [[buffer(2)]],
+    device const half *v_cache [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant uint *tree_masks [[buffer(5)]],
+    uint tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint pos0 = cfg[0], T = cfg[1];
+    uint tok = tgpig;
+    uint tmask = tree_masks[tok];
+    uint sg_q = sg >> 1, sg_d = sg & 1u;
+    uint h0 = sg_q * 8u, d0 = sg_d * 128u;
+    const float sc_log2 = 0.0625f * 1.4426950408889634f;
+    ushort rm = nc_mqa_fm(lane), cn = nc_mqa_fn(lane);
+
+    NC_BK64_DECL_Q_O;
+
+    float m_cur = -1e30f, l_cur = 0.0f;
+    threadgroup float2 s_exch[2 * 2 * 8 * 32];
+    threadgroup float2 *my_s = s_exch + (sg_q * 2u + sg_d) * 256u + lane;
+    threadgroup const float2 *ot_s = s_exch + (sg_q * 2u + (sg_d ^ 1u)) * 256u + lane;
+    uint n_full64 = pos0 & ~63u;
+    uint n_full32 = pos0 & ~31u;
+
+    NC_BK64_BODY(0u, n_full64, n_full32, pos0);
+    NC_BK64_TREE_TAIL(pos0, pos0 + T, pos0, tmask);
+
+    device float *orow = out + ulong(tok) * 4096 + ulong(h0 + rm) * 256 + d0 + cn;
+    float inv_l = 1.0f / l_cur;
+    NC_BK64_STORE_O(orow, inv_l);
+}
+
+kernel void nc_mqa_attn_bk64_tree_sk_part(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv [[buffer(1)]],
+    device const half *k_cache [[buffer(2)]],
+    device const half *v_cache [[buffer(3)]],
+    device float *part_o [[buffer(4)]],
+    device float2 *part_ml [[buffer(5)]],
+    constant uint *tree_masks [[buffer(6)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint pos0 = cfg[0], T = cfg[1], n_splits = cfg[2];
+    uint tok = tgpig.x;
+    uint sp = tgpig.y;
+    uint tmask = tree_masks[tok];
+    uint sg_q = sg >> 1, sg_d = sg & 1u;
+    uint h0 = sg_q * 8u, d0 = sg_d * 128u;
+    uint total_len = pos0 + T;
+    uint n_blk64 = (total_len + 63u) >> 6u;
+    uint ks = ((sp * n_blk64) / n_splits) << 6u;
+    uint ke = min((((sp + 1u) * n_blk64) / n_splits) << 6u, total_len);
+    const float sc_log2 = 0.0625f * 1.4426950408889634f;
+    ushort rm = nc_mqa_fm(lane), cn = nc_mqa_fn(lane);
+
+    if (ks >= ke) {
+        if (sg_d == 0 && cn == 0) {
+            ulong row_id = ulong(tok * 16u + h0 + rm) * n_splits + sp;
+            part_ml[row_id] = float2(-INFINITY, 0.0f);
+        }
+        return;
+    }
+
+    NC_BK64_DECL_Q_O;
+
+    float m_cur = -1e30f, l_cur = 0.0f;
+    threadgroup float2 s_exch[2 * 2 * 8 * 32];
+    threadgroup float2 *my_s = s_exch + (sg_q * 2u + sg_d) * 256u + lane;
+    threadgroup const float2 *ot_s = s_exch + (sg_q * 2u + (sg_d ^ 1u)) * 256u + lane;
+
+    uint pref_end = min(ke, pos0);
+    if (pref_end > ks) {
+        uint n_full64 = ks + ((pref_end - ks) & ~63u);
+        uint n_full32 = ks + ((pref_end - ks) & ~31u);
+        NC_BK64_BODY(ks, n_full64, n_full32, pref_end);
+    }
+    uint suf_beg = max(ks, pos0);
+    if (ke > suf_beg) {
+        NC_BK64_TREE_TAIL(suf_beg, ke, pos0, tmask);
+    }
+
+    ulong row_id = ulong(tok * 16u + h0 + rm) * n_splits + sp;
+    device float *orow = part_o + row_id * 256 + d0 + cn;
+    NC_BK64_STORE_O(orow, 1.0f);
+    if (sg_d == 0 && cn == 0) {
+        part_ml[row_id] = (l_cur > 0.0f) ? float2(m_cur, l_cur) : float2(-INFINITY, 0.0f);
+    }
+}
+
+#undef NC_BK64_TREE_TAIL
 #undef NC_BK64_DECL_Q_O
 #undef NC_BK64_RESCALE_O
 #undef NC_BK64_STORE_O
