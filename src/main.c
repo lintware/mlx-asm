@@ -4,8 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/stat.h>
 #include "gguf.h"
 #include "model.h"
+#include "nemochonk.h"
 #include "qwen4.h"
 #include "tokenizer.h"
 
@@ -187,6 +189,29 @@ int main(int argc, char **argv)
     }
 
     double t_load0 = now_sec();
+#ifdef AI_HAS_METAL
+    {
+        struct stat mst;
+        int is_nc = 0;
+        if (stat(model_path, &mst) == 0 && S_ISDIR(mst.st_mode)) {
+            char pchk[1200];
+            snprintf(pchk, sizeof(pchk), "%s/params.json", model_path);
+            if (stat(pchk, &mst) == 0) is_nc = 1;
+        } else {
+            size_t mpl = strlen(model_path);
+            if (mpl > 11 && strcmp(model_path + mpl - 11, "params.json") == 0) is_nc = 1;
+        }
+        if (is_nc) {
+            uint32_t nc_ctx = max_ctx == 500000 ? 8192 : max_ctx;
+            if (serve) {
+                return mlxasm_serve_nemochonk(model_path, "src/metal/nemochonk.metal",
+                                              host, port, nc_ctx, n_draft) == 0 ? 0 : 1;
+            }
+            return mlxasm_run_nemochonk(model_path, "src/metal/nemochonk.metal",
+                                        prompt, max_new, raw, n_draft, nc_ctx) == 0 ? 0 : 1;
+        }
+    }
+#endif
     gguf_file_t g;
     if (gguf_open(&g, model_path) != 0) return 1;
 

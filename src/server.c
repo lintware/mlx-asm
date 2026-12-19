@@ -21,6 +21,7 @@
 
 #ifdef AI_HAS_METAL
 
+#include "nemochonk.h"
 #include "qwen4.h"
 #include "web_ui.h"
 
@@ -2146,6 +2147,463 @@ int mlxasm_serve_qwen4(const char *shard0_path, const char *spec_shader_path,
     close(sfd);
     pthread_mutex_destroy(&srv.stats_mu);
     q4_engine_destroy(eng);
+    return 0;
+}
+
+typedef struct {
+    const nc_engine_t *eng;
+    int32_t           *ids;
+    size_t             len;
+    size_t             cap;
+} nc_tok_buf_t;
+
+static void nc_tb_append(nc_tok_buf_t *tb, const char *s, size_t n, int allow_special)
+{
+    if (!s || n == 0 || tb->len >= tb->cap) return;
+    tb->len += nc_engine_tokenize(tb->eng, s, n, tb->ids + tb->len, tb->cap - tb->len, allow_special);
+}
+
+static void nc_tb_special(nc_tok_buf_t *tb, const char *tag)
+{
+    nc_tb_append(tb, tag, strlen(tag), 1);
+}
+
+static size_t tokenize_nemochonk_prompt(const nc_engine_t *eng, const chat_req_t *r,
+                                        int32_t *out_ids, size_t max_out)
+{
+    nc_tok_buf_t tb = { eng, out_ids, 0, max_out };
+    nc_tb_special(&tb, "<s>");
+
+    sbuf_t sys;
+    sb_init(&sys, 256);
+    if (r->top_system && r->top_system[0]) {
+        sb_append(&sys, r->top_system);
+    }
+    for (size_t i = 0; i < r->n_msgs; i++) {
+        const char *role = r->msgs[i].role;
+        if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
+            if (r->msgs[i].content && r->msgs[i].content[0]) {
+                if (sys.len > 0) sb_append(&sys, "\n\n");
+                sb_append(&sys, r->msgs[i].content);
+            }
+        }
+    }
+    if (sys.len > 0) {
+        nc_tb_special(&tb, "[SYSTEM_PROMPT]");
+        nc_tb_append(&tb, sys.data, sys.len, 0);
+        nc_tb_special(&tb, "[/SYSTEM_PROMPT]");
+    }
+    sb_free(&sys);
+
+    for (size_t i = 0; i < r->n_msgs; i++) {
+        const chat_msg_t *m = &r->msgs[i];
+        const char *role = m->role;
+        if (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0) {
+            continue;
+        } else if (strcmp(role, "user") == 0) {
+            nc_tb_special(&tb, "[INST]");
+            if (m->content && m->content[0]) {
+                nc_tb_append(&tb, m->content, strlen(m->content), 0);
+            }
+            nc_tb_special(&tb, "[/INST]");
+        } else if (strcmp(role, "assistant") == 0) {
+            if (m->content && m->content[0]) {
+                nc_tb_append(&tb, m->content, strlen(m->content), 0);
+            }
+            nc_tb_special(&tb, "</s>");
+        } else if (strcmp(role, "tool") == 0) {
+            nc_tb_special(&tb, "[TOOL_RESULTS]");
+            if (m->content && m->content[0]) {
+                nc_tb_append(&tb, m->content, strlen(m->content), 0);
+            }
+            nc_tb_special(&tb, "[/TOOL_RESULTS]");
+        }
+    }
+
+    return tb.len;
+}
+
+typedef struct {
+    nc_engine_t    *eng;
+    pthread_mutex_t stats_mu;
+    uint64_t        req_count;
+    uint64_t        total_prompt_toks;
+    uint64_t        total_gen_toks;
+    double          last_prefill_tps;
+    double          last_decode_tps;
+} nc_srv_ctx_t;
+
+typedef struct {
+    int    fd;
+    int    stream;
+    int    sent_role;
+    char   req_id[48];
+    char   model[128];
+    long   created;
+    sbuf_t acc_content;
+    int    write_err;
+} nc_stream_state_t;
+
+static int nc_stream_token_cb(int32_t token_id, const char *piece, size_t piece_len,
+                              int n_gen, double elapsed_sec, void *user_ctx)
+{
+    (void)token_id;
+    (void)elapsed_sec;
+    nc_stream_state_t *st = (nc_stream_state_t *)user_ctx;
+
+    if ((n_gen & 15) == 0 && socket_peer_closed(st->fd)) {
+        st->write_err = 1;
+        return 1;
+    }
+
+    if (piece_len == 0) return 0;
+
+    if (!st->stream) {
+        sb_append_n(&st->acc_content, piece, piece_len);
+        return 0;
+    }
+
+    sbuf_t ev;
+    sb_init(&ev, piece_len + 256);
+    char hdr[256];
+    if (!st->sent_role) {
+        snprintf(hdr, sizeof(hdr),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":",
+            st->req_id, st->created, st->model);
+        st->sent_role = 1;
+    } else {
+        snprintf(hdr, sizeof(hdr),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":",
+            st->req_id, st->created, st->model);
+    }
+    sb_append(&ev, hdr);
+    sb_append_json_str(&ev, piece, piece_len);
+    sb_append(&ev, "},\"finish_reason\":null}]}\n\n");
+    int rc = 0;
+    if (send_all(st->fd, ev.data, ev.len) != 0) {
+        st->write_err = 1;
+        rc = 1;
+    }
+    sb_free(&ev);
+    return rc;
+}
+
+static void nc_handle_generation(nc_srv_ctx_t *srv, int fd, const char *body)
+{
+    chat_req_t req;
+    if (parse_chat_req(body, &req) != 0) {
+        const char *err = "{\"error\":{\"message\":\"Invalid JSON request body\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
+
+    nc_gen_params_t gp = {0};
+    gp.temperature = req.has_temp       ? req.temperature : 0.0f;
+    gp.top_p       = req.has_top_p      ? req.top_p       : 1.0f;
+    gp.max_tokens  = req.has_max_tokens ? req.max_tokens  : 2048;
+    gp.seed        = req.seed;
+
+    uint32_t max_ctx = nc_engine_max_ctx(srv->eng);
+    int32_t *prompt_ids = malloc((size_t)max_ctx * sizeof(int32_t));
+    if (!prompt_ids) {
+        const char *err = "{\"error\":{\"message\":\"Out of memory\"}}";
+        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
+    size_t n_prompt = tokenize_nemochonk_prompt(srv->eng, &req, prompt_ids, max_ctx);
+    if (n_prompt == 0 || n_prompt + 4 >= max_ctx) {
+        free(prompt_ids);
+        const char *err = "{\"error\":{\"message\":\"Prompt exceeds context window or is empty\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
+
+    nc_stream_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.fd = fd;
+    st.stream = req.stream;
+    st.created = (long)time(NULL);
+    snprintf(st.req_id, sizeof(st.req_id), "chatcmpl-%lx",
+             (unsigned long)st.created ^ (unsigned long)(uintptr_t)&st);
+    snprintf(st.model, sizeof(st.model), "%s", "nemochonk-nano");
+    sb_init(&st.acc_content, 2048);
+
+    if (req.stream) {
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(fd, sse_hdr, strlen(sse_hdr));
+    }
+
+    nc_gen_stats_t gs = {0};
+    int rc = nc_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, nc_stream_token_cb, &st, &gs);
+    free(prompt_ids);
+
+    pthread_mutex_lock(&srv->stats_mu);
+    srv->req_count++;
+    srv->total_prompt_toks += gs.prompt_tokens;
+    srv->total_gen_toks    += (uint64_t)gs.gen_tokens;
+    srv->last_prefill_tps   = gs.prefill_tps;
+    srv->last_decode_tps    = gs.decode_tps;
+    pthread_mutex_unlock(&srv->stats_mu);
+
+    const char *fin = (gs.stop_reason == 1) ? "stop" : "length";
+
+    if (rc != 0 && !req.stream) {
+        const char *err = "{\"error\":{\"message\":\"Inference engine error\"}}";
+        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+    } else if (req.stream && !st.write_err) {
+        char tail[640];
+        snprintf(tail, sizeof(tail),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
+            "\"mlx_asm_stats\":{\"prompt_tokens\":%zu,\"gen_tokens\":%d,"
+            "\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}\n\n"
+            "data: [DONE]\n\n",
+            st.req_id, st.created, st.model, fin,
+            gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+            gs.prompt_tokens, gs.gen_tokens,
+            gs.prefill_tps, gs.decode_tps, gs.accept_rate);
+        send_all(fd, tail, strlen(tail));
+    } else if (!req.stream) {
+        sbuf_t resp;
+        sb_init(&resp, st.acc_content.len + 640);
+        char h[256];
+        snprintf(h, sizeof(h),
+            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":",
+            st.req_id, st.created, st.model);
+        sb_append(&resp, h);
+        sb_append_json_str(&resp, st.acc_content.data, st.acc_content.len);
+        char t[448];
+        snprintf(t, sizeof(t),
+            "},\"finish_reason\":\"%s\"}],"
+            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
+            "\"mlx_asm_stats\":{\"prompt_tokens\":%zu,\"gen_tokens\":%d,"
+            "\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}",
+            fin, gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+            gs.prompt_tokens, gs.gen_tokens,
+            gs.prefill_tps, gs.decode_tps, gs.accept_rate);
+        sb_append(&resp, t);
+        send_http_resp(fd, 200, "OK", "application/json", resp.data, resp.len);
+        sb_free(&resp);
+    }
+
+    sb_free(&st.acc_content);
+    chat_req_free(&req);
+}
+
+typedef struct {
+    nc_srv_ctx_t *srv;
+    int           fd;
+} nc_conn_arg_t;
+
+static void *nc_conn_thread(void *arg)
+{
+    nc_conn_arg_t *ca = (nc_conn_arg_t *)arg;
+    nc_srv_ctx_t *srv = ca->srv;
+    int fd = ca->fd;
+    free(ca);
+
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(fd); return NULL; }
+
+    char *hdr_end = NULL;
+    while (!hdr_end) {
+        if (len + 4096 >= cap) {
+            if (cap >= 1024 * 1024) break;
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) break;
+            buf = nb;
+        }
+        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        hdr_end = strstr(buf, "\r\n\r\n");
+    }
+    if (!hdr_end) { free(buf); close(fd); return NULL; }
+
+    size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+    size_t content_len = 0;
+    const char *cl = buf;
+    while (cl < hdr_end) {
+        if (strncasecmp(cl, "Content-Length:", 15) == 0) {
+            content_len = (size_t)strtoull(cl + 15, NULL, 10);
+            break;
+        }
+        const char *nl = strchr(cl, '\n');
+        if (!nl) break;
+        cl = nl + 1;
+    }
+    if (content_len > 16 * 1024 * 1024) {
+        const char *e = "{\"error\":\"Payload too large\"}";
+        send_http_resp(fd, 413, "Payload Too Large", "application/json", e, strlen(e));
+        free(buf); close(fd); return NULL;
+    }
+
+    if (strstr(buf, "100-continue") && strstr(buf, "100-continue") < hdr_end) {
+        const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
+        send_all(fd, c100, strlen(c100));
+    }
+
+    size_t total_need = hdr_len + content_len;
+    if (total_need + 1 > cap) {
+        char *nb = realloc(buf, total_need + 1);
+        if (!nb) { free(buf); close(fd); return NULL; }
+        buf = nb; cap = total_need + 1;
+    }
+    while (len < total_need) {
+        ssize_t n = recv(fd, buf + len, total_need - len, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+
+    char method[16] = {0}, path[256] = {0};
+    sscanf(buf, "%15s %255s", method, path);
+    char *qmark = strchr(path, '?');
+    if (qmark) *qmark = '\0';
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_http_resp(fd, 204, "No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        char out[512];
+        snprintf(out, sizeof(out),
+            "{\"status\":\"ok\",\"engine\":\"mlx-asm\",\"model\":\"nemochonk-nano\","
+            "\"quant\":\"%s\",\"mtp\":%s,\"n_draft\":%d,"
+            "\"max_ctx\":%u,\"device\":\"%s\"}",
+            nc_engine_quant_name(srv->eng),
+            nc_engine_use_mtp(srv->eng) ? "true" : "false",
+            nc_engine_n_draft(srv->eng),
+            nc_engine_max_ctx(srv->eng),
+            nc_engine_device_name(srv->eng));
+        send_http_resp(fd, 200, "OK", "application/json", out, strlen(out));
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+        char out[512];
+        snprintf(out, sizeof(out),
+            "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-nano\",\"object\":\"model\","
+            "\"owned_by\":\"mlx-asm\",\"meta\":{\"n_ctx\":%u,\"quant\":\"%s\",\"mtp_draft\":%d}}]}",
+            nc_engine_max_ctx(srv->eng),
+            nc_engine_quant_name(srv->eng),
+            nc_engine_n_draft(srv->eng));
+        send_http_resp(fd, 200, "OK", "application/json", out, strlen(out));
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
+        char out[512];
+        pthread_mutex_lock(&srv->stats_mu);
+        snprintf(out, sizeof(out),
+            "mlxasm_requests_total %llu\n"
+            "mlxasm_prompt_tokens_total %llu\n"
+            "mlxasm_generated_tokens_total %llu\n"
+            "mlxasm_last_prefill_tps %.2f\n"
+            "mlxasm_last_decode_tps %.2f\n",
+            (unsigned long long)srv->req_count,
+            (unsigned long long)srv->total_prompt_toks,
+            (unsigned long long)srv->total_gen_toks,
+            srv->last_prefill_tps, srv->last_decode_tps);
+        pthread_mutex_unlock(&srv->stats_mu);
+        send_http_resp(fd, 200, "OK", "text/plain; charset=utf-8", out, strlen(out));
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
+        nc_handle_generation(srv, fd, buf + hdr_len);
+    } else {
+        const char *nf = "{\"error\":\"Not Found\"}";
+        send_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
+    }
+
+    free(buf);
+    close(fd);
+    return NULL;
+}
+
+int mlxasm_serve_nemochonk(const char *model_dir, const char *shader_path,
+                           const char *host, int port,
+                           uint32_t max_ctx, int n_draft)
+{
+    signal(SIGPIPE, SIG_IGN);
+    nc_engine_t *eng = nc_engine_create(model_dir, shader_path, max_ctx, n_draft);
+    if (!eng) {
+        fprintf(stderr, "mlx-asm serve: failed to initialize NemoChonk engine\n");
+        return -1;
+    }
+
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) { perror("socket"); nc_engine_destroy(eng); return -1; }
+    int opt = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons((uint16_t)port);
+    if (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else {
+        inet_pton(AF_INET, host, &addr.sin_addr);
+    }
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind");
+        close(sfd); nc_engine_destroy(eng); return -1;
+    }
+    if (listen(sfd, 64) != 0) {
+        perror("listen");
+        close(sfd); nc_engine_destroy(eng); return -1;
+    }
+
+    nc_srv_ctx_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.eng = eng;
+    pthread_mutex_init(&srv.stats_mu, NULL);
+
+    fprintf(stderr,
+            "========================================================================\n"
+            "  mlx-asm NemoChonk-Nano-95B Server READY (Pure C11 + Metal%s)\n"
+            "  OpenAI API           : http://%s:%d/v1/chat/completions\n"
+            "  Models Endpoint      : http://%s:%d/v1/models\n"
+            "  Context Window       : %u tokens\n"
+            "  GPU Device           : %s\n"
+            "========================================================================\n",
+            nc_engine_use_mtp(eng) ? " + MTP3" : "",
+            host ? host : "0.0.0.0", port,
+            host ? host : "0.0.0.0", port,
+            nc_engine_max_ctx(eng), nc_engine_device_name(eng));
+
+    while (1) {
+        int cfd = accept(sfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        nc_conn_arg_t *ca = malloc(sizeof(nc_conn_arg_t));
+        ca->srv = &srv;
+        ca->fd  = cfd;
+        pthread_t th;
+        if (pthread_create(&th, NULL, nc_conn_thread, ca) == 0) {
+            pthread_detach(th);
+        } else {
+            free(ca);
+            close(cfd);
+        }
+    }
+
+    close(sfd);
+    pthread_mutex_destroy(&srv.stats_mu);
+    nc_engine_destroy(eng);
     return 0;
 }
 
