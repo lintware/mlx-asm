@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import http.client
 import json
 import math
@@ -258,6 +259,8 @@ def stream_chat_completion(
     base_url: str,
     payload: Dict[str, Any],
     timeout_sec: float,
+    keep_alive: bool = False,
+    conn_holder: Optional[List[Optional[http.client.HTTPConnection]]] = None,
 ) -> Dict[str, Any]:
     parsed = urllib.parse.urlparse(base_url)
     scheme = parsed.scheme or "http"
@@ -267,7 +270,8 @@ def stream_chat_completion(
     body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
-    conn = conn_cls(host, port, timeout=timeout_sec)
+    reused_conn = keep_alive and conn_holder is not None and len(conn_holder) > 0 and conn_holder[0] is not None
+    conn = conn_holder[0] if reused_conn and conn_holder is not None else conn_cls(host, port, timeout=timeout_sec)
 
     t_req_start = time.perf_counter()
     t_first_token: Optional[float] = None
@@ -286,29 +290,50 @@ def stream_chat_completion(
     usage: Dict[str, Any] = {}
     mlx_stats: Dict[str, Any] = {}
     http_status = 0
+    should_close = not keep_alive
 
     try:
-        conn.connect()
-        if conn.sock is not None:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Connection": "keep-alive" if keep_alive else "close",
+        }
+        try:
+            if conn.sock is None:
+                conn.connect()
+                if conn.sock is not None:
+                    try:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+            conn.request("POST", endpoint, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+        except (http.client.HTTPException, OSError):
+            if not reused_conn:
+                raise
             try:
-                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
+                conn.close()
+            except Exception:
                 pass
-        conn.request(
-            "POST",
-            endpoint,
-            body=body_bytes,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "text/event-stream",
-                "Connection": "close",
-            },
-        )
-        resp = conn.getresponse()
+            conn = conn_cls(host, port, timeout=timeout_sec)
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            t_req_start = time.perf_counter()
+            conn.request("POST", endpoint, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+
+        conn_hdr = (resp.getheader("Connection") or "").lower()
+        if "close" in conn_hdr or resp.will_close:
+            should_close = True
         http_status = resp.status
         if http_status != 200:
             err_body = resp.read().decode("utf-8", errors="replace")
             t_done = time.perf_counter()
+            should_close = True
             return {
                 "http_status": http_status,
                 "error": f"HTTP {http_status}: {err_body[:400]}",
@@ -345,6 +370,11 @@ def stream_chat_completion(
             data_str = line[5:].strip()
             if data_str == "[DONE]":
                 sse_done = True
+                if keep_alive and not should_close:
+                    try:
+                        resp.read()
+                    except Exception:
+                        should_close = True
                 break
             try:
                 evt = json.loads(data_str)
@@ -408,7 +438,15 @@ def stream_chat_completion(
                     if fn.get("arguments"):
                         slot["function"]["arguments"] += str(fn["arguments"])
     finally:
-        conn.close()
+        if should_close or not keep_alive or conn_holder is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if conn_holder is not None:
+                conn_holder[0] = None
+        else:
+            conn_holder[0] = conn
 
     t_done = time.perf_counter()
     ordered_tcs = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx.keys())]
@@ -570,7 +608,103 @@ def validate_code_output(content: str, reasoning: str, gen_tokens: int, markers:
     return len(errors) == 0, errors
 
 
-def flush_server_cache(base_url: str, timeout_sec: float) -> None:
+def canonical_tool_calls_signature(tool_calls: List[Dict[str, Any]]) -> str:
+    norm: List[Dict[str, Any]] = []
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name", ""))
+        args_raw = fn.get("arguments", "")
+        parsed_args: Any = args_raw
+        if isinstance(args_raw, str):
+            try:
+                parsed_args = json.loads(args_raw)
+            except json.JSONDecodeError:
+                parsed_args = args_raw
+        norm.append({"name": name, "arguments": parsed_args})
+    return json.dumps(norm, sort_keys=True, separators=(",", ":"))
+
+
+def compute_output_digest(reasoning: str, content: str, tool_calls: List[Dict[str, Any]]) -> str:
+    payload = json.dumps(
+        {
+            "reasoning": reasoning,
+            "content": content,
+            "tools": canonical_tool_calls_signature(tool_calls),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def longest_common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
+def compare_parity_trials(ref_turns: List[Dict[str, Any]], cand_turns: List[Dict[str, Any]]) -> Dict[str, Any]:
+    ref_map = {(t["tier"], t["turn_kind"]): t for t in ref_turns}
+    per_turn: List[Dict[str, Any]] = []
+    exact_count = 0
+    tool_sem_exact = 0
+    tool_total = 0
+    min_lcp_ratio = 1.0
+
+    for ct in cand_turns:
+        key = (ct["tier"], ct["turn_kind"])
+        rt = ref_map.get(key)
+        if rt is None:
+            continue
+        exact = (ct.get("output_sha256") == rt.get("output_sha256")) and bool(ct.get("output_sha256"))
+        if exact:
+            exact_count += 1
+        ref_txt = str(rt.get("full_reasoning", "")) + "\n" + str(rt.get("full_content", ""))
+        cand_txt = str(ct.get("full_reasoning", "")) + "\n" + str(ct.get("full_content", ""))
+        max_len = max(len(ref_txt), len(cand_txt), 1)
+        lcp = longest_common_prefix_len(ref_txt, cand_txt)
+        lcp_ratio = 1.0 if exact else (lcp / float(max_len))
+        if lcp_ratio < min_lcp_ratio:
+            min_lcp_ratio = lcp_ratio
+
+        tc_sem_ok = True
+        if ct["turn_kind"] == "tool":
+            tool_total += 1
+            tc_sem_ok = ct.get("tool_calls_canonical") == rt.get("tool_calls_canonical")
+            if tc_sem_ok:
+                tool_sem_exact += 1
+
+        per_turn.append({
+            "tier": ct["tier"],
+            "turn_kind": ct["turn_kind"],
+            "exact_match": exact,
+            "lcp_char_ratio": round(lcp_ratio, 4),
+            "tool_semantic_match": tc_sem_ok,
+            "ref_gen_tokens": rt.get("gen_tokens", 0),
+            "cand_gen_tokens": ct.get("gen_tokens", 0),
+        })
+
+    compared = len(per_turn)
+    return {
+        "compared_turns": compared,
+        "exact_match_turns": exact_count,
+        "exact_match_pct": round(100.0 * exact_count / max(1, compared), 1),
+        "tool_semantic_exact_turns": tool_sem_exact,
+        "tool_turns_compared": tool_total,
+        "min_lcp_char_ratio": round(min_lcp_ratio, 4) if compared > 0 else 0.0,
+        "all_exact": (compared > 0 and exact_count == compared),
+        "per_turn": per_turn,
+    }
+
+
+def flush_server_cache(
+    base_url: str,
+    timeout_sec: float,
+    keep_alive: bool = False,
+    conn_holder: Optional[List[Optional[http.client.HTTPConnection]]] = None,
+) -> None:
     payload = {
         "model": "nemochonk-nano",
         "messages": [{"role": "user", "content": "Reply with OK."}],
@@ -579,7 +713,7 @@ def flush_server_cache(base_url: str, timeout_sec: float) -> None:
         "seed": 1,
         "stream": True,
     }
-    stream_chat_completion(base_url, payload, timeout_sec)
+    stream_chat_completion(base_url, payload, timeout_sec, keep_alive=keep_alive, conn_holder=conn_holder)
 
 
 def summarize_turn(
@@ -593,6 +727,7 @@ def summarize_turn(
     code_markers: List[str],
     min_expected_cache_pct: float,
     prev_prompt_tokens: int = 0,
+    save_outputs: bool = False,
 ) -> Tuple[Dict[str, Any], List[Tuple[str, Dict[str, Any], str]]]:
     usage = stream_res.get("usage") or {}
     stats = stream_res.get("mlx_asm_stats") or {}
@@ -688,6 +823,8 @@ def summarize_turn(
         "tool_calls_count": len(tool_calls),
         "tool_call_names": [str((tc.get("function") or {}).get("name", "")) for tc in tool_calls],
         "tool_calls_raw": tool_calls,
+        "tool_calls_canonical": canonical_tool_calls_signature(tool_calls),
+        "output_sha256": compute_output_digest(reasoning, content, tool_calls),
         "reasoning_preview": reasoning[:240],
         "content_preview": content[:240],
         "finish_reason": stream_res.get("finish_reason"),
@@ -726,6 +863,9 @@ def summarize_turn(
         "error": stream_res.get("error"),
         "passed": turn_passed,
     }
+    if save_outputs:
+        record["full_reasoning"] = reasoning
+        record["full_content"] = content
     return record, parsed_calls
 
 
@@ -740,13 +880,16 @@ def run_single_trial(
     do_flush: bool,
     trial_idx: int,
     verbose: bool,
+    keep_alive: bool = False,
+    save_outputs: bool = False,
 ) -> Dict[str, Any]:
     health_info = fetch_server_health(base_url)
     max_ctx = int((health_info.get("health") or {}).get("max_ctx", 65536))
     metrics_before = fetch_server_metrics(base_url)
+    conn_holder: List[Optional[http.client.HTTPConnection]] = [None]
 
     if do_flush:
-        flush_server_cache(base_url, timeout_sec)
+        flush_server_cache(base_url, timeout_sec, keep_alive=keep_alive, conn_holder=conn_holder)
 
     metrics_after_flush = fetch_server_metrics(base_url)
 
@@ -807,7 +950,9 @@ def run_single_trial(
                 file=sys.stderr,
                 flush=True,
             )
-        t_res = stream_chat_completion(base_url, tool_payload, timeout_sec)
+        t_res = stream_chat_completion(
+            base_url, tool_payload, timeout_sec, keep_alive=keep_alive, conn_holder=conn_holder
+        )
         t_rec, parsed_calls = summarize_turn(
             tier=tier_key,
             turn_kind="tool",
@@ -819,6 +964,7 @@ def run_single_trial(
             code_markers=spec["code_markers"],
             min_expected_cache_pct=35.0 if tier_idx > 0 else 0.0,
             prev_prompt_tokens=prev_prompt_tokens,
+            save_outputs=save_outputs,
         )
         turn_records.append(t_rec)
 
@@ -894,7 +1040,9 @@ def run_single_trial(
                 file=sys.stderr,
                 flush=True,
             )
-        d_res = stream_chat_completion(base_url, decode_payload, timeout_sec)
+        d_res = stream_chat_completion(
+            base_url, decode_payload, timeout_sec, keep_alive=keep_alive, conn_holder=conn_holder
+        )
         d_rec, _ = summarize_turn(
             tier=tier_key,
             turn_kind="decode",
@@ -906,6 +1054,7 @@ def run_single_trial(
             code_markers=spec["code_markers"],
             min_expected_cache_pct=85.0,
             prev_prompt_tokens=prev_prompt_tokens,
+            save_outputs=save_outputs,
         )
         turn_records.append(d_rec)
 
@@ -934,6 +1083,13 @@ def run_single_trial(
         if d_res.get("tool_calls"):
             d_asst_msg["tool_calls"] = d_res["tool_calls"]
         messages.append(d_asst_msg)
+
+    if conn_holder[0] is not None:
+        try:
+            conn_holder[0].close()
+        except Exception:
+            pass
+        conn_holder[0] = None
 
     metrics_after = fetch_server_metrics(base_url)
     metrics_delta: Dict[str, float] = {}
@@ -1088,6 +1244,9 @@ def aggregate_trials(
     tier_medians_cli = [v["client_decode_tps_median"] for v in per_tier.values() if v["client_decode_tps_median"] > 0]
     floor_srv = min(tier_medians_srv) if tier_medians_srv else 0.0
     floor_cli = min(tier_medians_cli) if tier_medians_cli else 0.0
+    long_tiers = [v for k, v in per_tier.items() if k in ("16k", "32k", "48k")]
+    long_floor_srv = min((v["server_decode_tps_median"] for v in long_tiers), default=floor_srv)
+    long_floor_cli = min((v["client_decode_tps_median"] for v in long_tiers if v["client_decode_tps_median"] > 0), default=floor_cli)
 
     tool_valid_total = sum(1 for t in all_tool_turns if t["tool_call_valid"])
     tool_total = len(all_tool_turns)
@@ -1120,6 +1279,8 @@ def aggregate_trials(
         "per_tier": per_tier,
         "steady_decode_floor_server_tps": round(floor_srv, 2),
         "steady_decode_floor_client_tps": round(floor_cli, 2),
+        "steady_decode_floor_16k_48k_server_tps": round(long_floor_srv, 2),
+        "steady_decode_floor_16k_48k_client_tps": round(long_floor_cli, 2),
         "warm_cache_hit_overall_median_pct": round(
             safe_median([t["cache_hit_pct"] for t in all_decode_turns]), 2
         ),
@@ -1159,7 +1320,7 @@ def format_markdown_report(result: Dict[str, Any]) -> str:
         f"- Trials: {agg['trials_count']} | Temp: {result['config']['temperature']} | Seed: {result['config']['seed']} | Target Steady-State Floor: {agg['target_steady_tps']:.1f} tok/s",
         f"- GPU Contention Detected: {agg['gpu_contention_detected']} | Work Verified: {agg['work_verified']}",
         f"- Gate Verdict: **{agg['gate_verdict']}**",
-        f"- Steady-State Decode Floor (8K to 48K): **{agg['steady_decode_floor_server_tps']:.2f} tok/s** server / **{agg['steady_decode_floor_client_tps']:.2f} tok/s** client",
+        f"- Steady-State Decode Floor (all tiers): **{agg['steady_decode_floor_server_tps']:.2f} tok/s** server / **{agg['steady_decode_floor_client_tps']:.2f} tok/s** client (16K-48K floor: **{agg['steady_decode_floor_16k_48k_server_tps']:.2f}** srv / **{agg['steady_decode_floor_16k_48k_client_tps']:.2f}** cli)",
         f"- Warm E2E Median: {agg['warm_e2e_tps_median']:.2f} tok/s | Full Session E2E Median: {agg['session_e2e_tps_median']:.2f} tok/s",
         f"- Warm Cache Hit Median: {agg['warm_cache_hit_overall_median_pct']:.2f}% (assistant-turn post-decode cached: {agg['assistant_turn_cached_turns']}/{agg['assistant_turn_cached_total']})",
         f"- Tool-Call Validity: {agg['tool_valid_total']}/{agg['tool_total']} ({agg['tool_validity_pct']:.1f}%) | Code Valid: {agg['code_valid_total']}/{agg['code_total']} | Tag Leaks: {agg['tag_leaks_total']}",
@@ -1208,6 +1369,15 @@ def format_markdown_report(result: Dict[str, Any]) -> str:
         if failures:
             lines.extend(["", "## Validation Diagnostics", ""] + failures)
 
+    if result.get("parity_report"):
+        pr = result["parity_report"]
+        lines.extend([
+            "",
+            "## Lossless Output Parity vs Baseline",
+            "",
+            f"- Exact SHA-256 Match: **{pr['exact_match_turns']}/{pr['compared_turns']} ({pr['exact_match_pct']:.1f}%)** | Tool Semantic Exact: {pr['tool_semantic_exact_turns']}/{pr['tool_turns_compared']} | Min LCP Ratio: {pr['min_lcp_char_ratio']:.4f}",
+        ])
+
     if ms.get("uptime"):
         lines.extend(["", f"Host uptime: `{ms['uptime']}`"])
     return "\n".join(lines) + "\n"
@@ -1246,11 +1416,18 @@ def format_compare_report(res_a: Dict[str, Any], res_b: Dict[str, Any], label_a:
         verdict = "slower"
     else:
         verdict = "no measurable difference"
+    parity_ab = None
+    if res_a.get("trials") and res_b.get("trials"):
+        parity_ab = compare_parity_trials(res_a["trials"][0]["turns"], res_b["trials"][0]["turns"])
     lines.extend([
         "",
         f"Verdict ({label_b} vs {label_a}): **{verdict}**",
-        f"Steady-state floor: {agg_a['steady_decode_floor_server_tps']:.2f} -> {agg_b['steady_decode_floor_server_tps']:.2f} tok/s",
+        f"Steady-state floor: {agg_a['steady_decode_floor_server_tps']:.2f} -> {agg_b['steady_decode_floor_server_tps']:.2f} tok/s (16K-48K: {agg_a['steady_decode_floor_16k_48k_server_tps']:.2f} -> {agg_b['steady_decode_floor_16k_48k_server_tps']:.2f} tok/s)",
     ])
+    if parity_ab is not None:
+        lines.append(
+            f"A/B Lossless Output Parity: {parity_ab['exact_match_turns']}/{parity_ab['compared_turns']} exact ({parity_ab['exact_match_pct']:.1f}%), tool semantic exact {parity_ab['tool_semantic_exact_turns']}/{parity_ab['tool_turns_compared']}, min LCP ratio {parity_ab['min_lcp_char_ratio']:.4f}"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -1271,6 +1448,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--target-tps", type=float, default=100.0, help="Steady-state decode tok/s pass floor")
     parser.add_argument("--timeout", type=float, default=600.0, help="Per-request HTTP timeout seconds")
     parser.add_argument("--no-flush", action="store_true", help="Do not flush server prefix cache before each trial")
+    parser.add_argument("--keep-alive", action="store_true", help="Reuse HTTP/1.1 persistent connection with chunked SSE across turns")
+    parser.add_argument("--save-outputs", action="store_true", help="Store full reasoning and content text in JSON output for parity checks")
+    parser.add_argument("--parity-baseline-json", default=None, help="Compare trial-1 outputs against a saved baseline JSON for lossless parity")
+    parser.add_argument("--require-exact-parity", action="store_true", help="Fail gate unless 100 percent exact output parity matches baseline")
     parser.add_argument("--lock-dir", default="/tmp/hc_95b.lock", help="Host serialization lockdir (empty string disables)")
     parser.add_argument("--require-quiet", action="store_true", help="Abort if other busy mlx-asm processes are detected")
     parser.add_argument("--allow-external-clients", action="store_true", help="Allow running even when non-localhost clients are connected to target port")
@@ -1321,6 +1502,7 @@ def main(argv: List[str]) -> int:
         trials_b: List[Dict[str, Any]] = []
         ms_b = collect_machine_state(args.compare_url) if args.compare_url else None
 
+        save_outputs_flag = bool(args.save_outputs or args.parity_baseline_json or args.compare_url)
         for t_idx in range(1, args.trials + 1):
             tr_a = run_single_trial(
                 base_url=args.url,
@@ -1333,6 +1515,8 @@ def main(argv: List[str]) -> int:
                 do_flush=not args.no_flush,
                 trial_idx=t_idx,
                 verbose=not args.quiet,
+                keep_alive=args.keep_alive,
+                save_outputs=save_outputs_flag,
             )
             trials_a.append(tr_a)
             if args.compare_url:
@@ -1347,6 +1531,8 @@ def main(argv: List[str]) -> int:
                     do_flush=not args.no_flush,
                     trial_idx=t_idx,
                     verbose=not args.quiet,
+                    keep_alive=args.keep_alive,
+                    save_outputs=save_outputs_flag,
                 )
                 trials_b.append(tr_b)
 
@@ -1355,6 +1541,16 @@ def main(argv: List[str]) -> int:
         if ms_b is not None:
             ms_b["gpu_contention_detected"] = False
     agg_a = aggregate_trials(trials_a, contexts, args.target_tps, ms_a)
+    parity_report = None
+    if args.parity_baseline_json and trials_a:
+        base_doc = json.loads(open(args.parity_baseline_json, "r", encoding="utf-8").read())
+        base_trials = base_doc.get("trials") or (base_doc.get("a") or {}).get("trials") or []
+        if base_trials:
+            parity_report = compare_parity_trials(base_trials[0]["turns"], trials_a[0]["turns"])
+            if args.require_exact_parity and not parity_report["all_exact"]:
+                agg_a["correctness_ok"] = False
+                agg_a["gate_verdict"] = "FAIL_PARITY_MISMATCH"
+
     res_a = {
         "schema_version": 1,
         "label": args.label_a,
@@ -1368,10 +1564,12 @@ def main(argv: List[str]) -> int:
             "temperature": args.temperature,
             "seed": args.seed,
             "target_tps": args.target_tps,
+            "keep_alive": args.keep_alive,
         },
         "machine_state": ms_a,
         "trials": trials_a,
         "aggregate": agg_a,
+        "parity_report": parity_report,
     }
 
     if args.compare_url and ms_b is not None:

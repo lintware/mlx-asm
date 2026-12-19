@@ -325,6 +325,7 @@ def test_end_to_end_mock() -> None:
                     "--target-tps", "100.0",
                     "--lock-dir", lock_dir,
                     "--ignore-contention",
+                    "--save-outputs",
                     "--output-json", out_json,
                     "--output-md", out_md,
                     "--quiet",
@@ -342,6 +343,71 @@ def test_end_to_end_mock() -> None:
             assert agg["tag_leaks_total"] == 0
             assert agg["work_verified"] is True
             assert agg["warm_cache_hit_overall_median_pct"] > 90.0
+            assert agg["steady_decode_floor_16k_48k_server_tps"] == 132.4
+
+            par_json = os.path.join(tmpd, "parity.json")
+            proc_par = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(BENCH_DIR, "dsh_agentic_bench.py"),
+                    "--url", f"http://127.0.0.1:{port_clean}",
+                    "--contexts", "8k,16k,32k,48k",
+                    "--trials", "1",
+                    "--target-tps", "100.0",
+                    "--lock-dir", "",
+                    "--ignore-contention",
+                    "--keep-alive",
+                    "--parity-baseline-json", out_json,
+                    "--require-exact-parity",
+                    "--fail-on-gate",
+                    "--output-json", par_json,
+                    "--quiet",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            assert proc_par.returncode == 0, proc_par.stderr.decode()
+            par_data = json.loads(open(par_json, "r", encoding="utf-8").read())
+            assert par_data["parity_report"]["all_exact"] is True
+            assert par_data["parity_report"]["exact_match_turns"] == 8
+
+            st_drift = MockServerState(corrupt_tool=False, decode_tps=215.0)
+            srv_drift = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(st_drift))
+            port_drift = srv_drift.server_address[1]
+            threading.Thread(target=srv_drift.serve_forever, daemon=True).start()
+            try:
+                fake_base = json.loads(open(out_json, "r", encoding="utf-8").read())
+                fake_base["trials"][0]["turns"][1]["output_sha256"] = "0" * 64
+                fake_base["trials"][0]["turns"][1]["full_content"] = "drifted"
+                fake_base_path = os.path.join(tmpd, "fake_base.json")
+                open(fake_base_path, "w", encoding="utf-8").write(json.dumps(fake_base))
+                drift_json = os.path.join(tmpd, "drift.json")
+                proc_drift = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(BENCH_DIR, "dsh_agentic_bench.py"),
+                        "--url", f"http://127.0.0.1:{port_drift}",
+                        "--contexts", "8k",
+                        "--trials", "1",
+                        "--target-tps", "200.0",
+                        "--lock-dir", "",
+                        "--ignore-contention",
+                        "--parity-baseline-json", fake_base_path,
+                        "--require-exact-parity",
+                        "--fail-on-gate",
+                        "--output-json", drift_json,
+                        "--quiet",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                assert proc_drift.returncode == 1
+                drift_data = json.loads(open(drift_json, "r", encoding="utf-8").read())
+                assert drift_data["aggregate"]["gate_verdict"] == "FAIL_PARITY_MISMATCH"
+            finally:
+                srv_drift.shutdown()
 
             bad_json = os.path.join(tmpd, "bad.json")
             proc_bad = subprocess.run(
