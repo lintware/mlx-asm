@@ -95,7 +95,7 @@ MLXASM_ISA=i8mm   ./build/bench_0_8b              # ARM64 I8MM smmla + DotProd
 ## Verified benchmarks
 
 <p align="center">
-  <img src="docs/assets/benchmarks.svg" alt="NemoChonk-Nano-95B-A7B decode throughput versus FireLang v0.3.90 across six cases, plus kernel hillclimb gains on Linux x86-64 and Apple M3 Ultra" width="100%"/>
+  <img src="docs/assets/benchmarks-v2.svg" alt="NemoChonk-Nano-95B-A7B decode throughput versus FireLang v0.3.90 across six cases, plus kernel hillclimb gains on Linux x86-64 and Apple M3 Ultra" width="100%"/>
 </p>
 
 Test hardware: **Apple Mac Studio M3 Ultra** (28-core ARM64 with I8MM, 60-core Metal 3 GPU, 96 GB unified memory) and **Intel Core i5-10210U** (4c/8t, AVX2/FMA/F16C, Linux). Full iteration logs, variance ranges, and reverted experiments live in [BENCHMARK_LOG.md](BENCHMARK_LOG.md).
@@ -165,7 +165,7 @@ Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to 
 ## Architecture
 
 <p align="center">
-  <img src="docs/assets/architecture.svg" alt="mlx-asm execution architecture: zero-copy GGUF loader and C11 frontend, runtime ISA dispatch with a 64-thread pool, and five kernel tiers" width="100%"/>
+  <img src="docs/assets/architecture-v2.svg" alt="mlx-asm execution architecture: zero-copy GGUF loader and C11 frontend, runtime ISA dispatch with a 64-thread pool, and five kernel tiers" width="100%"/>
 </p>
 
 ### Key systems techniques
