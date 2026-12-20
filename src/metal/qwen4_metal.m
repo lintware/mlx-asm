@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include "../gguf.h"
 #include "../kernels.h"
+#include "../ngram_sam.h"
 #include "../qwen4.h"
 #include "../tokenizer.h"
 
@@ -4499,41 +4500,24 @@ static int q4_engine_build_gen_block(
         return n_nodes;
     };
 
-    /* Tighten Suffix Lookahead to >=5-gram (or >=4-gram with >=6 avail in greedy) -> 0 false triggers! */
-    uint32_t (^suffix_lookahead)(int32_t, uint32_t, uint32_t, uint32_t, int32_t *, float *) =
-        ^uint32_t(int32_t anchor, uint32_t cur_pos, uint32_t max_d, uint32_t min_mlen, int32_t *out_d, float *out_c) {
-        if (cur_pos < 6 || max_d < 4) return 0;
-        uint32_t win = (cur_pos > 8192) ? (cur_pos - 8192) : 0;
-        int32_t h1 = hist[cur_pos - 1];
-        int32_t h2 = hist[cur_pos - 2];
-        int32_t h3 = hist[cur_pos - 3];
-        uint32_t best_match = 0;
-        uint32_t best_pos = 0;
-        for (uint32_t i = cur_pos - 1; i >= win + 4; --i) {
-            if (hist[i] == anchor && hist[i - 1] == h1 && hist[i - 2] == h2 && hist[i - 3] == h3) {
-                uint32_t mlen = 4;
-                while (mlen < 16 && i >= win + mlen && cur_pos >= mlen &&
-                       hist[i - mlen] == hist[cur_pos - mlen]) {
-                    mlen++;
-                }
-                uint32_t avail = cur_pos - 1 - i;
-                int ok = (mlen >= 5 && avail >= 4) || (min_mlen <= 4 && mlen == 4 && avail >= 6);
-                if (ok && mlen > best_match) {
-                    best_match = mlen;
-                    best_pos = i;
-                    if (mlen >= 7) break;
-                }
-            }
-            if (i == win + 4) break;
-        }
-        if (best_match < min_mlen) return 0;
-        uint32_t n_out = cur_pos - 1 - best_pos;
-        if (n_out > max_d) n_out = max_d;
-        for (uint32_t k = 0; k < n_out; k++) {
-            out_d[k] = hist[best_pos + 1 + k];
-            out_c[k] = 0.995f;
-        }
-        return n_out;
+    nc_sam_t *sam = (nc_sam_t *)calloc(1, sizeof(nc_sam_t));
+    if (sam && nc_sam_init(sam, 4096) != 0) {
+        free(sam);
+        sam = NULL;
+    }
+
+    uint32_t (^sam_try_draft)(uint32_t, int, int32_t *, float *, int32_t *) =
+        ^uint32_t(uint32_t max_d, int min_mlen, int32_t *out_d, float *out_c, int32_t *out_mlen) {
+        if (out_mlen) *out_mlen = 0;
+        if (!sam || max_d < 3u) return 0u;
+        nc_sam_match_t sm = nc_sam_draft_direct(sam, min_mlen, (int)max_d, out_d);
+        if (sm.n_draft < 3) return 0u;
+        if (!(sm.match_len >= 4 || (sm.match_len >= 3 && sm.consistent))) return 0u;
+        uint32_t nd = (uint32_t)sm.n_draft;
+        if (sm.match_len < 6 && nd > 7u) nd = 7u;
+        if (out_mlen) *out_mlen = sm.match_len;
+        for (uint32_t k = 0; k < nd; k++) out_c[k] = 0.995f;
+        return nd;
     };
 
     /* Lossless E-cut (hardcoded M3 Ultra prior or Online GPU-Timestamp EMA via MLXASM_EMA_ECUT=1!)
@@ -4736,6 +4720,10 @@ static int q4_engine_build_gen_block(
         free(seen_buf);
         free(seen_list);
         free(ema_v_ms);
+        if (sam) {
+            nc_sam_free(sam);
+            free(sam);
+        }
         if (pf_layers) {
             q4_layer_t zero_l;
             memset((void *)&zero_l, 0, sizeof(zero_l));
@@ -5492,14 +5480,19 @@ static int q4_engine_build_gen_block(
     id<MTLCommandBuffer> prev_cbv = nil, prev_cbd = nil;
     v_sent_next = 0;
 
-    /* Initial draft from first_tok */
+    const int use_sam = (!use_tree && n_draft > 0 && sam != NULL &&
+                         (getenv("MLXASM_SAM") == NULL || atoi(getenv("MLXASM_SAM")) != 0));
+    if (use_sam && stop_reason == 0 && n_gen > 0) {
+        nc_sam_sync_prompt(sam, prompt_ids, n_prompt);
+        nc_sam_append(sam, first_tok);
+    }
+
     if (stop_reason == 0 && n_gen > 0 && n_gen < max_new && n_draft > 0) {
         uint32_t rem0 = (uint32_t)(max_new - n_gen);
-        uint32_t max_d0 = (rem0 > 1) ? ((n_draft < rem0 - 1) ? n_draft : (rem0 - 1)) : 0;
-        int disable_suf0 = use_tree || (getenv("MLXASM_SUFFIX") == NULL || atoi(getenv("MLXASM_SUFFIX")) == 0);
-        avail_draft = (disable_suf0 || (do_sample && !use_sample_suffix))
+        uint32_t max_sam_d0 = (rem0 > 1) ? ((15u < rem0 - 1) ? 15u : (rem0 - 1)) : 0u;
+        avail_draft = (!use_sam || (do_sample && !use_sample_suffix))
             ? 0u
-            : suffix_lookahead(first_tok, pos, max_d0, do_sample ? 5u : 4u, draft, draft_conf);
+            : sam_try_draft(max_sam_d0, do_sample ? 5 : 3, draft, draft_conf, NULL);
         if (avail_draft > 0) {
             draft_from_suffix = 1;
             for (uint32_t k = 0; k < avail_draft; k++) {
@@ -5567,8 +5560,8 @@ static int q4_engine_build_gen_block(
     int    skip_rem     = 0;
     int    skip_win     = 3;
     int    round_ran_df = (!draft_from_suffix && n_draft > 0) ? 1 : 0;
-    const int disable_suffix = use_tree || (getenv("MLXASM_SUFFIX") == NULL || atoi(getenv("MLXASM_SUFFIX")) == 0);
-    const int use_single_sync = (!use_tree && (!do_sample || verify_gpu_topk > 0) && n_draft > 0 && disable_suffix && !b_layer_dump &&
+    const int disable_suffix = !use_sam;
+    const int use_single_sync = (!use_tree && (!do_sample || verify_gpu_topk > 0) && n_draft > 0 && !b_layer_dump &&
                                  getenv("MLXASM_PROFILE") == NULL && getenv("MLXASM_NO_SINGLE_SYNC") == NULL);
     int    suf_cooldown = 0;
 
@@ -5713,6 +5706,17 @@ static int q4_engine_build_gen_block(
                     ss_b1_nd = b1_nd_n; ss_max_acc = next_nt_ss;
                     cb_ss_pre[ka] = encode_verify_nt(pos + ka, next_nt_ss, ssm_cur ^ 1, 1, 2);
                     ss_b1_nd = 0; v_sent_next = 0;
+                }
+            }
+            if (!use_dcut && use_sam && nt != next_nt_ss && nt <= 16u) {
+                ss_pre_nt_alt = nt;
+                for (uint32_t ka = 1; ka <= nt; ka++) {
+                    if (pos + ka + nt + 16 < max_ctx && (int)(n_gen + ka + nt + 2) < max_new) {
+                        v_sent_next = use_spin ? (v_seq + 1) : 0;
+                        ss_b1_nd = b1_nd_n; ss_max_acc = nt;
+                        cb_ss_pre_alt[ka] = encode_verify_nt(pos + ka, nt, ssm_cur ^ 1, 1, 2);
+                        ss_b1_nd = 0; v_sent_next = 0;
+                    }
                 }
             }
             if (use_dcut) {
@@ -7283,6 +7287,10 @@ static int q4_engine_build_gen_block(
         }
         live_len = (size_t)pos + n_acc;
         cur_last = next_last;
+        if (use_sam) {
+            if (n_acc > 1) nc_sam_append_batch(sam, vtoks + 1, (size_t)(n_acc - 1));
+            if (stop_reason == 0 && n_gen < max_new) nc_sam_append(sam, cur_last);
+        }
 
         /* Update suffix cooldown and adaptive DFlash2 skip controller */
         if (draft_from_suffix) {
@@ -7384,50 +7392,56 @@ static int q4_engine_build_gen_block(
                                              tree_qids, tree_qprobs, tree_chosen_p, tree_nq);
                 avail_draft = tree_nt - 1u;
             } else if (ran_ss) {
-                /* Single-Sync: GPU ALREADY accepted, committed GDN/Conv, AND ran DFlash2 inside cbv!
-                   Defer token decode/emit until AFTER next cbv commits so host gap is minimized. */
                 for (uint32_t ei = 0; ei < n_emit; ei++) {
                     ss_pend_toks[ei] = emit_toks[ei];
                     ss_pend_ngens[ei] = emit_ngens[ei];
                 }
                 ss_pend_n = n_emit;
                 n_emit = 0;
-                draft_from_suffix = 0;
-                round_ran_df = 1;
                 last_d_ms = 0.0;
                 uint32_t b1_nd = (n_draft <= 7) ? n_draft : 7;
-                selector_walk(cur_last, b1_nd, &gparams, &rng, draft, draft_conf, draft_qids, draft_qprobs, draft_chosen_p);
-                avail_draft = b1_nd;
-                /* Zero-cost 100%-Lossless Single-Sync Suffix Tail Extension (Greedy AND Exact Leviathan Sampling!):
-                   If DFlash2's tail 4-gram matches prior history with high confidence, extend up to 15 draft tokens! */
-                if (use_ss_suf_ext && b1_nd >= 4 && pos >= 8 && pos + 16 < max_ctx && draft_conf[b1_nd - 1] >= 0.72f) {
-                    uint32_t max_ext = 15u - b1_nd;
-                    int32_t t0 = draft[b1_nd - 4], t1 = draft[b1_nd - 3], t2 = draft[b1_nd - 2], t3 = draft[b1_nd - 1];
-                    int64_t best_p = -1;
-                    uint32_t scan_lo = (pos > 16384u) ? (pos - 16384u) : 3u;
-                    for (int64_t p = (int64_t)pos - 2; p >= (int64_t)scan_lo; p--) {
-                        if (hist[p] == t3 && hist[p - 1] == t2 && hist[p - 2] == t1 && hist[p - 3] == t0) {
-                            best_p = p;
-                            break;
+                uint32_t rem_nxt = (uint32_t)(max_new - n_gen);
+                uint32_t max_sam = (rem_nxt > 1) ? ((15u < rem_nxt - 1) ? 15u : (rem_nxt - 1)) : 0u;
+                int32_t sam_mlen = 0;
+                uint32_t sam_n = (use_sam && suf_cooldown == 0 && !(do_sample && !use_sample_suffix) && max_sam >= 10u)
+                    ? sam_try_draft(max_sam, do_sample ? 6 : 6, draft, draft_conf, &sam_mlen)
+                    : 0u;
+                if (sam_n >= 10u && sam_mlen >= 6) {
+                    draft_from_suffix = 1;
+                    round_ran_df = 0;
+                    avail_draft = sam_n;
+                    for (uint32_t k = 0; k < sam_n; k++) {
+                        draft_qids[k * 16] = draft[k];
+                        draft_qprobs[k * 16] = 1.0f;
+                        draft_chosen_p[k] = 1.0f;
+                        for (int qi = 1; qi < 16; qi++) {
+                            draft_qids[k * 16 + qi] = -1;
+                            draft_qprobs[k * 16 + qi] = 0.0f;
                         }
                     }
-                    if (best_p >= 0) {
-                        uint32_t n_ext = (uint32_t)((int64_t)pos - 1 - best_p);
-                        if (n_ext > max_ext) n_ext = max_ext;
-                        float base_c = draft_conf[b1_nd - 1] * 0.94f;
-                        for (uint32_t k = 0; k < n_ext; k++) {
-                            uint32_t idx_d = b1_nd + k;
-                            draft[idx_d] = hist[best_p + 1 + k];
-                            draft_conf[idx_d] = base_c;
-                            draft_chosen_p[idx_d] = 1.0f;
-                            draft_qids[idx_d * 16] = draft[idx_d];
-                            draft_qprobs[idx_d * 16] = 1.0f;
-                            for (int qi = 1; qi < 16; qi++) {
-                                draft_qids[idx_d * 16 + qi] = -1;
-                                draft_qprobs[idx_d * 16 + qi] = 0.0f;
+                } else {
+                    draft_from_suffix = 0;
+                    round_ran_df = 1;
+                    selector_walk(cur_last, b1_nd, &gparams, &rng, draft, draft_conf, draft_qids, draft_qprobs, draft_chosen_p);
+                    avail_draft = b1_nd;
+                    if (use_sam && use_ss_suf_ext && b1_nd >= 4 && pos + 16 < max_ctx && draft_conf[b1_nd - 1] >= 0.72f) {
+                        uint32_t max_ext = 15u - b1_nd;
+                        nc_sam_match_t ext = nc_sam_draft_after(sam, draft, (int)b1_nd, 6, (int)max_ext, draft + b1_nd);
+                        if (ext.n_draft >= 4 && ext.match_len >= 6) {
+                            float base_c = draft_conf[b1_nd - 1] * 0.94f;
+                            for (int k = 0; k < ext.n_draft; k++) {
+                                uint32_t idx_d = b1_nd + (uint32_t)k;
+                                draft_conf[idx_d] = base_c;
+                                draft_chosen_p[idx_d] = 1.0f;
+                                draft_qids[idx_d * 16] = draft[idx_d];
+                                draft_qprobs[idx_d * 16] = 1.0f;
+                                for (int qi = 1; qi < 16; qi++) {
+                                    draft_qids[idx_d * 16 + qi] = -1;
+                                    draft_qprobs[idx_d * 16 + qi] = 0.0f;
+                                }
                             }
+                            avail_draft = b1_nd + (uint32_t)ext.n_draft;
                         }
-                        avail_draft = b1_nd + n_ext;
                     }
                 }
             } else if (n_draft == 0) {
@@ -7452,10 +7466,10 @@ static int q4_engine_build_gen_block(
                 round_ran_df = 0;
             } else {
                 uint32_t rem_nxt = (uint32_t)(max_new - n_gen);
-                uint32_t max_rn  = (rem_nxt > 1) ? ((n_draft < rem_nxt - 1) ? n_draft : (rem_nxt - 1)) : 0;
+                uint32_t max_rn  = (rem_nxt > 1) ? ((15u < rem_nxt - 1) ? 15u : (rem_nxt - 1)) : 0u;
                 uint32_t suf_n   = (disable_suffix || suf_cooldown > 0 || (do_sample && !use_sample_suffix))
                     ? 0u
-                    : suffix_lookahead(cur_last, pos, max_rn, do_sample ? 5u : 4u, draft, draft_conf);
+                    : sam_try_draft(max_rn, do_sample ? 5 : 3, draft, draft_conf, NULL);
 
                 if (suf_n > 0) {
                     /* Zero-wait suffix round: DFlash2 K/V already injected in cbv -> commit GDN only and pipeline cb_verify_pre back-to-back! */
@@ -7539,7 +7553,6 @@ static int q4_engine_build_gen_block(
                     pre_nt = (last_nt <= max_nt1) ? last_nt : max_nt1;
                     v_sent_next = use_spin ? (v_seq + 1) : 0;
                     cb_verify_pre = encode_verify_nt(pos, pre_nt, ssm_cur, 1, 2);
-                    /* Pre-encode +/-1 neighbor nt slot when dynamic cut (dcut) can shift nt (2 slots fit 100% inside 1.8ms cbd!) */
                     if (use_dcut) {
                         uint32_t alt2 = (pre_nt > 1) ? (pre_nt - 1) : ((max_nt1 >= 2) ? 2 : 0);
                         if (alt2 > 0 && alt2 != pre_nt) {
