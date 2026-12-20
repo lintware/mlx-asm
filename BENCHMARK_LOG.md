@@ -6,20 +6,20 @@ Disciplined recursive self-improvement log on branch `rsi/perf-and-hardware` (ba
 
 | Host | CPU / ISA | GPU | RAM | OS / Compiler |
 |---|---|---|---|---|
-| `lintlabs-1` | Intel Core i5-10210U (4c/8t, AVX2/FMA/F16C, 6 MB L3) | — | 31 GiB | Debian Linux 6.1, `gcc` |
+| `lintlabs-1` | Intel Core i5-10210U (4c/8t, AVX2/FMA/F16C, 6 MB L3) | n/a | 31 GiB | Debian Linux 6.1, `gcc` |
 | `hcserver` | Apple M3 Ultra (28c ARM64: NEON + DotProd + FP16 + BF16 + I8MM) | Apple M3 Ultra 60-core Metal 3 | 96 GB Unified | macOS 15.6 (Darwin 24.6), `clang` |
 
 ## Iteration Summary
 
 | Iter | Commit | Target | Hypothesis / Mechanism | Before | After | Delta | Verdict |
 |---:|---|---|---|---|---|---|---|
-| 0 | `9b9e15d` | Baseline | Unmodified `master` (`build/mlx-asm`: 78,856 B Linux / 562,136 B macOS) | x86 Q8 14.2/36.7 t/s; M3U 0.6B: 92.9/394.5 PF, 82.0/241.2 CPU dec, 291.6 Metal dec | — | — | baseline |
+| 0 | `9b9e15d` | Baseline | Unmodified `master` (`build/mlx-asm`: 78,856 B Linux / 562,136 B macOS) | x86 Q8 14.2/36.7 t/s; M3U 0.6B: 92.9/394.5 PF, 82.0/241.2 CPU dec, 291.6 Metal dec | n/a | n/a | baseline |
 | 1 | `fe52ee4` | x86-64 `Q8_0` decode | Replace Port-5-bound `vpmovsxbw`+`vphaddd` with `vpabsb`+`vpsignb`+`vpmaddubsw`+`vpmaddwd`, 4-row `vpunpck*` reduce, GP-packed 4-wide `vcvtph2ps` | 14.2 / 36.7 tok/s (1T/4T) | **20.7 / 58.2 tok/s** (med of 5, range 56.9–60.6) | **+45.8% / +58.6%** | **KEPT** |
-| 2 | — | x86-64 `Q8_0` decode | 2-block unroll (68 B/iter) + 8-wide `vcvtph2ps` | 20.7 / 58.2 tok/s | 18.9 / 58.8 tok/s | -8.7% 1T / noise 4T | **REVERTED** (overflowed Skylake 64-uop LSD) |
+| 2 | n/a | x86-64 `Q8_0` decode | 2-block unroll (68 B/iter) + 8-wide `vcvtph2ps` | 20.7 / 58.2 tok/s | 18.9 / 58.8 tok/s | -8.7% 1T / noise 4T | **REVERTED** (overflowed Skylake 64-uop LSD) |
 | 3 | `1bafe20` | x86-64 `Q8_0` prefill | Add native AVX2+F16C `ai_matmul_q8_0_b4` (reads `W` and computes `vpabsb(W)` once across 4 tokens) | 3,123 / 11,647 layer-tok/s (1T/4T, `3072×1024`) | **6,367 / 13,979 layer-tok/s** (med of 5) | **+103.9% (2.04×) / +20.0%** | **KEPT** |
 | 4 | `d55709e` | Runtime ISA + AVX-512 + Portable | Add `CPUID`/`XGETBV` & `sysctl`/`getauxval` dispatcher, AVX-512 VNNI `vpdpbusd` kernel, AVX2 `ai_quantize_q8_0`, and `PORTABLE=1` C11 fallback | quantize 12.37 µs (`n=3072`); Q8 4T 58.2 tok/s | **quantize 1.08 µs (11.46×)**; Q8 1T/4T **21.4 / 61.4 tok/s** | **11.46× quant / +5.5% Q8 4T** | **KEPT** |
-| 5a | — | ARM64 `Q8_0` decode | 4-row strided SDOT tiling on Apple M3 Ultra | 58.8 GB/s 1T (108.3 tok/s) | 36.6 GB/s 1T (67.6 tok/s) | -37.6% | **REVERTED** (multi-stream stride aliasing defeated M3 prefetcher) |
-| 5b | — | ARM64 `Q8_0` decode | 1-row 4-block linear SDOT using serial `mov v16.h[i]` lane inserts | 58.8 GB/s 1T | 36.7 GB/s 1T | -37.6% | **REVERTED** (4-deep serial partial-register write chain) |
+| 5a | n/a | ARM64 `Q8_0` decode | 4-row strided SDOT tiling on Apple M3 Ultra | 58.8 GB/s 1T (108.3 tok/s) | 36.6 GB/s 1T (67.6 tok/s) | -37.6% | **REVERTED** (multi-stream stride aliasing defeated M3 prefetcher) |
+| 5b | n/a | ARM64 `Q8_0` decode | 1-row 4-block linear SDOT using serial `mov v16.h[i]` lane inserts | 58.8 GB/s 1T | 36.7 GB/s 1T | -37.6% | **REVERTED** (4-deep serial partial-register write chain) |
 | 5 | `edae30e` | ARM64 I8MM + SDOT + 64T | Add I8MM `smmla` 2×4 prefill (`i8mm_q8_0.S`), 1-row 4-block `zip1`-tree SDOT matvec, NEON `ai_quantize_q8_0`, 64-thread pool | M3U Qwen3-0.6B: 92.9/394.5 PF, 82.0/241.2 dec (1T/8T); `bench_0_8b` 602.2 (8T) | **185.1 / 599.0 PF**, **83.8 / 251.3 dec** (1T/8T); `bench_0_8b` **606.7 (8T) / 670.0 (16T)** | **+99.2% 1T PF / +51.8% 8T PF / +4.2% 8T dec** | **KEPT** |
 | 6 | `4be425a` | Metal 3 GPU decode | Switch `matvec_q8_0_f32_add` to `1r/sg` (256→1024 sg) & `matvec_qkv_rms` to `2r/sg` (512→1024 sg) to lift 60-core M3 Ultra occupancy | M3U Qwen3-0.6B Metal decode: 291.6 tok/s (3.43 ms/tok) | **341.4 tok/s** (med of 5, range 339.9–342.1; 2.93 ms/tok, 344.4 GPU) | **+17.1%** (-27 net lines) | **KEPT** |
 | 7 | `2a1bb1c` | Multi-quant GGUF (`Q4_0`/`F16`/`BF16`) | Native AVX2 (`nibble*x - 8*sum_x`) & ARM64 SDOT `ai_matvec_q4_0` + multi-quant `model.c` loader | `Q8_0` only | **Q4_0**: x86 **25.2 / 62.5 tok/s** (1T/4T); M3U **105.5 / 799.0 tok/s** (1T/16T) | New quant (+19% vs Q8 16T) | **KEPT** |
