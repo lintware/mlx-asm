@@ -87,7 +87,7 @@ $(BUILD)/metal_backend.o: src/metal/metal_backend.m src/kernels.h | $(BUILD)
 $(BUILD)/metal_model.o: src/metal/metal_model.m src/model.h src/kernels.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
-$(BUILD)/qwen4_metal.o: src/metal/qwen4_metal.m src/qwen4.h src/gguf.h src/kernels.h src/tokenizer.h | $(BUILD)
+$(BUILD)/qwen4_metal.o: src/metal/qwen4_metal.m src/qwen4.h src/gguf.h src/kernels.h src/tokenizer.h src/ngram_sam.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/nc_radix_cache.o: src/metal/nc_radix_cache.c src/metal/nc_radix_cache.h | $(BUILD)
@@ -103,6 +103,9 @@ $(BUILD)/safetensors.o: src/safetensors.c src/safetensors.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 $(BUILD)/tekken.o: src/tekken.c src/tekken.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/ngram_sam.o: src/ngram_sam.c src/ngram_sam.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 $(BUILD)/server.o: src/server.c src/qwen4.h src/nemochonk.h src/web_ui.h | $(BUILD)
