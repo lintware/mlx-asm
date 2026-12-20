@@ -14,7 +14,7 @@ Zero-copy `mmap` straight from GGUF into hand-tuned x86-64, ARM64, and Apple Sil
 [![ISA](https://img.shields.io/badge/ISA-AVX2_%7C_AVX--512_%7C_NEON_%7C_SDOT_%7C_I8MM_%7C_Metal_3-d8dbe0?style=flat-square&labelColor=17181a)](#hardware-and-isa-support)
 [![GGUF](https://img.shields.io/badge/GGUF_v2%2Fv3-Q8__0_%7C_Q4__0_%7C_F16_%7C_BF16_%7C_F32-d8dbe0?style=flat-square&labelColor=17181a)](#supported-models)
 
-<img src="docs/assets/headline.svg" alt="Headline numbers: 492.0 tok/s NemoChonk-Nano-95B-A7B at B=8, 448.6 tok/s Qwen4-35B-A3B peak JSON, 341.4 tok/s Qwen3-0.6B Metal 3 decode, 89 KB Linux binary" width="100%"/>
+<img src="docs/assets/headline-v2.svg" alt="Headline numbers: 492.0 tok/s NemoChonk-Nano-95B-A7B at B=8, 448.6 tok/s Qwen4-35B-A3B peak JSON (130.0 vs 89.4 tok/s llama.cpp base decode), 341.4 tok/s Qwen3-0.6B Metal 3 decode, 89 KB Linux binary" width="100%"/>
 
 [Headline numbers](#headline-numbers) · [Quickstart](#quickstart) · [Benchmarks](#verified-benchmarks) · [Architecture](#architecture) · [Hardware](#hardware-and-isa-support) · [Layout](#repository-layout)
 
@@ -26,9 +26,8 @@ All figures are measured, greedy (`temp=0`), and reproduced from [BENCHMARK_LOG.
 
 | Model | Hardware | Result | Detail |
 |---|---|---:|---|
-| **NemoChonk-Nano-95B-A7B** | M3 Ultra, 60-core Metal 3 | **6 of 6 decode wins** vs FireLang v0.3.90 | Strict pure AR: **114.9 tok/s** at `B=1`, **477.5 tok/s** at `B=8` (1.48x to 1.97x) |
-| **NemoChonk-Nano-95B-A7B** | M3 Ultra, 60-core Metal 3 | **183.2 tok/s** `B=1`, **492.0 tok/s** `B=8` | MTP3 + SAM, up to 3.09x FireLang AR |
-| **Qwen4-35B-A3B + DFlash2** | M3 Ultra, 60-core Metal 3 | **448.6 tok/s** peak JSON | **320.2 tok/s** live coding, 18.6 GB GPU RAM in Q4A |
+| **Qwen4-35B-A3B + DFlash2** | M3 Ultra, 60-core Metal 3 | **130.0 tok/s** base `T=1`, **448.6 tok/s** peak JSON | vs **89.4 tok/s** `llama.cpp` Q4_K_M (`1.45x` base); **18.6 GB** vs **36.0 GB** RAM |
+| **NemoChonk-Nano-95B-A7B** | M3 Ultra, 60-core Metal 3 | **114.9 tok/s** `B=1`, **477.5 tok/s** `B=8` (pure AR) | **183.2 tok/s** `B=1` and **492.0 tok/s** `B=8` with MTP3 + SAM (1.48x to 1.97x FireLang v0.3.90 AR) |
 | **Qwen3-0.6B** `Q8_0` | M3 Ultra, 60-core Metal 3 | **341.4 tok/s** decode | 1,060.7 tok/s prefill |
 | **Qwen3-0.6B** `Q8_0` | M3 Ultra, one ARM64 core | **185.1 tok/s** prefill | I8MM `smmla`, +99.2% over the `sdot` baseline |
 | **The engine itself** | Linux x86-64 | **89 KB** binary | 582 KB on macOS with Metal 3, HTTP/SSE server, and Studio UI |
@@ -95,12 +94,12 @@ MLXASM_ISA=i8mm   ./build/bench_0_8b              # ARM64 I8MM smmla + DotProd
 ## Verified benchmarks
 
 <p align="center">
-  <img src="docs/assets/benchmarks-v2.svg" alt="NemoChonk-Nano-95B-A7B decode throughput versus FireLang v0.3.90 across six cases, plus kernel hillclimb gains on Linux x86-64 and Apple M3 Ultra" width="100%"/>
+  <img src="docs/assets/benchmarks-v3.svg" alt="Qwen4-35B-A3B versus llama.cpp, NemoChonk-Nano-95B-A7B batch decode scaling, and kernel hillclimb gains on Linux x86-64 and Apple M3 Ultra" width="100%"/>
 </p>
 
 Test hardware: **Apple Mac Studio M3 Ultra** (28-core ARM64 with I8MM, 60-core Metal 3 GPU, 96 GB unified memory) and **Intel Core i5-10210U** (4c/8t, AVX2/FMA/F16C, Linux). Full iteration logs, variance ranges, and reverted experiments live in [BENCHMARK_LOG.md](BENCHMARK_LOG.md).
 
-### NemoChonk-Nano-95B-A7B vs FireLang v0.3.90
+### NemoChonk-Nano-95B-A7B (B=1..8 batch matrix)
 
 Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to head on the 6-case `B=1..8` held-out matrix in [`bench/bench_heldout_6.py`](bench/bench_heldout_6.py): greedy `temp=0`, strict `(gen - B) / decode_s` alignment.
 
