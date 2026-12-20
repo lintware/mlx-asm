@@ -125,6 +125,8 @@ typedef struct {
     id<MTLBuffer> v_cache;
     id<MTLBuffer> k_scale;
     id<MTLBuffer> v_scale;
+    id<MTLBuffer> k_blk;
+    uint32_t k_blk_built;
     nc_kv_mode_t kv_mode;
 } nc_layer_t;
 
@@ -391,6 +393,13 @@ typedef struct {
     id<MTLBuffer> b_mtp_in_ids;
     id<MTLBuffer> b_sentinel;
     id<MTLBuffer> b_tree_meta;
+    id<MTLBuffer> b_kv_blk_scores;
+    id<MTLBuffer> b_kv_blk_list;
+    id<MTLComputePipelineState> p_mqa_qkv_blk_summary;
+    id<MTLComputePipelineState> p_mqa_qkv_blk_score;
+    id<MTLComputePipelineState> p_mqa_qkv_blk_select;
+    id<MTLComputePipelineState> p_mqa_qkv_bk64_sk_t1;
+    id<MTLComputePipelineState> p_mqa_qkv_bk64_tree_sk_t1;
 
     int debug;
     int profile;
@@ -399,6 +408,9 @@ typedef struct {
     nc_kv_mode_t kv_mode;
     int kv_mtp_quant;
     int kv_nt_override;
+    int kv_sparse;
+    uint32_t kv_sparse_min;
+    uint32_t kv_sparse_topk;
     size_t scratch_cap;
 } nc_ctx_t;
 
@@ -1081,6 +1093,8 @@ static void nc_reset_states_slot(nc_ctx_t *c, uint32_t slot)
         c->gdp_rep_parity = 0;
         c->gdp_pending_n = 0;
         c->gdp_commit_n = 0;
+        for (int i = 0; i < NC_NLAYERS; i++) c->layers[i].k_blk_built = 0;
+        c->mtp_layer.k_blk_built = 0;
     }
 }
 
@@ -1250,7 +1264,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
                    uint32_t max_ctx, int n_draft)
 {
     c->max_ctx = max_ctx < 2048 ? 2048 : max_ctx;
-    c->pf_chunk = 1024;
+    c->pf_chunk = 2048;
     c->page_size = (size_t)getpagesize();
     c->cb_splits = 1;
     c->use_concurrent = 1;
@@ -1289,7 +1303,7 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->gdn_mode = 2;
     const char *gdn_env = getenv("MLXASM_GDN_MODE");
     if (gdn_env && gdn_env[0] != '\0') c->gdn_mode = atoi(gdn_env);
-    c->kv_mode = NC_KV_FP16;
+    c->kv_mode = (c->max_ctx > 16384u) ? NC_KV_Q8_0 : NC_KV_FP16;
     const char *kvq_env = getenv("MLXASM_KV_QUANT");
     if (kvq_env && kvq_env[0] != '\0') {
         if (strcmp(kvq_env, "q8_0") == 0 || strcmp(kvq_env, "q8") == 0 || strcmp(kvq_env, "int8") == 0) c->kv_mode = NC_KV_Q8_0;
@@ -1297,6 +1311,15 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
         else if (strcmp(kvq_env, "q8k_q4v") == 0 || strcmp(kvq_env, "q8q4") == 0) c->kv_mode = NC_KV_Q8K_Q4V;
         else c->kv_mode = NC_KV_FP16;
     }
+    c->kv_sparse = 1;
+    const char *kvs_env = getenv("MLXASM_KV_SPARSE");
+    if (kvs_env && kvs_env[0] != '\0') c->kv_sparse = atoi(kvs_env) > 0 ? 1 : 0;
+    c->kv_sparse_min = 16384u;
+    const char *kvsm_env = getenv("MLXASM_KV_SPARSE_MIN");
+    if (kvsm_env && atoi(kvsm_env) > 0) c->kv_sparse_min = (uint32_t)atoi(kvsm_env);
+    c->kv_sparse_topk = 64u;
+    const char *kvsk_env = getenv("MLXASM_KV_SPARSE_TOPK");
+    if (kvsk_env && atoi(kvsk_env) > 0) c->kv_sparse_topk = (uint32_t)atoi(kvsk_env);
     c->kv_mtp_quant = (c->kv_mode != NC_KV_FP16) ? 1 : 0;
     const char *kvm_env = getenv("MLXASM_KV_MTP_QUANT");
     if (kvm_env && kvm_env[0] != '\0') c->kv_mtp_quant = atoi(kvm_env) > 0 ? 1 : 0;
@@ -1447,6 +1470,13 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
         snprintf(fn, sizeof(fn), "nc_mqa_qkv_pf_%s", sfx);
         c->p_mqa_qkv_pf = nc_make_pso(c, fn);
         c->p_mqa_qkv_reduce = nc_make_pso(c, "nc_mqa_qkv_reduce");
+        if (c->kv_mode == NC_KV_Q8_0) {
+            c->p_mqa_qkv_blk_summary = nc_make_pso(c, "nc_mqa_qkv_blk_summary_q8_0");
+            c->p_mqa_qkv_blk_score = nc_make_pso(c, "nc_mqa_qkv_blk_score");
+            c->p_mqa_qkv_blk_select = nc_make_pso(c, "nc_mqa_qkv_blk_select");
+            c->p_mqa_qkv_bk64_sk_t1 = nc_make_pso(c, "nc_mqa_qkv_bk64_sk_q8_0");
+            c->p_mqa_qkv_bk64_tree_sk_t1 = nc_make_pso(c, "nc_mqa_qkv_bk64_tree_sk_q8_0");
+        }
     }
     c->p_moe_router = nc_make_pso(c, "nc_moe_router_top10");
     c->p_moe_router_group_small = nc_make_pso(c, "nc_moe_router_group_small");
@@ -1603,6 +1633,11 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
                 ly->k_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * k_sb options:uopts];
                 ly->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_db options:uopts];
                 ly->v_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_sb options:uopts];
+                if (c->kv_mode == NC_KV_Q8_0) {
+                    size_t n_blks = ((size_t)c->max_ctx + 63u) >> 6u;
+                    ly->k_blk = [c->dev newBufferWithLength:n_blks * NC_MQA_D * 2u * sizeof(uint16_t) options:uopts];
+                    ly->k_blk_built = 0;
+                }
             }
             c->mqa_layers[c->n_mqa++] = li;
         }
@@ -1769,6 +1804,11 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
             ml->k_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * k_sb options:uopts];
             ml->v_cache = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_db options:uopts];
             ml->v_scale = [c->dev newBufferWithLength:(size_t)c->max_ctx * v_sb options:uopts];
+            if (m_kvm == NC_KV_Q8_0) {
+                size_t n_blks = ((size_t)c->max_ctx + 63u) >> 6u;
+                ml->k_blk = [c->dev newBufferWithLength:n_blks * NC_MQA_D * 2u * sizeof(uint16_t) options:uopts];
+                ml->k_blk_built = 0;
+            }
         }
         ml->ffn_norm = nc_pack_small(c, "mtp_layers.0.ffn_norm.weight");
         ml->sc_norm = nc_pack_small(c, "mtp_layers.0.shortcut_moe_pre_norm.weight");
@@ -1780,6 +1820,12 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
         ml->sh_w1 = nc_load_lin(c, "mtp_layers.0.shared_experts.w1.weight", mtp_q);
         ml->sh_w2 = nc_load_lin(c, "mtp_layers.0.shared_experts.w2.weight", mtp_q);
         if (nc_load_layer_experts_prefix(c, ml, "mtp_layers.0") != 0) return -1;
+    }
+
+    if (c->kv_mode == NC_KV_Q8_0) {
+        size_t n_blks = ((size_t)c->max_ctx + 63u) >> 6u;
+        c->b_kv_blk_scores = [c->dev newBufferWithLength:16u * n_blks * sizeof(float) options:MTLResourceStorageModeShared];
+        c->b_kv_blk_list = [c->dev newBufferWithLength:1024u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     }
 
     nc_residency_init(c);
@@ -2233,6 +2279,81 @@ static void nc_encode_mqa_qkv_attn(
     }
     uint32_t eff_nt = is_tree ? ((n_tree > 0u) ? n_tree : T) : T;
     uint32_t seq_max = pos0 + eff_nt;
+
+    if (ly->kv_mode == NC_KV_Q8_0 && c->kv_sparse && ly->k_blk && pos0 >= c->kv_sparse_min) {
+        nc_layer_t *mly = (nc_layer_t *)ly;
+        uint32_t n_done = pos0 >> 6u;
+        if (n_done < mly->k_blk_built) mly->k_blk_built = n_done;
+        if (n_done > mly->k_blk_built) {
+            uint32_t scfg[4] = { mly->k_blk_built, n_done - mly->k_blk_built, 0, 0 };
+            [enc setComputePipelineState:c->p_mqa_qkv_blk_summary];
+            [enc setBytes:scfg length:sizeof(scfg) atIndex:0];
+            [enc setBuffer:ly->k_cache offset:0 atIndex:1];
+            [enc setBuffer:ly->k_scale offset:0 atIndex:2];
+            [enc setBuffer:ly->k_blk offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(n_done - mly->k_blk_built, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            nc_barrier(c, enc);
+            mly->k_blk_built = n_done;
+        }
+        uint32_t n_total_blks = (seq_max + 63u) >> 6u;
+        uint32_t n_sink = 4u;
+        uint32_t n_local = 32u;
+        uint32_t k_top = c->kv_sparse_topk;
+        if (n_total_blks > n_sink + n_local + k_top) {
+            uint32_t n_mid = n_total_blks - n_sink - n_local;
+            uint32_t n_active = n_sink + k_top + n_local;
+            uint32_t bcfg[4] = { n_sink, n_mid, T, 0 };
+            [enc setComputePipelineState:c->p_mqa_qkv_blk_score];
+            [enc setBytes:bcfg length:sizeof(bcfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [enc setBuffer:ly->k_blk offset:0 atIndex:2];
+            [enc setBuffer:c->b_kv_blk_scores offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((n_mid + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            nc_barrier(c, enc);
+
+            uint32_t selcfg[4] = { n_sink, n_mid, k_top, n_total_blks };
+            [enc setComputePipelineState:c->p_mqa_qkv_blk_select];
+            [enc setBytes:selcfg length:sizeof(selcfg) atIndex:0];
+            [enc setBuffer:c->b_kv_blk_scores offset:0 atIndex:1];
+            [enc setBuffer:c->b_kv_blk_list offset:0 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            nc_barrier(c, enc);
+
+            uint32_t max_sp_mem = 384u / T;
+            if (max_sp_mem > 256u) max_sp_mem = 256u;
+            uint32_t nsp = (n_active + 1u) / 2u;
+            if (nsp > max_sp_mem) nsp = max_sp_mem;
+            if (nsp > n_active) nsp = n_active;
+            if (nsp < 1u) nsp = 1u;
+
+            uint32_t acfg[8] = { pos0, nsp, T, eff_nt, n_active, 0, 0, 0 };
+            [enc setComputePipelineState:(is_tree ? c->p_mqa_qkv_bk64_tree_sk_t1 : c->p_mqa_qkv_bk64_sk_t1)];
+            [enc setBytes:acfg length:sizeof(acfg) atIndex:0];
+            [enc setBuffer:c->b_qkv_gate offset:0 atIndex:1];
+            [enc setBuffer:ly->k_cache offset:0 atIndex:2];
+            [enc setBuffer:ly->k_scale offset:0 atIndex:3];
+            [enc setBuffer:ly->v_cache offset:0 atIndex:4];
+            [enc setBuffer:ly->v_scale offset:0 atIndex:5];
+            [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:6];
+            [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:7];
+            [enc setBuffer:c->b_kv_blk_list offset:0 atIndex:8];
+            if (is_tree) {
+                if (masks_buf) [enc setBuffer:masks_buf offset:masks_off atIndex:9];
+                else [enc setBytes:tree_masks length:(NSUInteger)T * sizeof(uint32_t) atIndex:9];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(T, nsp, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            nc_barrier(c, enc);
+
+            uint32_t rcfg[4] = { nsp, 0, 0, 0 };
+            [enc setComputePipelineState:c->p_mqa_qkv_reduce];
+            [enc setBytes:rcfg length:sizeof(rcfg) atIndex:0];
+            [enc setBuffer:c->b_mqa_part_o offset:0 atIndex:1];
+            [enc setBuffer:c->b_mqa_part_ml offset:0 atIndex:2];
+            [enc setBuffer:c->b_mqa_out offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(NC_MQA_H, T, 2) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            return;
+        }
+    }
     uint32_t max_sp_mem = 384u / T;
     if (max_sp_mem > 256u) max_sp_mem = 256u;
     uint32_t sp_cap = (T == 1u) ? 180u : ((T == 2u) ? 120u : ((T <= 4u) ? 90u : max_sp_mem));
@@ -5146,8 +5267,8 @@ static void nc_profile_step(nc_ctx_t *c, const int32_t *ids, uint32_t T, uint32_
         t_lm = (fcb.GPUEndTime - fcb.GPUStartTime) * 1e3;
     }
     double tot = t_gdp + t_dense + t_moe_g + t_moe_d + t_lm;
-    fprintf(stderr, "[profile T=%u] total=%.2fms | 12xM=%.2fms | 20x(M+E)=%.2fms | 8x(*+E)=%.2fms | 4x(-)=%.2fms | LM=%.2fms\n",
-            T, tot, t_gdp, t_moe_g, t_moe_d, t_dense, t_lm);
+    fprintf(stderr, "[profile T=%u pos=%u] total=%.2fms | 12xM=%.2fms | 20x(M+E)=%.2fms | 8x(*+E)=%.2fms | 4x(-)=%.2fms | LM=%.2fms\n",
+            T, pos0, tot, t_gdp, t_moe_g, t_moe_d, t_dense, t_lm);
     if (c->profile >= 2 && T > 4) {
         nc_layer_t *ly = &c->layers[7];
         #define NC_TIME_PF(LABEL, ...) do { \
@@ -8126,7 +8247,7 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         int eff_draft = (dbg_env && atoi(dbg_env) > 0) ? 0 : n_draft;
         if (nc_init(&c, model_dir, shader_path, max_ctx, eff_draft) != 0) return -1;
 
-        size_t max_prompt_tok = 65536;
+        size_t max_prompt_tok = c.max_ctx > 65536u ? (size_t)c.max_ctx : 65536u;
         int32_t *prompt_ids = malloc(max_prompt_tok * sizeof(int32_t));
         size_t n_prompt = 0;
 
@@ -8150,7 +8271,35 @@ int mlxasm_run_nemochonk(const char *model_dir, const char *shader_path,
         fprintf(stderr, "Prompt tokens: %zu | Max new: %d\n", n_prompt, max_new);
         nc_alloc_scratch(&c, n_prompt);
 
-        if (c.profile) {
+        if (c.profile == 3) {
+            nc_reset_states(&c);
+            uint32_t sweep_pos[] = { 1024u, 8192u, 16384u, 32768u, 65536u, 100000u, 200000u, 300000u };
+            int32_t dtok = 13125;
+            int32_t v8[8] = { 13125, 13125, 13125, 13125, 13125, 13125, 13125, 13125 };
+            int32_t vp[8] = { 0 };
+            for (size_t si = 0; si < sizeof(sweep_pos) / sizeof(sweep_pos[0]); si++) {
+                uint32_t sp = sweep_pos[si];
+                if (sp + 8u >= c.max_ctx) continue;
+                nc_profile_step(&c, &dtok, 1, sp);
+                nc_profile_step(&c, v8, 4, sp);
+                nc_profile_step(&c, v8, 6, sp);
+                if (c.use_mtp) {
+                    double gv4 = 0.0, gv6 = 0.0, gm = 0.0;
+                    nc_forward_verify(&c, v8, 4, sp, vp, NULL);
+                    if (c.gdn_mode > 0) nc_set_gdp_commit_linear(&c, 3u);
+                    nc_forward_verify(&c, v8, 4, sp, vp, &gv4);
+                    nc_forward_verify(&c, v8, 6, sp, vp, NULL);
+                    if (c.gdn_mode > 0) nc_set_gdp_commit_linear(&c, 3u);
+                    nc_forward_verify(&c, v8, 6, sp, vp, &gv6);
+                    nc_mtp_step(&c, &dtok, 1, sp, c.b_h_final, 0, 1, -1, &gm);
+                    fprintf(stderr, "[sweep pos=%u] verify_T4=%.2fms | verify_T6=%.2fms | mtp_T1=%.2fms\n",
+                            sp, gv4 * 1e3, gv6 * 1e3, gm * 1e3);
+                }
+            }
+            nc_reset_states(&c);
+            free(prompt_ids);
+            return 0;
+        } else if (c.profile) {
             nc_reset_states(&c);
             uint32_t pt = n_prompt > c.pf_chunk ? c.pf_chunk : (uint32_t)n_prompt;
             nc_profile_step(&c, prompt_ids, pt, 0);
