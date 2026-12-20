@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" alt="mlx-asm logo" width="220"/>
+
 # `mlx-asm`
 
 ### Zero-Dependency LLM Inference in Pure C11, Hand-Written Assembly, and Metal 3
@@ -78,6 +80,24 @@ In a single **89 KB** Linux binary (and **582 KB** macOS binary with Metal 3 + O
 |---|---:|---:|---:|
 | **Live Python LRU coding (755 tok)** | **320.2 tok/s wall** (`331.7` GPU) | **230.0 tok/s wall** (`236.2` GPU) | — |
 | **Peak Structured JSON (512 tok)** | **438.0 tok/s** (`448.6` w/ `HC_Q8P`, `465.0` GPU) | **332.0 tok/s** | — |
+
+#### Frontier Hybrid MoE: `NemoChonk-Nano-95B-A7B` (`perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB)
+
+Head-to-head on the 6-case `B=1..8` held-out matrix (`bench/bench_heldout_6.py`, greedy `temp=0`, strict `(gen - B) / decode_s` alignment, vs FireLang v0.3.90):
+
+| Case | FireLang v0.3.90 (AR) | **`mlx-asm` Pure AR (`--draft-n 0`, `NGRAM=0`)** | **`mlx-asm` MTP3 + SAM** | Speedup vs FireLang (AR) |
+|---|---:|---:|---:|---:|
+| `b1_math_proof (B=1)` | 59.2 tok/s | **114.9 tok/s** | **183.2 tok/s** | **1.94x** (3.09x MTP3) |
+| `b2_json_sql (B=2)` | 105.0 tok/s | **171.3 tok/s** | **172.9 tok/s** | **1.63x** |
+| `b3_extreme_ragged (B=3)` | 143.8 tok/s | **212.1 tok/s** | **212.6 tok/s** | **1.48x** |
+| `b6_multidomain (B=6)` | 206.3 tok/s | **389.8 tok/s** | **384.8 tok/s** | **1.89x** |
+| `b8_max_batch (B=8)` | 242.7 tok/s | **477.5 tok/s** | **492.0 tok/s** | **1.97x** (2.03x MTP3) |
+| `b3_real_long_1k (B=3)` | 142.5 tok/s | **215.5 tok/s** | **216.1 tok/s** | **1.51x** |
+
+<p align="center">
+  <img src="docs/assets/nemochonk_speed_comparison.png" alt="NemoChonk-95B Speed Comparison" width="49%"/>
+  <img src="docs/assets/nemochonk_ram_scaling.png" alt="NemoChonk-95B RAM Scaling" width="49%"/>
+</p>
 | **Base `T=1` (plain decode, no draft)** | **123.7 tok/s** (`130.0` w/ `HC_Q8P`) | **104.9 tok/s** | 89.4 tok/s (`tg128`) |
 | **Tiled Prefill** | **1,457.0 tok/s** warm | **1,811.8 tok/s** | 1,804.9 tok/s (`pp2048`) |
 | **Cold Load (zero-copy mmap)** | **0.54 s** (cached) | **0.19 s** | — |
