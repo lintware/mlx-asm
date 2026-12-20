@@ -1046,6 +1046,20 @@ typedef struct {
     void    *df_v;     /* 5 * 2048 * 256 * 2 = 5.24 MB */
 } q4_ckpt_t;
 
+#define Q4_MAX_SLOTS 8
+
+typedef struct {
+    uint32_t B;
+    uint32_t kv_slot_stride;
+    uint32_t slots[Q4_MAX_SLOTS];
+    uint32_t pos[Q4_MAX_SLOTS];
+    uint32_t conv_par[Q4_MAX_SLOTS];
+} q4_batch_cfg_t;
+
+typedef int (^q4_batch_block_t)(int batch_size, const int32_t *prompt_ids, size_t n_prompt,
+                                int max_tokens, int32_t *out_tokens,
+                                double *out_decode_sec, double *out_decode_tps);
+
 typedef int (^q4_gen_block_t)(const int32_t *prompt_ids, size_t n_prompt,
                               const q4_gen_params_t *params,
                               q4_token_cb cb, void *user_ctx,
@@ -1073,6 +1087,7 @@ struct q4_engine {
     const uint8_t   *ple_warm_ptr;
     size_t           ple_warm_bytes;
     q4_gen_block_t   gen_block;
+    q4_batch_block_t batch_block;
     void           (^cleanup_block)(void);
 };
 
@@ -1428,6 +1443,18 @@ static int q4_engine_build_gen_block(
     id<MTLComputePipelineState> p_norm_gated_nt = q4_pso(dev, slib, @"q4_norm_gated_nt");
     id<MTLComputePipelineState> p_qk_rope_nt    = q4_pso(dev, slib, @"q4_qk_norm_rope_kv_nt");
     id<MTLComputePipelineState> p_gqa_gate_nt   = q4_pso(dev, slib, @"q4_gqa_attn_gate_nt");
+    id<MTLComputePipelineState> p_ple_apply_batch   = q4_pso(dev, slib, @"q4_ple_apply_batch");
+    id<MTLComputePipelineState> p_gdn_conv_rec_batch = q4_pso(dev, slib, @"q4_gdn_conv_rec_batch");
+    id<MTLComputePipelineState> p_qk_rope_batch     = q4_pso(dev, slib, @"q4_qk_norm_rope_kv_batch");
+    id<MTLComputePipelineState> p_gqa_gate_batch    = q4_pso(dev, slib, @"q4_gqa_attn_gate_batch");
+    __block int batch_mode = 0;
+    __block uint32_t batch_max_ctx = 4096;
+    __block id<MTLBuffer> b_batch_cfg = nil;
+    __block id<MTLBuffer> b_ple_hist_batch = nil;
+    __block id<MTLBuffer> b_gdn_conv_batch = nil;
+    __block id<MTLBuffer> b_gdn_ssm_batch = nil;
+    __block NSMutableArray<id<MTLBuffer>> *b_k_cache_batch = nil;
+    __block NSMutableArray<id<MTLBuffer>> *b_v_cache_batch = nil;
     id<MTLComputePipelineState> p_router_groups = q4_pso(dev, slib, @"q4_router_topk8_groups_nt");
     id<MTLComputePipelineState> p_moe_gu_dedup  = q4_pso_dec_f32(dev, slib, @"q4_moe_gate_up_dedup_q8", moe_gu_f32);
     id<MTLComputePipelineState> p_moe_gu_dedup_v2 = q4_pso(dev, slib, @"q4_moe_gate_up_dedup_q8_v2");
@@ -2775,8 +2802,19 @@ static int q4_engine_build_gen_block(
 
             for (int l = 0; l < 40; l++) {
                 if (l == 1) {
-                    /* b_ple_key_nt and b_ple_val_nt were already computed concurrently with p_embed_nt! */
-                    if (verify_is_tree) {
+                    if (batch_mode) {
+                        [enc setComputePipelineState:p_ple_apply_batch];
+                        [enc setBuffer:b_batch_cfg offset:0 atIndex:0];
+                        [enc setBuffer:b_ple_key_nt offset:0 atIndex:1];
+                        [enc setBuffer:b_ple_val_nt offset:0 atIndex:2];
+                        [enc setBuffer:ple_nk.buf offset:ple_nk.off atIndex:3];
+                        [enc setBuffer:ple_nq.buf offset:ple_nq.off atIndex:4];
+                        [enc setBuffer:ple_nc.buf offset:ple_nc.off atIndex:5];
+                        [enc setBuffer:ple_conv.buf offset:ple_conv.off atIndex:6];
+                        [enc setBuffer:b_ple_hist_batch offset:0 atIndex:7];
+                        [enc setBuffer:b_res_hc_nt offset:0 atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(4, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else if (verify_is_tree) {
                         [enc setComputePipelineState:p_ple_apply_tree];
                         [enc setBuffer:b_tree_cfg offset:0 atIndex:0];
                         [enc setBuffer:b_ple_key_nt offset:0 atIndex:1];
@@ -2851,7 +2889,22 @@ static int q4_engine_build_gen_block(
                     [enc dispatchThreadgroups:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                    if (verify_is_tree && !use_ssm_f16 && nt <= 16) {
+                    if (batch_mode) {
+                        NSUInteger b_conv_off = (NSUInteger)gi * Q4_MAX_SLOTS * 2 * 3 * 8192 * sizeof(float);
+                        NSUInteger b_ssm_off  = (NSUInteger)gi * Q4_MAX_SLOTS * 32 * 128 * 128 * sizeof(float);
+                        [enc setComputePipelineState:p_gdn_conv_rec_batch];
+                        [enc setBuffer:b_batch_cfg offset:0 atIndex:0];
+                        [enc setBuffer:b_qkvz_nt offset:0 atIndex:1];
+                        [enc setBuffer:L->ssm_conv1d.buf offset:L->ssm_conv1d.off atIndex:2];
+                        [enc setBuffer:b_gdn_conv_batch offset:b_conv_off atIndex:3];
+                        [enc setBuffer:b_bg_all offset:bg_off atIndex:4];
+                        [enc setBuffer:b_gdn_ssm_batch offset:b_ssm_off atIndex:5];
+                        [enc setBuffer:b_gdn_raw_nt offset:0 atIndex:6];
+                        [enc setBuffer:b_gdn_rms_nt offset:0 atIndex:7];
+                        [enc setBuffer:L->ssm_norm.buf offset:L->ssm_norm.off atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(16, 32, nt) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    } else if (verify_is_tree && !use_ssm_f16 && nt <= 16) {
                         [enc setComputePipelineState:p_conv_l2_v4_tree];
                         [enc setBuffer:b_tree_cfg offset:0 atIndex:0];
                         [enc setBuffer:b_qkvz_nt offset:0 atIndex:1];
@@ -3055,6 +3108,30 @@ static int q4_engine_build_gen_block(
                     enc_gemv(enc, L->attn_v, b_cur_nt, 0, b_attn_v_nt, 2048, 512, nt);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+                    if (batch_mode) {
+                        [enc setComputePipelineState:p_qk_rope_batch];
+                        [enc setBuffer:b_batch_cfg offset:0 atIndex:0];
+                        [enc setBuffer:b_qkvz_nt offset:0 atIndex:1];
+                        [enc setBuffer:b_attn_k_nt offset:0 atIndex:2];
+                        [enc setBuffer:b_attn_v_nt offset:0 atIndex:3];
+                        [enc setBuffer:L->attn_q_norm.buf offset:L->attn_q_norm.off atIndex:4];
+                        [enc setBuffer:L->attn_k_norm.buf offset:L->attn_k_norm.off atIndex:5];
+                        [enc setBuffer:b_attn_q_nt offset:0 atIndex:6];
+                        [enc setBuffer:b_k_cache_batch[ai] offset:0 atIndex:7];
+                        [enc setBuffer:b_v_cache_batch[ai] offset:0 atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake(18, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                        [enc setComputePipelineState:p_gqa_gate_batch];
+                        [enc setBuffer:b_batch_cfg offset:0 atIndex:0];
+                        [enc setBuffer:b_attn_q_nt offset:0 atIndex:1];
+                        [enc setBuffer:b_qkvz_nt offset:0 atIndex:2];
+                        [enc setBuffer:b_k_cache_batch[ai] offset:0 atIndex:3];
+                        [enc setBuffer:b_v_cache_batch[ai] offset:0 atIndex:4];
+                        [enc setBuffer:b_attn_out_nt offset:0 atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(16, nt, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    } else {
                     if (verify_is_tree) {
                         [enc setComputePipelineState:p_qk_rope_tree];
                         [enc setBuffer:b_tree_cfg offset:0 atIndex:0];
@@ -3327,6 +3404,7 @@ static int q4_engine_build_gen_block(
                         [enc setBuffer:L->idx_k_norm.buf offset:L->idx_k_norm.off atIndex:3];
                         [enc setBuffer:b_idx_k_pool[ai] offset:0 atIndex:4];
                         [enc dispatchThreadgroups:MTLSizeMake(n_new_p + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                     }
 
                     if ((L->attn_output.ggml_type == 22 && nt > coal_q4_max) ||
@@ -7755,6 +7833,110 @@ static int q4_engine_build_gen_block(
     return 0;
     } /* @autoreleasepool */
     }; /* gen_block */
+
+    eng->batch_block = ^int(int batch_size, const int32_t *prompt_ids, size_t n_prompt,
+                            int max_tokens, int32_t *out_tokens,
+                            double *out_decode_sec, double *out_decode_tps) {
+        @autoreleasepool {
+        if (batch_size < 1 || batch_size > Q4_MAX_SLOTS || !prompt_ids || n_prompt == 0 || max_tokens <= 0) return -1;
+        if (n_prompt + (size_t)max_tokens + 4 > batch_max_ctx) return -1;
+        if (!b_batch_cfg) {
+            b_batch_cfg      = q4_alloc(dev, sizeof(q4_batch_cfg_t));
+            b_ple_hist_batch = q4_alloc(dev, (size_t)Q4_MAX_SLOTS * 32 * 8192 * sizeof(float));
+            b_gdn_conv_batch = q4_alloc(dev, (size_t)30 * Q4_MAX_SLOTS * 2 * 3 * 8192 * sizeof(float));
+            b_gdn_ssm_batch  = q4_alloc(dev, (size_t)30 * Q4_MAX_SLOTS * 32 * 128 * 128 * sizeof(float));
+            b_k_cache_batch  = [NSMutableArray arrayWithCapacity:10];
+            b_v_cache_batch  = [NSMutableArray arrayWithCapacity:10];
+            for (int ai = 0; ai < 10; ai++) {
+                [b_k_cache_batch addObject:q4_alloc(dev, (size_t)Q4_MAX_SLOTS * batch_max_ctx * 2 * 256 * sizeof(uint16_t))];
+                [b_v_cache_batch addObject:q4_alloc(dev, (size_t)Q4_MAX_SLOTS * batch_max_ctx * 2 * 256 * sizeof(uint16_t))];
+            }
+        }
+        memset([b_ple_hist_batch contents], 0, [b_ple_hist_batch length]);
+        memset([b_gdn_conv_batch contents], 0, [b_gdn_conv_batch length]);
+        memset([b_gdn_ssm_batch contents], 0, [b_gdn_ssm_batch length]);
+
+        int32_t *slot_hist[Q4_MAX_SLOTS];
+        for (int b = 0; b < batch_size; b++) {
+            slot_hist[b] = malloc((size_t)batch_max_ctx * sizeof(int32_t));
+        }
+        q4_batch_cfg_t *bcfg = (q4_batch_cfg_t *)[b_batch_cfg contents];
+        memset(bcfg, 0, sizeof(*bcfg));
+        bcfg->B = (uint32_t)batch_size;
+        bcfg->kv_slot_stride = batch_max_ctx * 2u;
+        for (int b = 0; b < batch_size; b++) {
+            bcfg->slots[b] = (uint32_t)b;
+            bcfg->pos[b] = 0;
+            bcfg->conv_par[b] = 0;
+        }
+
+        int saved_tree = verify_is_tree;
+        int saved_ss = ss_b1_nd;
+        int saved_topk = verify_gpu_topk;
+        int saved_gf = verify_greedy_fused;
+        verify_is_tree = 0;
+        ss_b1_nd = 0;
+        verify_gpu_topk = 0;
+        verify_greedy_fused = 0;
+        batch_mode = 1;
+
+        int32_t *tok_nt_ptr = (int32_t *)[b_tok_nt contents];
+        float *ple_nt_ptr = (float *)[b_ple_emb_nt contents];
+
+        for (size_t p = 0; p < n_prompt; p++) {
+            for (int b = 0; b < batch_size; b++) {
+                slot_hist[b][p] = prompt_ids[p];
+                tok_nt_ptr[b] = prompt_ids[p];
+                bcfg->pos[b] = (uint32_t)p;
+                ple_gather_iq4nl_cpu(mf, ple_cpu_base, slot_hist[b], p + 1, ple_nt_ptr + (size_t)b * 2048);
+            }
+            int need_logits = (p + 1 == n_prompt) ? 1 : 0;
+            id<MTLCommandBuffer> cb = encode_verify_nt(0, (uint32_t)batch_size, 0, need_logits, 0);
+            [cb commit];
+            [cb waitUntilCompleted];
+            for (int b = 0; b < batch_size; b++) bcfg->conv_par[b] ^= 1u;
+        }
+
+        int32_t cur_toks[Q4_MAX_SLOTS];
+        const uint32_t *am_ptr = (const uint32_t *)[b_argmax_nt contents];
+        for (int b = 0; b < batch_size; b++) {
+            cur_toks[b] = (int32_t)am_ptr[b];
+            if (out_tokens) out_tokens[b * max_tokens + 0] = cur_toks[b];
+        }
+
+        double t_dec0 = q4_now_sec();
+        for (int step = 1; step < max_tokens; step++) {
+            size_t pos = n_prompt + (size_t)(step - 1);
+            for (int b = 0; b < batch_size; b++) {
+                slot_hist[b][pos] = cur_toks[b];
+                tok_nt_ptr[b] = cur_toks[b];
+                bcfg->pos[b] = (uint32_t)pos;
+                ple_gather_iq4nl_cpu(mf, ple_cpu_base, slot_hist[b], pos + 1, ple_nt_ptr + (size_t)b * 2048);
+            }
+            id<MTLCommandBuffer> cb = encode_verify_nt(0, (uint32_t)batch_size, 0, 1, 0);
+            [cb commit];
+            [cb waitUntilCompleted];
+            for (int b = 0; b < batch_size; b++) bcfg->conv_par[b] ^= 1u;
+            for (int b = 0; b < batch_size; b++) {
+                cur_toks[b] = (int32_t)am_ptr[b];
+                if (out_tokens) out_tokens[b * max_tokens + step] = cur_toks[b];
+            }
+        }
+        double t_dec = q4_now_sec() - t_dec0;
+        double dec_tps = (max_tokens > 1 && t_dec > 1e-9) ? (double)((max_tokens - 1) * batch_size) / t_dec : 0.0;
+        if (out_decode_sec) *out_decode_sec = t_dec;
+        if (out_decode_tps) *out_decode_tps = dec_tps;
+
+        batch_mode = 0;
+        verify_is_tree = saved_tree;
+        ss_b1_nd = saved_ss;
+        verify_gpu_topk = saved_topk;
+        verify_greedy_fused = saved_gf;
+
+        for (int b = 0; b < batch_size; b++) free(slot_hist[b]);
+        return 0;
+        }
+    };
     #undef df_mf
     return 0;
 }
@@ -7916,6 +8098,7 @@ void q4_engine_destroy(q4_engine_t *eng)
     }
     if (eng->cleanup_block) { eng->cleanup_block(); eng->cleanup_block = nil; }
     eng->gen_block = nil;
+    eng->batch_block = nil;
     free(eng->hist);
     free(eng->live_toks);
     free(eng->df_layers);
@@ -7964,6 +8147,18 @@ int q4_engine_generate(q4_engine_t *eng, const int32_t *prompt_ids, size_t n_pro
     if (!eng || !eng->gen_block) return -1;
     pthread_mutex_lock(&eng->mu);
     int rc = eng->gen_block(prompt_ids, n_prompt, params, cb, user_ctx, out_stats);
+    pthread_mutex_unlock(&eng->mu);
+    return rc;
+}
+
+int q4_engine_generate_batch(q4_engine_t *eng, int batch_size,
+                             const int32_t *prompt_ids, size_t n_prompt,
+                             int max_tokens, int32_t *out_tokens,
+                             double *out_decode_sec, double *out_decode_tps)
+{
+    if (!eng || !eng->batch_block) return -1;
+    pthread_mutex_lock(&eng->mu);
+    int rc = eng->batch_block(batch_size, prompt_ids, n_prompt, max_tokens, out_tokens, out_decode_sec, out_decode_tps);
     pthread_mutex_unlock(&eng->mu);
     return rc;
 }
@@ -8020,6 +8215,54 @@ int mlxasm_run_qwen4(const char *shard0_path, const char *shader_path,
         free(formatted);
         free(file_prompt);
 
+        int batch_bench = getenv("MLXASM_BATCH_BENCH") ? atoi(getenv("MLXASM_BATCH_BENCH")) : 0;
+        if (batch_bench > 0) {
+            int bs_list[4] = {1, 2, 4, 8};
+            int n_bs = 4;
+            int32_t *ref_toks = calloc((size_t)max_new, sizeof(int32_t));
+            int32_t *out_toks = calloc((size_t)(8 * max_new), sizeof(int32_t));
+            int rc = 0;
+            for (int bi = 0; bi < n_bs; bi++) {
+                int B = bs_list[bi];
+                double dsec = 0.0, dtps = 0.0;
+                rc = q4_engine_generate_batch(eng, B, prompt_ids, n_prompt, max_new, out_toks, &dsec, &dtps);
+                if (rc != 0) break;
+                if (B == 1) {
+                    memcpy(ref_toks, out_toks, (size_t)max_new * sizeof(int32_t));
+                    fprintf(stderr, "[qwen4-batch B=%d] decode: %.1f tok/s (%.2f ms/step, %d steps x %d = %d tok) | ref\n",
+                            B, dtps, (dsec * 1e3) / (max_new > 1 ? max_new - 1 : 1), max_new - 1, B, (max_new - 1) * B);
+                } else {
+                    int match = 0;
+                    int slot_match = 0;
+                    int total = B * max_new;
+                    for (int b = 0; b < B; b++) {
+                        for (int t = 0; t < max_new; t++) {
+                            if (out_toks[b * max_new + t] == ref_toks[t]) match++;
+                            if (out_toks[b * max_new + t] == out_toks[t]) slot_match++;
+                        }
+                    }
+                    fprintf(stderr, "[qwen4-batch B=%d] decode: %.1f tok/s (%.2f ms/step, %d steps x %d = %d tok) | vs_B1: %d/%d (%.1f%%) | cross_slot: %d/%d (%.1f%%)\n",
+                            B, dtps, (dsec * 1e3) / (max_new > 1 ? max_new - 1 : 1), max_new - 1, B, (max_new - 1) * B,
+                            match, total, 100.0 * match / total,
+                            slot_match, total, 100.0 * slot_match / total);
+                }
+                fprintf(stderr, "  B=%d text: ", B);
+                for (int t = 0; t < (max_new < 20 ? max_new : 20); t++) {
+                    char piece[64];
+                    size_t pl = q4_engine_detokenize(eng, out_toks[t], piece, sizeof(piece));
+                    for (size_t k = 0; k < pl; k++) {
+                        if (piece[k] == '\n') fputs("\\n", stderr);
+                        else fputc(piece[k], stderr);
+                    }
+                }
+                fprintf(stderr, "\n");
+            }
+            free(ref_toks);
+            free(out_toks);
+            free(prompt_ids);
+            q4_engine_destroy(eng);
+            return rc;
+        }
         q4_gen_params_t gp = {
             .temperature = getenv("MLXASM_TEMP") ? (float)atof(getenv("MLXASM_TEMP")) : 0.0f,
             .top_p = 0.95f, .top_k = 20, .presence_penalty = 0.0f,
