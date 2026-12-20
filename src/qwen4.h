@@ -55,6 +55,10 @@ size_t       q4_engine_detokenize(const q4_engine_t *eng, int32_t id,
 int          q4_engine_generate(q4_engine_t *eng, const int32_t *prompt_ids, size_t n_prompt,
                                 const q4_gen_params_t *params, q4_token_cb cb, void *user_ctx,
                                 q4_gen_stats_t *out_stats);
+int          q4_engine_generate_batch(q4_engine_t *eng, int batch_size,
+                                      const int32_t *prompt_ids, size_t n_prompt,
+                                      int max_tokens, int32_t *out_tokens,
+                                      double *out_decode_sec, double *out_decode_tps);
 
 /* CLI convenience entry point */
 int mlxasm_run_qwen4(const char *shard0_path, const char *shader_path,
