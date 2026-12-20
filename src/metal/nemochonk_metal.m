@@ -154,6 +154,10 @@ typedef struct {
     id<MTLComputePipelineState> p_matvec_q8_1r;
     id<MTLComputePipelineState> p_matvec_q8_u4_1r;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_1t;
+    id<MTLComputePipelineState> p_matvec_q4s_regmma_s4_1t;
+    id<MTLComputePipelineState> p_matvec_q4s_regmma_s4_2t;
+    id<MTLComputePipelineState> p_matvec_q4s_regmma_s8_1t;
+    id<MTLComputePipelineState> p_gemm_q4s;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t_pipe;
     id<MTLComputePipelineState> p_matvec_q8_regmma_s4_2t_t16;
@@ -824,18 +828,20 @@ static nc_lin_t nc_load_fused4(nc_ctx_t *c,
     l.K = K;
     l.N = total_N;
     l.qmode = target_q;
-    size_t qs_bytes = ((size_t)total_N * K + 15ULL) & ~15ULL;
-    size_t sc_row_bytes = (size_t)(K / 32) * 2;
+    size_t qs_row_bytes = (target_q == NC_Q_Q4S) ? (size_t)(K / 2) : (size_t)K;
+    size_t qs_bytes = ((size_t)total_N * qs_row_bytes + 15ULL) & ~15ULL;
+    size_t sc_row_bytes = (target_q == NC_Q_Q4S) ? (size_t)(K / 64) * 4 : (size_t)(K / 32) * 2;
     size_t row_bytes = (target_q == NC_Q_BF16) ? (size_t)K * 2
                      : (target_q == NC_Q_Q8)   ? (size_t)K
+                     : (target_q == NC_Q_Q4S)  ? (size_t)(K / 2)
                                                : (size_t)(K / 64) * 36;
-    size_t total_bytes = (target_q == NC_Q_Q8) ? (qs_bytes + sc_row_bytes * total_N) : (row_bytes * total_N);
+    size_t total_bytes = (target_q == NC_Q_Q8 || target_q == NC_Q_Q4S) ? (qs_bytes + sc_row_bytes * total_N) : (row_bytes * total_N);
     id<MTLBuffer> dst = [c->dev newBufferWithLength:total_bytes
                                             options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)];
     [c->owned_bufs addObject:dst];
     l.buf = dst;
     l.off = 0;
-    l.sc_off = (target_q == NC_Q_Q8) ? qs_bytes : 0;
+    l.sc_off = (target_q == NC_Q_Q8 || target_q == NC_Q_Q4S) ? qs_bytes : 0;
 
     uint32_t row_off = 0;
     for (int i = 0; i < cnt; i++) {
@@ -857,6 +863,13 @@ static nc_lin_t nc_load_fused4(nc_ctx_t *c,
                     [enc setBuffer:dst offset:(size_t)row_off * K atIndex:2];
                     [enc setBuffer:dst offset:l.sc_off + (size_t)row_off * sc_row_bytes atIndex:3];
                     [enc dispatchThreads:MTLSizeMake(K / 32, ni, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                } else if (target_q == NC_Q_Q4S) {
+                    [enc setComputePipelineState:c->p_quant_q4s];
+                    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+                    [enc setBuffer:src.buf offset:src.off atIndex:1];
+                    [enc setBuffer:dst offset:(size_t)row_off * qs_row_bytes atIndex:2];
+                    [enc setBuffer:dst offset:l.sc_off + (size_t)row_off * sc_row_bytes atIndex:3];
+                    [enc dispatchThreads:MTLSizeMake(K / 64, ni, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                 } else {
                     [enc setComputePipelineState:c->p_quant_q4a];
                     [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
@@ -970,6 +983,28 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
         [enc setBuffer:X offset:x_off atIndex:3];
         [enc setBuffer:Y offset:y_off atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    } else if (w->qmode == NC_Q_Q4S && T <= 16 && (w->K % 64 == 0)) {
+        uint32_t gy = (T + 7) / 8;
+        id<MTLComputePipelineState> pso;
+        uint32_t gx, tg = 128;
+        if (w->N <= 1024) {
+            pso = c->p_matvec_q4s_regmma_s8_1t;
+            gx = (w->N + 7) / 8;
+            tg = 256;
+        } else if (w->N <= 3072) {
+            pso = c->p_matvec_q4s_regmma_s4_1t;
+            gx = (w->N + 7) / 8;
+        } else {
+            pso = c->p_matvec_q4s_regmma_s4_2t;
+            gx = (w->N + 15) / 16;
+        }
+        [enc setComputePipelineState:pso];
+        [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+        [enc setBuffer:w->buf offset:w->off atIndex:1];
+        [enc setBuffer:w->buf offset:w->sc_off atIndex:2];
+        [enc setBuffer:X offset:x_off atIndex:3];
+        [enc setBuffer:Y offset:y_off atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
     } else if (w->qmode == NC_Q_BF16 && T <= 16) {
         uint32_t gy = (T + 3) / 4;
         if (w->N <= 512) {
@@ -1009,8 +1044,8 @@ static void nc_enc_linear(nc_ctx_t *c, id<MTLComputeCommandEncoder> enc,
             [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
     } else {
-        if (w->qmode == NC_Q_Q8) {
-            [enc setComputePipelineState:c->p_gemm_q8];
+        if (w->qmode == NC_Q_Q8 || w->qmode == NC_Q_Q4S) {
+            [enc setComputePipelineState:(w->qmode == NC_Q_Q4S ? c->p_gemm_q4s : c->p_gemm_q8)];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:w->buf offset:w->off atIndex:1];
             [enc setBuffer:w->buf offset:w->sc_off atIndex:2];
@@ -1327,6 +1362,10 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
     c->p_matvec_q8_1r = nc_make_pso(c, "nc_matvec_q8_1r");
     c->p_matvec_q8_u4_1r = nc_make_pso(c, "nc_matvec_q8_u4_1r");
     c->p_matvec_q8_regmma_s4_1t = nc_make_pso(c, "nc_matvec_q8_regmma_s4_1t");
+    c->p_matvec_q4s_regmma_s4_1t = nc_make_pso(c, "nc_matvec_q4s_regmma_s4_1t");
+    c->p_matvec_q4s_regmma_s4_2t = nc_make_pso(c, "nc_matvec_q4s_regmma_s4_2t");
+    c->p_matvec_q4s_regmma_s8_1t = nc_make_pso(c, "nc_matvec_q4s_regmma_s8_1t");
+    c->p_gemm_q4s = nc_make_pso(c, "nc_gemm_q4s");
     c->p_matvec_q8_regmma_s4_2t = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t");
     c->p_matvec_q8_regmma_s4_2t_pipe = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t_pipe");
     c->p_matvec_q8_regmma_s4_2t_t16 = nc_make_pso(c, "nc_matvec_q8_regmma_s4_2t_t16");
@@ -1498,20 +1537,25 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
         ly->attn_norm = nc_pack_small(c, kn);
 
         if (ch == 'M') {
+            int q4s_dense = 2;
+            const char *q4s_env = getenv("MLXASM_NC_Q4S_DENSE");
+            if (q4s_env && q4s_env[0] != '\0') q4s_dense = atoi(q4s_env);
+            nc_qmode_t q_qkv = (c->qmode == NC_Q_Q8 && q4s_dense >= 1) ? NC_Q_Q4S : c->qmode;
+            nc_qmode_t q_wo  = (c->qmode == NC_Q_Q8 && q4s_dense >= 2) ? NC_Q_Q4S : c->qmode;
             ly->gdp_idx = c->n_gdp;
             c->gdp_layers[c->n_gdp++] = li;
             snprintf(kn0, sizeof(kn0), "layers.%d.attention.wq.weight", li);
             snprintf(kn1, sizeof(kn1), "layers.%d.attention.wk.weight", li);
             snprintf(kn2, sizeof(kn2), "layers.%d.attention.wv.weight", li);
             snprintf(kn3, sizeof(kn3), "layers.%d.attention.wo_gate.weight", li);
-            ly->wqkv_gate = nc_load_fused4(c, kn0, kn1, kn2, kn3, c->qmode);
+            ly->wqkv_gate = nc_load_fused4(c, kn0, kn1, kn2, kn3, q_qkv);
 
             snprintf(kn0, sizeof(kn0), "layers.%d.attention.w_decay.weight", li);
             snprintf(kn1, sizeof(kn1), "layers.%d.attention.w_beta.weight", li);
             ly->w_decay = nc_load_fused4(c, kn0, kn1, NULL, NULL, NC_Q_BF16);
 
             snprintf(kn, sizeof(kn), "layers.%d.attention.wo.weight", li);
-            ly->wo = nc_load_lin(c, kn, c->qmode);
+            ly->wo = nc_load_lin(c, kn, q_wo);
 
             snprintf(kn, sizeof(kn), "layers.%d.attention.q_conv1d.weight", li);
             ly->q_conv = nc_pack_small(c, kn);
@@ -1531,13 +1575,18 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
             ly->gdp_conv = [c->dev newBufferWithLength:(size_t)NC_MAX_SLOTS * NC_GDP_QKV_C * 3 * sizeof(float)
                                                options:uopts];
         } else {
+            int q4s_dense = 2;
+            const char *q4s_env = getenv("MLXASM_NC_Q4S_DENSE");
+            if (q4s_env && q4s_env[0] != '\0') q4s_dense = atoi(q4s_env);
+            nc_qmode_t q_qkv = (c->qmode == NC_Q_Q8 && q4s_dense >= 1) ? NC_Q_Q4S : c->qmode;
+            nc_qmode_t q_wo  = (c->qmode == NC_Q_Q8 && q4s_dense >= 2) ? NC_Q_Q4S : c->qmode;
             snprintf(kn0, sizeof(kn0), "layers.%d.attention.wq.weight", li);
             snprintf(kn1, sizeof(kn1), "layers.%d.attention.wk.weight", li);
             snprintf(kn2, sizeof(kn2), "layers.%d.attention.wv.weight", li);
-            ly->wqkv_gate = nc_load_fused4(c, kn0, kn1, kn2, NULL, c->qmode);
+            ly->wqkv_gate = nc_load_fused4(c, kn0, kn1, kn2, NULL, q_qkv);
 
             snprintf(kn, sizeof(kn), "layers.%d.attention.wo.weight", li);
-            ly->wo = nc_load_lin(c, kn, c->qmode);
+            ly->wo = nc_load_lin(c, kn, q_wo);
 
             ly->kv_mode = c->kv_mode;
             if (c->kv_mode == NC_KV_FP16) {
@@ -1582,10 +1631,14 @@ static int nc_init(nc_ctx_t *c, const char *model_dir, const char *shader_path,
             ly->lat_norm = nc_pack_small(c, kn);
             snprintf(kn, sizeof(kn), "layers.%d.routed_expert_up_proj.weight", li);
             ly->lat_up = nc_load_lin(c, kn, c->qmode == NC_Q_BF16 ? NC_Q_BF16 : NC_Q_Q8);
+            int q4s_dense = 2;
+            const char *q4s_env = getenv("MLXASM_NC_Q4S_DENSE");
+            if (q4s_env && q4s_env[0] != '\0') q4s_dense = atoi(q4s_env);
+            nc_qmode_t q_sh = (c->qmode == NC_Q_Q8 && q4s_dense >= 1) ? NC_Q_Q4S : c->qmode;
             snprintf(kn, sizeof(kn), "layers.%d.shared_experts.w1.weight", li);
-            ly->sh_w1 = nc_load_lin(c, kn, c->qmode);
+            ly->sh_w1 = nc_load_lin(c, kn, q_sh);
             snprintf(kn, sizeof(kn), "layers.%d.shared_experts.w2.weight", li);
-            ly->sh_w2 = nc_load_lin(c, kn, c->qmode);
+            ly->sh_w2 = nc_load_lin(c, kn, q_sh);
 
             snprintf(kn, sizeof(kn), "layers.%d", li);
             if (nc_load_layer_experts_prefix(c, ly, kn) != 0) return -1;
