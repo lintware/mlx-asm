@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 236" width="960" height="236" role="img" aria-label="mlx-asm headline numbers: 492.0 tok/s NemoChonk-Nano-95B-A7B B=8, 448.6 tok/s Qwen4-35B-A3B peak JSON, 341.4 tok/s Qwen3-0.6B Metal 3 decode, 89 KB Linux binary">
+<defs><linearGradient id="metal" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="0.55" stop-color="#d8dbe0"/><stop offset="1" stop-color="#9da2ab"/></linearGradient></defs>
+<rect x="0.75" y="0.75" width="958.5" height="234.5" rx="20" fill="#17181a" stroke="#2c2e33" stroke-width="1.5"/>
+<text x="40" y="56" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.2">NEMOCHONK-NANO-95B-A7B</text>
+<text x="40" y="116" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="700"><tspan font-size="50" letter-spacing="-1.5" fill="url(#metal)">492.0</tspan><tspan dx="7" font-size="15" font-weight="600" fill="#8b9099">tok/s</tspan></text>
+<text x="40" y="142" fill="#f2f3f5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600">B=8 decode, MTP3 + SAM</text>
+<text x="40" y="161" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="11">477.5 tok/s pure AR</text>
+<line x1="246" y1="44" x2="246" y2="160" stroke="#292b30" stroke-width="1"/>
+<text x="260" y="56" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.2">QWEN4-35B-A3B + DFLASH2</text>
+<text x="260" y="116" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="700"><tspan font-size="50" letter-spacing="-1.5" fill="url(#metal)">448.6</tspan><tspan dx="7" font-size="15" font-weight="600" fill="#8b9099">tok/s</tspan></text>
+<text x="260" y="142" fill="#f2f3f5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Peak structured JSON</text>
+<text x="260" y="161" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="11">320.2 tok/s live coding</text>
+<line x1="466" y1="44" x2="466" y2="160" stroke="#292b30" stroke-width="1"/>
+<text x="480" y="56" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.2">QWEN3-0.6B · METAL 3</text>
+<text x="480" y="116" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="700"><tspan font-size="50" letter-spacing="-1.5" fill="url(#metal)">341.4</tspan><tspan dx="7" font-size="15" font-weight="600" fill="#8b9099">tok/s</tspan></text>
+<text x="480" y="142" fill="#f2f3f5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Dense Q8_0 decode</text>
+<text x="480" y="161" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="11">1,060.7 tok/s prefill</text>
+<line x1="686" y1="44" x2="686" y2="160" stroke="#292b30" stroke-width="1"/>
+<text x="700" y="56" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.2">LINUX X86-64 BINARY</text>
+<text x="700" y="116" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="700"><tspan font-size="50" letter-spacing="-1.5" fill="url(#metal)">89</tspan><tspan dx="7" font-size="15" font-weight="600" fill="#8b9099">KB</tspan></text>
+<text x="700" y="142" fill="#f2f3f5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600">Zero dependencies</text>
+<text x="700" y="161" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="11">C11 + assembly, mmap GGUF</text>
+<line x1="40" y1="186" x2="920" y2="186" stroke="#292b30" stroke-width="1"/>
+<text x="40" y="210" fill="#8b9099" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1.2">APPLE M3 ULTRA · 60-CORE METAL 3 · 96 GB</text>
+<text x="920" y="210" fill="#b6bac1" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, 'JetBrains Mono', Consolas, monospace" font-size="10.5" font-weight="600" text-anchor="end" letter-spacing="1.2">6/6 DECODE WINS VS FIRELANG V0.3.90, STRICT PURE AR</text>
+</svg>
