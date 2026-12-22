@@ -4,7 +4,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const gguf_tensor_t *must_find(const gguf_file_t *g, const char *name, uint32_t expect_type)
+/* `rows` is 0 for vectors. GGUF stores the innermost dimension first. */
+static int has_shape(const gguf_tensor_t *t, uint32_t cols, uint32_t rows)
+{
+    uint64_t n = 1;
+    for (uint32_t d = rows ? 2 : 1; d < t->ndims; d++) n *= t->dims[d];
+    if (n == 1 && t->ndims >= (rows ? 2u : 1u) && t->dims[0] == cols && (!rows || t->dims[1] == rows)) return 1;
+    fprintf(stderr, "model: tensor %s has an unexpected shape\n", t->name);
+    return 0;
+}
+
+static const gguf_tensor_t *must_find(const gguf_file_t *g, const char *name, uint32_t expect_type, uint32_t cols)
 {
     const gguf_tensor_t *t = gguf_find_tensor(g, name);
     if (!t) {
@@ -15,7 +25,7 @@ static const gguf_tensor_t *must_find(const gguf_file_t *g, const char *name, ui
         fprintf(stderr, "model: tensor %s has type %u (expected %u)\n", name, t->ggml_type, expect_type);
         return NULL;
     }
-    return t;
+    return has_shape(t, cols, 0) ? t : NULL;
 }
 
 static int is_supported_weight_type(uint32_t t)
@@ -24,7 +34,7 @@ static int is_supported_weight_type(uint32_t t)
            t == GGUF_TYPE_F16  || t == GGUF_TYPE_BF16 || t == GGUF_TYPE_F32;
 }
 
-static const gguf_tensor_t *must_find_weight(const gguf_file_t *g, const char *name)
+static const gguf_tensor_t *must_find_weight(const gguf_file_t *g, const char *name, uint32_t cols, uint32_t rows)
 {
     const gguf_tensor_t *t = gguf_find_tensor(g, name);
     if (!t) {
@@ -35,7 +45,7 @@ static const gguf_tensor_t *must_find_weight(const gguf_file_t *g, const char *n
         fprintf(stderr, "model: tensor %s has unsupported type %u\n", name, t->ggml_type);
         return NULL;
     }
-    return t;
+    return has_shape(t, cols, rows) ? t : NULL;
 }
 
 static size_t weight_bytes_of(const gguf_tensor_t *t)
@@ -67,9 +77,29 @@ static const float *bind_f32(const gguf_file_t *g, const gguf_tensor_t *t, size_
     return (const float *)gguf_tensor_data(g, t);
 }
 
+static int hparams_valid(const gguf_file_t *g, uint32_t max_seq)
+{
+    return g->n_layers >= 1 && g->n_layers <= 1024 &&
+           g->n_embd >= 32 && g->n_embd <= 65536 && g->n_embd % 32 == 0 &&
+           g->n_ff >= 32 && g->n_ff <= 1048576 && g->n_ff % 32 == 0 &&
+           g->n_heads >= 1 && g->n_heads <= 1024 &&
+           g->n_kv_heads >= 1 && g->n_kv_heads <= g->n_heads && g->n_heads % g->n_kv_heads == 0 &&
+           g->head_dim >= 2 && g->head_dim <= 4096 && g->head_dim % 2 == 0 &&
+           (g->n_heads * g->head_dim) % 32 == 0 &&
+           g->vocab_size >= 1 && g->token_ptrs &&
+           g->eos_id < g->vocab_size &&
+           isfinite(g->rope_theta) && g->rope_theta > 0.0f &&
+           isfinite(g->rms_eps) && g->rms_eps > 0.0f &&
+           max_seq >= 1 && max_seq <= (1u << 20);
+}
+
 int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
 {
     memset(m, 0, sizeof(*m));
+    if (!hparams_valid(g, max_seq)) {
+        fprintf(stderr, "model: missing or unsupported hyperparameters\n");
+        return -1;
+    }
     m->g = g;
     m->n_layers = g->n_layers;
     m->n_embd = g->n_embd;
@@ -85,14 +115,15 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
     m->rms_eps = g->rms_eps;
 
     m->all_q8_0 = 1;
-    const gguf_tensor_t *t_embd = must_find_weight(g, "token_embd.weight");
-    const gguf_tensor_t *t_out_norm = must_find(g, "output_norm.weight", GGUF_TYPE_F32);
+    const gguf_tensor_t *t_embd = must_find_weight(g, "token_embd.weight", m->n_embd, m->vocab_size);
+    const gguf_tensor_t *t_out_norm = must_find(g, "output_norm.weight", GGUF_TYPE_F32, m->n_embd);
     const gguf_tensor_t *t_lm = gguf_find_tensor(g, "output.weight");
     if (!t_embd || !t_out_norm) return -1;
+    if (t_lm && !(t_lm = must_find_weight(g, "output.weight", m->n_embd, m->vocab_size))) return -1;
 
     m->tok_embd_g = bind_weight(g, t_embd, &m->off_tok_embd, &m->total_q8_bytes, &m->all_q8_0);
     m->tok_embd = (const ai_block_q8_0 *)m->tok_embd_g.data;
-    if (t_lm && is_supported_weight_type(t_lm->ggml_type)) {
+    if (t_lm) {
         m->lm_head_g = bind_weight(g, t_lm, &m->off_lm_head, &m->total_q8_bytes, &m->all_q8_0);
         m->lm_head = (const ai_block_q8_0 *)m->lm_head_g.data;
     } else {
@@ -111,50 +142,56 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
         const gguf_tensor_t *t;
 
         snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_F32))) goto fail;
+        if (!(t = must_find(g, name, GGUF_TYPE_F32, m->n_embd))) goto fail;
         L->attn_norm = bind_f32(g, t, &L->off_attn_norm);
 
         snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
-        if (!(t = must_find(g, name, GGUF_TYPE_F32))) goto fail;
+        if (!(t = must_find(g, name, GGUF_TYPE_F32, m->n_embd))) goto fail;
         L->ffn_norm = bind_f32(g, t, &L->off_ffn_norm);
 
         snprintf(name, sizeof(name), "blk.%u.attn_q_norm.weight", l);
-        if ((t = gguf_find_tensor(g, name)) != NULL) L->attn_q_norm = bind_f32(g, t, &L->off_q_norm);
+        if (gguf_find_tensor(g, name)) {
+            if (!(t = must_find(g, name, GGUF_TYPE_F32, m->head_dim))) goto fail;
+            L->attn_q_norm = bind_f32(g, t, &L->off_q_norm);
+        }
         snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
-        if ((t = gguf_find_tensor(g, name)) != NULL) L->attn_k_norm = bind_f32(g, t, &L->off_k_norm);
+        if (gguf_find_tensor(g, name)) {
+            if (!(t = must_find(g, name, GGUF_TYPE_F32, m->head_dim))) goto fail;
+            L->attn_k_norm = bind_f32(g, t, &L->off_k_norm);
+        }
 
         snprintf(name, sizeof(name), "blk.%u.attn_q.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->n_embd, m->q_dim))) goto fail;
         L->wq_g = bind_weight(g, t, &L->off_wq, &m->total_q8_bytes, &m->all_q8_0);
         L->wq = (const ai_block_q8_0 *)L->wq_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.attn_k.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->n_embd, m->kv_dim))) goto fail;
         L->wk_g = bind_weight(g, t, &L->off_wk, &m->total_q8_bytes, &m->all_q8_0);
         L->wk = (const ai_block_q8_0 *)L->wk_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.attn_v.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->n_embd, m->kv_dim))) goto fail;
         L->wv_g = bind_weight(g, t, &L->off_wv, &m->total_q8_bytes, &m->all_q8_0);
         L->wv = (const ai_block_q8_0 *)L->wv_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.attn_output.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->q_dim, m->n_embd))) goto fail;
         L->wo_g = bind_weight(g, t, &L->off_wo, &m->total_q8_bytes, &m->all_q8_0);
         L->wo = (const ai_block_q8_0 *)L->wo_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->n_embd, m->n_ff))) goto fail;
         L->wgate_g = bind_weight(g, t, &L->off_wgate, &m->total_q8_bytes, &m->all_q8_0);
         L->wgate = (const ai_block_q8_0 *)L->wgate_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->n_embd, m->n_ff))) goto fail;
         L->wup_g = bind_weight(g, t, &L->off_wup, &m->total_q8_bytes, &m->all_q8_0);
         L->wup = (const ai_block_q8_0 *)L->wup_g.data;
 
         snprintf(name, sizeof(name), "blk.%u.ffn_down.weight", l);
-        if (!(t = must_find_weight(g, name))) goto fail;
+        if (!(t = must_find_weight(g, name, m->n_ff, m->n_embd))) goto fail;
         L->wdown_g = bind_weight(g, t, &L->off_wdown, &m->total_q8_bytes, &m->all_q8_0);
         L->wdown = (const ai_block_q8_0 *)L->wdown_g.data;
     }
@@ -180,6 +217,7 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
     m->rope_inv_freq = malloc(half * sizeof(float));
     m->rope_cos      = malloc(half * sizeof(float));
     m->rope_sin      = malloc(half * sizeof(float));
+    if (!m->rope_inv_freq || !m->rope_cos || !m->rope_sin) goto fail;
     for (uint32_t i = 0; i < half; i++) {
         m->rope_inv_freq[i] = powf(m->rope_theta, -2.0f * (float)i / (float)m->head_dim);
     }
@@ -187,6 +225,11 @@ int ai_model_init(ai_model_t *m, const gguf_file_t *g, uint32_t max_seq)
     size_t kv_elems = (size_t)m->n_layers * m->max_seq * m->kv_dim;
     m->k_cache = calloc(kv_elems, sizeof(float));
     m->v_cache = calloc(kv_elems, sizeof(float));
+    if (!m->x || !m->xn || !m->q || !m->k || !m->v || !m->attn_out || !m->gate || !m->up ||
+        !m->tmp || !m->scores || !m->logits || !m->xq8 || !m->k_cache || !m->v_cache) {
+        fprintf(stderr, "model: out of memory\n");
+        goto fail;
+    }
     return 0;
 
 fail:
