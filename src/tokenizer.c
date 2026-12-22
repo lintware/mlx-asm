@@ -93,6 +93,13 @@ static int32_t merge_lookup(const ai_tokenizer_t *tok, const char *a, size_t ale
     }
 }
 
+/* GGUF token types matched verbatim in text and stored as raw UTF-8:
+   control (3) and user-defined (4, e.g. <think> in Qwen3). */
+static int is_special_type(int32_t type)
+{
+    return type == 3 || type == 4;
+}
+
 static int cmp_special_desc(const void *a, const void *b)
 {
     const ai_special_tok_t *sa = (const ai_special_tok_t *)a;
@@ -132,17 +139,17 @@ int ai_tokenizer_init(ai_tokenizer_t *tok, const gguf_file_t *g)
         tok->merge_tab[slot] = (int32_t)rank;
     }
 
-    /* Collect all control/special tokens (token_type == 3 in GGUF) sorted longest-first */
+    /* Collect all control and user-defined tokens sorted longest-first */
     if (g->token_types) {
         size_t n_sp = 0;
         for (uint32_t id = 0; id < g->vocab_size; id++) {
-            if (g->token_types[id] == 3 && g->token_lens[id] > 0) n_sp++;
+            if (is_special_type(g->token_types[id]) && g->token_lens[id] > 0) n_sp++;
         }
         if (n_sp > 0) {
             tok->specials = malloc(n_sp * sizeof(ai_special_tok_t));
             size_t k = 0;
             for (uint32_t id = 0; id < g->vocab_size; id++) {
-                if (g->token_types[id] == 3 && g->token_lens[id] > 0) {
+                if (is_special_type(g->token_types[id]) && g->token_lens[id] > 0) {
                     tok->specials[k].str = g->token_ptrs[id];
                     tok->specials[k].len = g->token_lens[id];
                     tok->specials[k].id  = (int32_t)id;
@@ -634,10 +641,10 @@ size_t ai_tokenizer_decode_piece(const ai_tokenizer_t *tok, int32_t id,
                                  char *buf, size_t buf_cap)
 {
     if (id < 0 || (uint32_t)id >= tok->g->vocab_size) return 0;
-    /* Control/special tokens (token_type == 3 in GGUF) print raw */
+    /* Control and user-defined tokens print raw */
     const char *s = tok->g->token_ptrs[id];
     uint32_t len = tok->g->token_lens[id];
-    if (tok->g->token_types && tok->g->token_types[id] == 3) {
+    if (tok->g->token_types && is_special_type(tok->g->token_types[id])) {
         size_t n = len < buf_cap ? len : buf_cap;
         memcpy(buf, s, n);
         return n;
