@@ -1141,6 +1141,54 @@ static void *q4_ple_warm_thread(void *arg)
     return NULL;
 }
 
+typedef struct {
+    double w, x, y, xx, xy;
+} q4_cost_fit_t;
+
+static double q4_cost_fit_spread(const q4_cost_fit_t *f) {
+    if (f->w < 1.0) return 0.0;
+    double mx = f->x / f->w;
+    return f->xx / f->w - mx * mx;
+}
+
+static int q4_cost_fit_line(const q4_cost_fit_t *f, double *out_a, double *out_b) {
+    if (f->w < 1.0) return 0;
+    double mx = f->x / f->w, my = f->y / f->w;
+    double var = q4_cost_fit_spread(f);
+    double shape_b = my * 0.10 / (1.0 + 0.10 * (mx - 1.0));
+    double a = my - shape_b * mx, b = shape_b;
+    int measured = 0;
+    if (f->w >= 4.0 && var >= 1.0) {
+        double fb = (f->xy / f->w - mx * my) / var;
+        double fa = my - fb * mx;
+        if (fb >= 0.0 && fa + fb >= 0.15 * my) { a = fa; b = fb; measured = 1; }
+    }
+    *out_a = a; *out_b = b;
+    return measured ? 2 : 1;
+}
+
+static void q4_cost_fit_observe(q4_cost_fit_t *f, double rows, double ms) {
+    double a = 0.0, b = 0.0;
+    if (q4_cost_fit_line(f, &a, &b) == 2) {
+        double cap = 1.5 * (a + b * rows);
+        if (ms > cap) ms = cap;
+    }
+    const double keep = 0.97;
+    f->w = f->w * keep + 1.0;
+    f->x = f->x * keep + rows;
+    f->y = f->y * keep + ms;
+    f->xx = f->xx * keep + rows * rows;
+    f->xy = f->xy * keep + rows * ms;
+}
+
+static int q4_cost_fit_table(const q4_cost_fit_t *f, double *ms_by_draft, int n) {
+    double a = 0.0, b = 0.0;
+    int state = q4_cost_fit_line(f, &a, &b);
+    if (state == 0) return 0;
+    for (int i = 0; i < n; i++) ms_by_draft[i] = a + b * (double)(i + 1);
+    return state;
+}
+
 static int q4_engine_build_gen_block(
     q4_engine_t *eng,
     id<MTLDevice> dev, id<MTLCommandQueue> queue,
@@ -1903,6 +1951,13 @@ static int q4_engine_build_gen_block(
             if (tq4_mmap && tq4_mmap != MAP_FAILED) {
                 madvise(tq4_mmap, total_file, MADV_WILLNEED);
                 tq4_mmap_sz = total_file;
+                if (getenv("MLXASM_NO_WIRE") == NULL) {
+                    double tw0 = q4_now_sec();
+                    int wired = (mlock(tq4_mmap, total_file) == 0);
+                    fprintf(stderr, "[TARGET_Q4] %s %.2f GB of weights in %.2fs\n",
+                            wired ? "Wired" : "Could not wire (left pageable)",
+                            (double)total_file / (1024.0 * 1024.0 * 1024.0), q4_now_sec() - tw0);
+                }
                 b_tq4_wins = [NSMutableArray arrayWithCapacity:4];
                 q4_layer_t *ml = eng->layers;
                 for (int w = 0; w < 4; w++) {
@@ -4600,8 +4655,14 @@ static int q4_engine_build_gen_block(
 
     /* Lossless E-cut (hardcoded M3 Ultra prior or Online GPU-Timestamp EMA via MLXASM_EMA_ECUT=1!)
        On Q4A, nt=8 verify is nearly flat (~14.6-15.0ms) and Single-Sync pre-encodes nt=8, so full n_draft wins by default. */
-    const int use_dcut = (getenv("MLXASM_NO_DCUT") == NULL) && (!use_target_q4 || getenv("MLXASM_FORCE_DCUT") != NULL);
     const int use_ema_ecut = (getenv("MLXASM_EMA_ECUT") != NULL && atoi(getenv("MLXASM_EMA_ECUT")) != 0);
+    const int use_cost_fit = (!use_ema_ecut && getenv("MLXASM_NO_COST_FIT") == NULL);
+    const int dcut_fixed = (getenv("MLXASM_NO_DCUT") == NULL) && (!use_target_q4 || getenv("MLXASM_FORCE_DCUT") != NULL);
+    const int dcut_auto = (use_cost_fit && !dcut_fixed && getenv("MLXASM_NO_DCUT") == NULL &&
+                           (getenv("MLXASM_DCUT_AUTO") == NULL || atoi(getenv("MLXASM_DCUT_AUTO")) != 0));
+    __block int use_dcut = dcut_fixed;
+    q4_cost_fit_t *cost_fit = calloc(1, sizeof(q4_cost_fit_t));
+    const uint32_t pf_short_max = getenv("MLXASM_PF_SHORT_MAX") ? (uint32_t)atoi(getenv("MLXASM_PF_SHORT_MAX")) : 96u;
     const char *ema_log_path = getenv("MLXASM_EMA_LOG");
     static const double est_verify_ms_init[16] = {
          9.0, 12.2, 13.0, 13.8, 14.3, 14.7, 15.0, 15.2,
@@ -4798,6 +4859,7 @@ static int q4_engine_build_gen_block(
         free(seen_buf);
         free(seen_list);
         free(ema_v_ms);
+        free(cost_fit);
         if (sam) {
             nc_sam_free(sam);
             free(sam);
@@ -4962,9 +5024,10 @@ static int q4_engine_build_gen_block(
     size_t idx = cached_prefix;
     while (idx < n_prompt) {
         size_t rem_p = n_prompt - idx;
-        if (no_tiled_pf || hc_is_q4 || rem_p <= 16) {
-            /* Short tail (<= 16 tokens): use exact pure-FP32 verify path (0.000 KL!) */
-            uint32_t chunk = (uint32_t)((rem_p > 8) ? 8 : rem_p);
+        const int pf_short = (n_prompt - cached_prefix <= pf_short_max);
+        if (no_tiled_pf || hc_is_q4 || rem_p <= 16 || pf_short) {
+            uint32_t chunk_max = pf_short ? 16u : 8u;
+            uint32_t chunk = (uint32_t)((rem_p > chunk_max) ? chunk_max : rem_p);
             int is_last = (idx + chunk == n_prompt);
             fill_ple_parallel(prompt_ids + idx, chunk);
 
@@ -5646,6 +5709,10 @@ static int q4_engine_build_gen_block(
     /* Reset online E-cut latency model per request so long-context / short-context never poison each other */
     for (int ei = 0; ei < 16; ei++) ema_v_ms[ei] = est_verify_ms_init[ei];
     ema_d_ms = 2.0;
+    int cost_state = use_cost_fit ? q4_cost_fit_table(cost_fit, ema_v_ms, 16) : 0;
+    if (use_cost_fit) ema_d_ms = 0.0;
+    if (dcut_auto) use_dcut = (cost_state == 2 && ema_v_ms[7] - ema_v_ms[0] > 0.5 * ema_v_ms[0]);
+    int cost_probe_left = (use_cost_fit && cost_state != 2) ? 2 : 0;
 
     typedef struct {
         uint32_t nt, pos0, eos_id, B, max_emit_rem, top_k, n_q, pad0;
@@ -5674,6 +5741,11 @@ static int q4_engine_build_gen_block(
         uint32_t max_r = (rem > 1) ? ((avail_draft < rem - 1) ? avail_draft : (rem - 1)) : 0;
         double pred_draft_acc = 0.0;
         uint32_t use_draft = use_tree ? (tree_nt - 1u) : pick_dcut_r(draft_conf, max_r, draft_from_suffix, &pred_draft_acc);
+        if (cost_probe_left > 0 && !use_tree && !draft_from_suffix && use_draft > 1 && rounds >= 2 && (rounds & 1) == 0) {
+            use_draft = 1;
+            pred_draft_acc = 0.0;
+            cost_probe_left--;
+        }
         uint32_t nt = use_tree ? tree_nt : (use_draft + 1);
         last_nt = nt;
 
@@ -5881,6 +5953,11 @@ static int q4_engine_build_gen_block(
             verify_gpu_sec += v_ms * 1e-3;
         }
         if (ran_ss) ssm_cur ^= 1;
+        if (use_cost_fit && !use_tree && v_ms > 0.5 && v_ms < 1000.0) {
+            q4_cost_fit_observe(cost_fit, (double)nt, v_ms);
+            cost_state = q4_cost_fit_table(cost_fit, ema_v_ms, 16);
+            if (dcut_auto && !use_dcut && cost_state == 2 && ema_v_ms[7] - ema_v_ms[0] > 0.5 * ema_v_ms[0]) use_dcut = 1;
+        }
         if (use_ema_ecut && use_draft < 16 && v_ms > 0.5 && v_ms < 200.0) {
             double pure_v = ran_ss ? (v_ms - ema_d_ms) : v_ms;
             if (pure_v < 2.0) pure_v = 2.0;
