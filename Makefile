@@ -60,7 +60,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test test-gguf bench bench-0.8b clean
+.PHONY: all test test-gguf test-server bench bench-0.8b clean
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -111,6 +111,9 @@ $(BUILD)/ngram_sam.o: src/ngram_sam.c src/ngram_sam.h | $(BUILD)
 $(BUILD)/server.o: src/server.c src/qwen4.h src/nemochonk.h src/web_ui.h | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-overlength-strings -Isrc -c $< -o $@
 
+$(BUILD)/test_server_parse: tests/test_server_parse.c src/server.c $(KERNEL_OBJ) $(filter-out $(BUILD)/server.o,$(MODEL_OBJ))
+	$(CC) $(CFLAGS) -Wno-overlength-strings -Isrc $(filter-out src/server.c,$^) $(LDFLAGS) -o $@
+
 $(BUILD)/gguf.o: src/gguf.c src/gguf.h src/kernels.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
@@ -142,6 +145,10 @@ test: $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer
 	$(BUILD)/test_dot
 	$(BUILD)/test_kernels
 	$(BUILD)/test_tokenizer
+	$(if $(METAL_OBJ),$(MAKE) test-server)
+
+test-server: $(BUILD)/test_server_parse
+	$(BUILD)/test_server_parse
 
 # Needs Python 3; uses generated files, no model download.
 test-gguf: $(BUILD)/mlx-asm

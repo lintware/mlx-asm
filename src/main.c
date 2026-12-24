@@ -121,7 +121,7 @@ static void usage(const char *prog)
         "  -n <tokens>     Max new tokens (default: 48)\n"
         "  --backend <B>   ref | cvec | asm | metal (default: asm)\n"
         "  --threads <N>   CPU threads for asm backend (default: 4)\n"
-        "  --draft <path>  Optional DFlash2 Q8_0 draft GGUF for speculative decode\n"
+        "  --draft <path>  DFlash2 Q8_0 draft GGUF (optional; required for Qwen4 --serve)\n"
         "  --draft-n <N>   Draft tokens per step (1..7, default: 7)\n"
         "  --serve         Start HTTP/SSE API + Live SVG Studio & Chat web UI\n"
         "  --host <ip>     Bind address for --serve (default: 0.0.0.0)\n"
@@ -219,6 +219,10 @@ int main(int argc, char **argv)
     if (strcmp(g.arch, "qwen4exp") == 0) {
         gguf_close(&g);
         if (serve) {
+            if (!draft_path || !draft_path[0]) {
+                fprintf(stderr, "mlx-asm: --serve with a Qwen4 model currently requires --draft <DFlash2 GGUF>\n");
+                return 1;
+            }
             return mlxasm_serve_qwen4(model_path, "src/metal/qwen4_spec.metal",
                                       draft_path, host, port, max_ctx, n_draft) == 0 ? 0 : 1;
         }

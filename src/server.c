@@ -644,6 +644,77 @@ static const char *parse_msg_tool_calls(const char *p, chat_msg_t *m)
     return NULL;
 }
 
+/* Anthropic /v1/messages content array: text -> content, thinking -> reasoning, tool_use -> tool call,
+   tool_result -> collected for separate "tool" messages. Without this, history loses every tool call
+   and the model learns from its own past turns that it announces a step and then ends the turn. */
+typedef struct { sbuf_t *bufs; char **ids; size_t n, cap; } tool_results_t;
+
+static const char *parse_anthropic_blocks(const char *p, sbuf_t *content, sbuf_t *reasoning,
+                                          chat_msg_t *m, tool_results_t *res, int *has_images)
+{
+    p = js_skip_ws(p);
+    if (*p != '[') return js_skip_val(p);
+    p = js_skip_ws(p + 1);
+    if (*p == ']') return p + 1;
+    while (*p) {
+        p = js_skip_ws(p);
+        if (*p != '{') return NULL;
+        p++;
+        sbuf_t type, text, think, id, name, input, result;
+        sb_init(&type, 16); sb_init(&text, 64); sb_init(&think, 64); sb_init(&id, 32);
+        sb_init(&name, 32); sb_init(&input, 64); sb_init(&result, 64);
+        while (p && *p) {
+            p = js_skip_ws(p);
+            if (*p == '}') { p++; break; }
+            sbuf_t k; sb_init(&k, 32);
+            p = js_parse_str(p, &k);
+            if (p) { p = js_skip_ws(p); p = (*p == ':') ? js_skip_ws(p + 1) : NULL; }
+            if (!p) { sb_free(&k); break; }
+            if (strcmp(k.data, "type") == 0 && *p == '\"')                 p = js_parse_str(p, &type);
+            else if (strcmp(k.data, "text") == 0 && *p == '\"')            p = js_parse_str(p, &text);
+            else if (strcmp(k.data, "thinking") == 0 && *p == '\"')        p = js_parse_str(p, &think);
+            else if ((strcmp(k.data, "id") == 0 || strcmp(k.data, "tool_use_id") == 0) && *p == '\"') p = js_parse_str(p, &id);
+            else if (strcmp(k.data, "name") == 0 && *p == '\"')            p = js_parse_str(p, &name);
+            else if (strcmp(k.data, "content") == 0)                       p = parse_content_field(p, &result, has_images);
+            else if (strcmp(k.data, "input") == 0) {
+                const char *ve = js_skip_val(p);
+                if (ve) sb_append_n(&input, p, (size_t)(ve - p));
+                p = ve;
+            } else p = js_skip_val(p);
+            sb_free(&k);
+            if (p) { p = js_skip_ws(p); if (*p == ',') p++; }
+        }
+        if (p) {
+            const char *t = type.len ? type.data : "text";
+            if (strcmp(t, "text") == 0) sb_append_n(content, text.data, text.len);
+            else if (strcmp(t, "thinking") == 0) sb_append_n(reasoning, think.data, think.len);
+            else if (strcmp(t, "tool_use") == 0) chat_msg_add_tool_call(m, id.data, name.data, input.len ? input.data : "{}");
+            else if (strcmp(t, "tool_result") == 0) {
+                if (res->n == res->cap) {
+                    res->cap = res->cap ? res->cap * 2 : 4;
+                    res->bufs = realloc(res->bufs, res->cap * sizeof(sbuf_t));
+                    res->ids  = realloc(res->ids,  res->cap * sizeof(char *));
+                }
+                res->bufs[res->n] = result; sb_init(&result, 16); /* hand over ownership */
+                res->ids[res->n++] = strdup(id.data);
+            } else if (strcmp(t, "image") == 0 || strcmp(t, "image_url") == 0) {
+                if (has_images) *has_images = 1;
+                sb_append(content, "[image omitted: mlx-asm text-only backend]");
+            } else {
+                sb_append_n(content, text.data, text.len); /* e.g. input_text */
+            }
+        }
+        sb_free(&type); sb_free(&text); sb_free(&think); sb_free(&id);
+        sb_free(&name); sb_free(&input); sb_free(&result);
+        if (!p) return NULL;
+        p = js_skip_ws(p);
+        if (*p == ',') { p++; continue; }
+        if (*p == ']') return p + 1;
+        return NULL;
+    }
+    return NULL;
+}
+
 static int parse_chat_req(const char *json, chat_req_t *r)
 {
     memset(r, 0, sizeof(*r));
@@ -677,6 +748,7 @@ static int parse_chat_req(const char *json, chat_req_t *r)
                     sbuf_t role, content, reasoning, tcid;
                     sb_init(&role, 16); sb_init(&content, 256);
                     sb_init(&reasoning, 64); sb_init(&tcid, 32);
+                    tool_results_t res = {0};
                     while (*p) {
                         p = js_skip_ws(p);
                         if (*p == '}') { p++; break; }
@@ -689,7 +761,8 @@ static int parse_chat_req(const char *json, chat_req_t *r)
                         if (strcmp(mk.data, "role") == 0) {
                             role.len = 0; p = js_parse_str(p, &role);
                         } else if (strcmp(mk.data, "content") == 0) {
-                            p = parse_content_field(p, &content, &r->has_images);
+                            if (*p == '[') p = parse_anthropic_blocks(p, &content, &reasoning, m, &res, &r->has_images);
+                            else p = parse_content_field(p, &content, &r->has_images);
                         } else if (strcmp(mk.data, "reasoning_content") == 0 || strcmp(mk.data, "reasoning") == 0) {
                             p = parse_content_field(p, &reasoning, NULL);
                         } else if (strcmp(mk.data, "tool_call_id") == 0 && *p == '\"') {
@@ -708,12 +781,32 @@ static int parse_chat_req(const char *json, chat_req_t *r)
                     m->content      = strdup(content.data);
                     m->reasoning    = reasoning.len ? strdup(reasoning.data) : NULL;
                     m->tool_call_id = tcid.len ? strdup(tcid.data) : NULL;
+                    if (res.n > 0) {
+                        /* Anthropic tool_result blocks: one "tool" message each, then any remaining text as user */
+                        char *text = m->content;
+                        free(m->role);
+                        m->role = strdup("tool"); m->content = strdup(res.bufs[0].data);
+                        free(m->tool_call_id); m->tool_call_id = res.ids[0];
+                        for (size_t ri = 1; ri < res.n; ri++) {
+                            chat_msg_t *tm = chat_req_push_msg(r); /* may realloc: m is stale from here */
+                            tm->role = strdup("tool"); tm->content = strdup(res.bufs[ri].data);
+                            tm->tool_call_id = res.ids[ri];
+                        }
+                        if (text && text[0]) {
+                            chat_msg_t *um = chat_req_push_msg(r);
+                            um->role = strdup("user"); um->content = text;
+                        } else free(text);
+                        for (size_t ri = 0; ri < res.n; ri++) sb_free(&res.bufs[ri]);
+                    }
+                    free(res.bufs); free(res.ids);
                     sb_free(&role); sb_free(&content); sb_free(&reasoning); sb_free(&tcid);
                     p = js_skip_ws(p);
                     if (*p == ',') { p++; continue; }
                     if (*p == ']') { p++; break; }
                     sb_free(&key); return -1;
                 msg_fail:
+                    for (size_t ri = 0; ri < res.n; ri++) { sb_free(&res.bufs[ri]); free(res.ids[ri]); }
+                    free(res.bufs); free(res.ids);
                     sb_free(&role); sb_free(&content); sb_free(&reasoning); sb_free(&tcid);
                     sb_free(&key); return -1;
                 }
