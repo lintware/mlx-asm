@@ -11,11 +11,16 @@
 typedef struct {
     const uint8_t *p;
     const uint8_t *end;
+    int bad;                /* set once any read runs past the end */
 } reader_t;
+
+#define GGUF_MAX_VOCAB      (1u << 24)
+#define GGUF_MAX_ALIGNMENT  (1u << 20)
+#define GGUF_MAX_ARRAY_NEST 8
 
 static int r_bytes(reader_t *r, void *out, size_t n)
 {
-    if ((size_t)(r->end - r->p) < n) return -1;
+    if ((size_t)(r->end - r->p) < n) { r->bad = 1; return -1; }
     if (out) memcpy(out, r->p, n);
     r->p += n;
     return 0;
@@ -30,14 +35,16 @@ static int r_str_view(reader_t *r, const char **ptr, uint32_t *len)
 {
     uint64_t n = 0;
     if (r_bytes(r, &n, 8) != 0) return -1;
-    if ((size_t)(r->end - r->p) < n) return -1;
+    if ((size_t)(r->end - r->p) < n || n > INT32_MAX) return -1;
     if (ptr) *ptr = (const char *)r->p;
     if (len) *len = (uint32_t)n;
     r->p += n;
     return 0;
 }
 
-static int skip_val(reader_t *r, uint32_t t)
+static size_t r_left(const reader_t *r) { return (size_t)(r->end - r->p); }
+
+static int skip_val(reader_t *r, uint32_t t, int depth)
 {
     switch (t) {
         case 0: case 1: case 7: return r_bytes(r, NULL, 1);
@@ -48,8 +55,9 @@ static int skip_val(reader_t *r, uint32_t t)
         case 9: {
             uint32_t et = r_u32(r);
             uint64_t cnt = r_u64(r);
+            if (r->bad || depth >= GGUF_MAX_ARRAY_NEST) return -1;
             for (uint64_t i = 0; i < cnt; i++) {
-                if (skip_val(r, et) != 0) return -1;
+                if (skip_val(r, et, depth + 1) != 0) return -1;
             }
             return 0;
         }
@@ -67,6 +75,30 @@ static int key_ends_with(const char *k, uint32_t klen, const char *suffix)
 {
     size_t n = strlen(suffix);
     return klen >= n && memcmp(k + (klen - n), suffix, n) == 0;
+}
+
+/* Bytes used by a tensor, or 0 if the size is unknown or overflows. */
+static size_t tensor_bytes(const gguf_tensor_t *t)
+{
+    uint64_t ne = 1;
+    for (uint32_t d = 0; d < t->ndims; d++) {
+        if (t->dims[d] == 0 || ne > (UINT64_MAX >> 3) / t->dims[d]) return 0;
+        ne *= t->dims[d];
+    }
+    switch (t->ggml_type) {
+        case GGUF_TYPE_Q8_0: return t->dims[0] % AI_QK8_0 ? 0 : (size_t)(ne / AI_QK8_0) * sizeof(ai_block_q8_0);
+        case GGUF_TYPE_Q4_0: return t->dims[0] % AI_QK4_0 ? 0 : (size_t)(ne / AI_QK4_0) * sizeof(ai_block_q4_0);
+        case GGUF_TYPE_F16:
+        case GGUF_TYPE_BF16: return (size_t)ne * 2;
+        case GGUF_TYPE_F32:  return (size_t)ne * 4;
+        default:             return 0;
+    }
+}
+
+static int is_sized_type(uint32_t t)
+{
+    return t == GGUF_TYPE_Q8_0 || t == GGUF_TYPE_Q4_0 || t == GGUF_TYPE_F16 ||
+           t == GGUF_TYPE_BF16 || t == GGUF_TYPE_F32;
 }
 
 int gguf_open(gguf_file_t *g, const char *path)
@@ -97,7 +129,7 @@ int gguf_open(gguf_file_t *g, const char *path)
     g->mmap_base = base;
     g->mmap_size = fsize;
 
-    reader_t r = { (const uint8_t *)base, (const uint8_t *)base + fsize };
+    reader_t r = { (const uint8_t *)base, (const uint8_t *)base + fsize, 0 };
     char magic[4];
     if (r_bytes(&r, magic, 4) != 0 || memcmp(magic, "GGUF", 4) != 0) {
         fprintf(stderr, "gguf: bad magic\n");
@@ -114,6 +146,7 @@ int gguf_open(gguf_file_t *g, const char *path)
     }
 
     uint64_t alignment = 32;
+    uint64_t n_types = 0;
     for (uint64_t i = 0; i < n_kv; i++) {
         const char *k = NULL;
         uint32_t klen = 0;
@@ -159,59 +192,87 @@ int gguf_open(gguf_file_t *g, const char *path)
         } else if (key_eq(k, klen, "tokenizer.ggml.tokens") && vt == 9) {
             uint32_t et = r_u32(&r);
             uint64_t cnt = r_u64(&r);
-            if (et != 8) goto fail;
+            if (r.bad || et != 8 || g->token_ptrs) goto fail;
+            if (cnt == 0 || cnt > GGUF_MAX_VOCAB || cnt > r_left(&r) / 8) goto fail;
             g->vocab_size = (uint32_t)cnt;
             g->token_ptrs = malloc(cnt * sizeof(char *));
             g->token_lens = malloc(cnt * sizeof(uint32_t));
+            if (!g->token_ptrs || !g->token_lens) goto fail;
             for (uint64_t j = 0; j < cnt; j++) {
                 if (r_str_view(&r, &g->token_ptrs[j], &g->token_lens[j]) != 0) goto fail;
             }
         } else if (key_eq(k, klen, "tokenizer.ggml.token_type") && vt == 9) {
             uint32_t et = r_u32(&r);
             uint64_t cnt = r_u64(&r);
-            if (et != 5) goto fail;
+            if (r.bad || et != 5 || g->token_types) goto fail;
+            if (cnt == 0 || cnt > GGUF_MAX_VOCAB || cnt > r_left(&r) / 4) goto fail;
+            n_types = cnt;
             g->token_types = malloc(cnt * sizeof(int32_t));
+            if (!g->token_types) goto fail;
             for (uint64_t j = 0; j < cnt; j++) g->token_types[j] = r_i32(&r);
         } else if (key_eq(k, klen, "tokenizer.ggml.merges") && vt == 9) {
             uint32_t et = r_u32(&r);
             uint64_t cnt = r_u64(&r);
-            if (et != 8) goto fail;
+            if (r.bad || et != 8 || g->merge_ptrs) goto fail;
+            if (cnt > GGUF_MAX_VOCAB || cnt > r_left(&r) / 8) goto fail;
             g->n_merges = (uint32_t)cnt;
             g->merge_ptrs = malloc(cnt * sizeof(char *));
             g->merge_lens = malloc(cnt * sizeof(uint32_t));
+            if (cnt && (!g->merge_ptrs || !g->merge_lens)) goto fail;
             for (uint64_t j = 0; j < cnt; j++) {
                 if (r_str_view(&r, &g->merge_ptrs[j], &g->merge_lens[j]) != 0) goto fail;
             }
         } else {
-            if (skip_val(&r, vt) != 0) goto fail;
+            if (skip_val(&r, vt, 0) != 0) goto fail;
         }
+        if (r.bad) goto fail;
     }
+
+    if (alignment == 0 || alignment > GGUF_MAX_ALIGNMENT || (alignment & (alignment - 1))) goto fail;
+    if (g->token_types && n_types != g->vocab_size) goto fail;
 
     if (g->head_dim == 0 && g->n_heads > 0) {
         g->head_dim = g->n_embd / g->n_heads;
     }
 
+    /* Each tensor header takes at least 24 bytes, which bounds the allocation. */
+    if (n_tensors > r_left(&r) / 24) goto fail;
+    g->tensors = calloc(n_tensors ? n_tensors : 1, sizeof(gguf_tensor_t));   /* split files may start with an empty shard */
+    if (!g->tensors) goto fail;
     g->n_tensors = n_tensors;
-    g->tensors = calloc(n_tensors, sizeof(gguf_tensor_t));
     for (uint64_t i = 0; i < n_tensors; i++) {
         const char *name = NULL;
         uint32_t nlen = 0;
         if (r_str_view(&r, &name, &nlen) != 0) goto fail;
         g->tensors[i].name = malloc(nlen + 1);
+        if (!g->tensors[i].name) goto fail;
         memcpy(g->tensors[i].name, name, nlen);
         g->tensors[i].name[nlen] = '\0';
 
         uint32_t nd = r_u32(&r);
+        if (nd > 4) goto fail;
         g->tensors[i].ndims = nd;
-        for (uint32_t d = 0; d < nd && d < 4; d++) {
+        for (uint32_t d = 0; d < nd; d++) {
             g->tensors[i].dims[d] = r_u64(&r);
         }
         g->tensors[i].ggml_type = r_u32(&r);
         g->tensors[i].offset = r_u64(&r);
+        if (r.bad) goto fail;
     }
 
     size_t header_end = (size_t)(r.p - (const uint8_t *)base);
     g->data_offset = (header_end + alignment - 1) & ~(size_t)(alignment - 1);
+    if (n_tensors > 0 && g->data_offset > fsize) goto fail;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        const gguf_tensor_t *t = &g->tensors[i];
+        size_t avail = fsize - g->data_offset;
+        size_t need = tensor_bytes(t);
+        if (t->offset > avail || t->offset % alignment ||
+            (is_sized_type(t->ggml_type) && (need == 0 || need > avail - (size_t)t->offset))) {
+            fprintf(stderr, "gguf: tensor %s is outside the file or has an invalid shape\n", t->name);
+            goto fail;
+        }
+    }
     return 0;
 
 fail:

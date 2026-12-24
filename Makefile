@@ -60,7 +60,7 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test bench bench-0.8b clean
+.PHONY: all test test-gguf bench bench-0.8b clean
 
 all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
@@ -142,6 +142,10 @@ test: $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer
 	$(BUILD)/test_dot
 	$(BUILD)/test_kernels
 	$(BUILD)/test_tokenizer
+
+# Needs Python 3; uses generated files, no model download.
+test-gguf: $(BUILD)/mlx-asm
+	python3 tests/test_malformed_gguf.py $(BUILD)/mlx-asm
 
 bench: $(BUILD)/bench_dot
 	$(BUILD)/bench_dot
