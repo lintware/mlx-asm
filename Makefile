@@ -62,7 +62,7 @@ MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safe
 
 .PHONY: all test bench bench-0.8b clean
 
-all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/bench_dot $(BUILD)/bench_0_8b
+all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -129,15 +129,19 @@ $(BUILD)/test_dot: tests/test_dot.c $(KERNEL_OBJ)
 $(BUILD)/test_kernels: tests/test_kernels.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
+$(BUILD)/test_tokenizer: tests/test_tokenizer.c $(BUILD)/tokenizer.o
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
+
 $(BUILD)/bench_dot: bench/bench_dot.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/bench_0_8b: bench/bench_0_8b.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
-test: $(BUILD)/test_dot $(BUILD)/test_kernels
+test: $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer
 	$(BUILD)/test_dot
 	$(BUILD)/test_kernels
+	$(BUILD)/test_tokenizer
 
 bench: $(BUILD)/bench_dot
 	$(BUILD)/bench_dot
