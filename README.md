@@ -202,7 +202,11 @@ Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to 
 | `MLXASM_ISA` | Force CPU dispatch tier: `auto`, `scalar`, `avx2`, `avx512`, `neon`, `dotprod`, `i8mm` |
 | `AI_THREADS` | Thread count for `bench_0_8b` (up to 64 threads) |
 | `MLXASM_TARGET_Q4=1` | Group-64 affine 4-bit Q4A weights on Metal (18.6 GB GPU RAM; cached in `/tmp`) |
-| `MLXASM_HC_Q8P=1` | Per-channel Q8 Hyper-Connections (`448.6 tok/s` JSON, `130.0 tok/s` Base `T=1`) |
+| `MLXASM_METAL4` | Metal 4 `matmul2d` kernels: on by default with macOS 26 and an M5 GPU, `0` disables, `1` forces |
+| `MLXASM_HC_Q8P` | Q8 Hyper-Connections (`448.6 tok/s` JSON, `130.0 tok/s` Base `T=1`): on by default with Metal 4, off otherwise. Rounds the BF16 weights to 8 bits; `0` keeps them exact |
+| `MLXASM_PF_INT8=1` | INT8 activation prefill on Metal 4 for chunks of `MLXASM_PF_INT8_MIN` (192) rows or more. Rounds activations, so it is opt-in |
+| `MLXASM_PREFIX_SPLIT=0` | Stop checkpointing at the last chat turn a prompt shares with earlier requests |
+| `MLXASM_NO_SAM=1` | Disable suffix automaton drafting (DFlash2 only) |
 | `MLXASM_PROFILE=2` | Per-stage Metal GPU timestamp profiler |
 | `MLXASM_TEMP=0.0` | Deterministic greedy decoding |
 

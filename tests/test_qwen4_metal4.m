@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include "../src/metal/qwen4_q4a_interleave.h"
 
-enum { MAX_ROWS = 16, SLOTS = 9, HC_STRIDE = 268, PF_ROWS = 96, EXPERTS = 256, EXPERT_BYTES = 589824 };
+enum { MAX_ROWS = 16, SLOTS = 9, HC_STRIDE = 268, PF_ROWS = 96, EXPERTS = 256, EXPERT_BYTES = 589824, HC_SPLITS_BF16 = 4, HC_SPLITS_Q8 = 8 };
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
@@ -31,20 +31,25 @@ static id<MTLBuffer> random_floats(size_t n, float lo, float hi)
     return b;
 }
 
+static void parallel(size_t n, void (^body)(size_t)) { dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), body); }
+
 static id<MTLBuffer> random_matrices(size_t count, size_t n, size_t k)
 {
     const size_t stride = q4a_matrix_bytes(n, k);
     id<MTLBuffer> b = buffer(count * stride);
-    for (size_t m = 0; m < count; m++) {
-        uint8_t *w = (uint8_t *)[b contents] + m * stride;
-        for (size_t i = 0; i < n * k / 2; i++) w[i] = (uint8_t)(rand() >> 7);
+    uint8_t *base = [b contents];
+    const unsigned seed = (unsigned)rand();
+    parallel(count, ^(size_t m) {
+        unsigned state = seed + (unsigned)m * 7919u;
+        uint8_t *w = base + m * stride;
+        for (size_t i = 0; i < n * k / 2; i++) w[i] = (uint8_t)(rand_r(&state) >> 7);
         __fp16 *dm = (__fp16 *)(w + n * k / 2);
         for (size_t i = 0; i < n * k / 64; i++) {
-            float d = 0.001f + 0.004f * uniform();
+            const float d = 0.001f + 0.004f * (float)rand_r(&state) / (float)RAND_MAX;
             dm[2 * i] = (__fp16)d;
-            dm[2 * i + 1] = (__fp16)(-d * (6.5f + 2.0f * uniform()));
+            dm[2 * i + 1] = (__fp16)(-d * (6.5f + 2.0f * (float)rand_r(&state) / (float)RAND_MAX));
         }
-    }
+    });
     return b;
 }
 
@@ -53,7 +58,8 @@ static id<MTLBuffer> interleaved(id<MTLBuffer> src, size_t count, size_t n, size
     const size_t stride = q4a_matrix_bytes(n, k);
     id<MTLBuffer> b = buffer([src length]);
     memcpy([b contents], [src contents], [src length]);
-    for (size_t m = 0; m < count; m++) q4a_interleave_matrix((uint8_t *)[b contents] + m * stride, n, k);
+    uint8_t *w = [b contents];
+    parallel(count, ^(size_t m) { q4a_interleave_matrix(w + m * stride, n, k); });
     return b;
 }
 
@@ -134,21 +140,34 @@ static void report(const char *name, const float *exact, const float *msl32, con
            name, ok ? "PASS" : "FAIL", o.max_err, o.cosine, m.max_err, m.cosine, x.max_err, x.cosine, m.max_ref, ms_old, ms_new);
 }
 
+static void report_quantized(const char *name, const float *exact, const float *quantized, const float *got, size_t n, double min_cosine)
+{
+    const diff_t e = diff(exact, got, n), q = diff(quantized, got, n);
+    const int ok = q.max_ref > 0 && q.max_err <= 3e-3 * q.max_ref && q.cosine > 0.999999 && e.cosine > min_cosine;
+    if (!ok) failures++;
+    printf("%-26s %s | vs f64 on the same quantized operands: err=%.2e cos=%.9f | vs f64 unquantized: err=%.2e cos=%.9f | max=%.2f\n",
+           name, ok ? "PASS" : "FAIL", q.max_err, q.cosine, e.max_err, e.cosine, e.max_ref);
+}
+
 static double silu(double v) { return v / (1.0 + exp(-v)); }
 
 static double q4a_dot(const uint8_t *w, size_t n, size_t k, size_t r, const float *x, const double *scale)
 {
+    #pragma clang fp reassociate(on)
     const __fp16 *dm = (const __fp16 *)(w + n * k / 2) + r * (k / 64) * 2;
     double acc = 0;
-    for (size_t i = 0; i < k; i++) {
-        const uint8_t byte = w[(r * k + i) / 2];
-        const double q = (i & 1) ? byte >> 4 : byte & 15;
-        acc += (q * (double)dm[i / 64 * 2] + (double)dm[i / 64 * 2 + 1]) * x[i] * (scale ? scale[i / 128] : 1.0);
+    for (size_t g = 0; g < k / 64; g++) {
+        const uint8_t *q = w + (r * k + g * 64) / 2;
+        const float *xg = x + g * 64;
+        double weighted = 0, plain = 0;
+        for (size_t i = 0; i < 32; i++) {
+            weighted += (double)(q[i] & 15) * xg[2 * i] + (double)(q[i] >> 4) * xg[2 * i + 1];
+            plain += (double)xg[2 * i] + (double)xg[2 * i + 1];
+        }
+        acc += ((double)dm[2 * g] * weighted + (double)dm[2 * g + 1] * plain) * (scale ? scale[g / 2] : 1.0);
     }
     return acc;
 }
-
-static void parallel(size_t n, void (^body)(size_t)) { dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), body); }
 
 static void test_gemm(uint32_t k, uint32_t n, uint32_t nt)
 {
@@ -215,14 +234,6 @@ static void test_swiglu(uint32_t nt)
     report(name, ref, [a contents], [b contents], (size_t)nt * n, mo, mn);
 }
 
-static float bf16_to_float(uint16_t v)
-{
-    uint32_t bits = (uint32_t)v << 16;
-    float f;
-    memcpy(&f, &bits, 4);
-    return f;
-}
-
 static id<MTLBuffer> random_bf16(size_t n)
 {
     id<MTLBuffer> b = buffer(n * 2);
@@ -276,7 +287,7 @@ static void test_hyper_connection(uint32_t n_rows, uint32_t nt)
         double h[260];
         for (uint32_t r = 0; r < n_rows; r++) {
             double s = 0;
-            for (uint32_t i = 0; i < k; i++) s += (double)bf16_to_float(d[(size_t)r * k + i]) * xs[t * k + i];
+            for (uint32_t i = 0; i < k; i++) s += (double)bf16_bits_to_float(d[(size_t)r * k + i]) * xs[t * k + i];
             h[r] = 0.25 * s;
             if (r < 256) h[r] = silu(h[r]);
             else inject[t * 4 + r - 256] = (float)h[r];
@@ -285,7 +296,7 @@ static void test_hyper_connection(uint32_t n_rows, uint32_t nt)
             double out = 0;
             for (uint32_t st = 0; st < 4; st++) {
                 double g = 0;
-                for (uint32_t i = 0; i < 256; i++) g += (double)bf16_to_float(u[((size_t)st * 2048 + c) * 256 + i]) * h[i];
+                for (uint32_t i = 0; i < 256; i++) g += (double)bf16_bits_to_float(u[((size_t)st * 2048 + c) * 256 + i]) * h[i];
                 out += xs[t * k + st * 2048 + c] / (1.0 + exp(-g));
             }
             ref[t * 2048 + c] = (float)(0.25 * out);
@@ -304,6 +315,164 @@ static void test_hyper_connection(uint32_t n_rows, uint32_t nt)
         report(name, inject, ia, ib, (size_t)nt * 4, mo, mn);
     }
     free(inject); free(ia); free(ib);
+}
+
+static float gaussian(void)
+{
+    const float u = 1.0f - uniform() * 0.999999f, v = uniform();
+    return sqrtf(-2.0f * logf(u)) * cosf(6.2831853f * v);
+}
+
+static id<MTLBuffer> gaussian_bf16(size_t n, float sigma)
+{
+    id<MTLBuffer> b = buffer(n * 2);
+    uint16_t *p = [b contents];
+    for (size_t i = 0; i < n; i++) {
+        const float f = sigma * gaussian();
+        uint32_t bits;
+        memcpy(&bits, &f, 4);
+        p[i] = (uint16_t)((bits + 0x8000u) >> 16);
+    }
+    return b;
+}
+
+static id<MTLBuffer> activations(size_t n)
+{
+    id<MTLBuffer> b = buffer(n * 4);
+    float *p = [b contents];
+    for (size_t i = 0; i < n; i++) p[i] = gaussian() * (rand() % 256 == 0 ? 8.0f : 1.0f);
+    return b;
+}
+
+static id<MTLBuffer> hc_q8(id<MTLBuffer> src, size_t n, size_t k)
+{
+    id<MTLBuffer> b = buffer(hc_q8_matrix_bytes(n, k));
+    const uint16_t *w = [src contents];
+    uint8_t *dst = [b contents];
+    parallel((n + Q4A_ILV_ROWS - 1) / Q4A_ILV_ROWS, ^(size_t i) { hc_q8_quantize_rows(w, dst, n, k, i * Q4A_ILV_ROWS); });
+    return b;
+}
+
+static float *bf16_floats(id<MTLBuffer> src, size_t n)
+{
+    float *f = malloc(n * 4);
+    for (size_t i = 0; i < n; i++) f[i] = bf16_bits_to_float(((const uint16_t *)[src contents])[i]);
+    return f;
+}
+
+static float *hc_q8_floats(id<MTLBuffer> q8, size_t n, size_t k)
+{
+    float *f = malloc(n * k * 4);
+    const int8_t *codes = [q8 contents];
+    const __fp16 *steps = (const __fp16 *)(codes + n * k);
+    for (size_t r = 0; r < n; r++) {
+        const size_t row0 = r / 32 * 32, rows = n - row0 < 32 ? n - row0 : 32;
+        for (size_t i = 0; i < k; i++) {
+            const size_t cell = i / 16, code = row0 * k + (cell * rows + r - row0) * 16 + i % 16;
+            f[r * k + i] = (float)((double)codes[code] * (double)steps[row0 * (k / 32) + (i / 32) * rows + r - row0] / HC_Q8_GAIN);
+        }
+    }
+    return f;
+}
+
+static void hc_reference(const float *down, const float *up, const float *xs, uint32_t n_rows, uint32_t nt, float *cur, float *inject)
+{
+    parallel(nt, ^(size_t t) {
+        double h[260];
+        const float *x = xs + t * 8192;
+        for (uint32_t r = 0; r < n_rows; r++) {
+            double s = 0;
+            for (uint32_t i = 0; i < 8192; i++) s += (double)down[(size_t)r * 8192 + i] * x[i];
+            h[r] = r < 256 ? silu(0.25 * s) : 0.25 * s;
+        }
+        for (uint32_t r = 256; r < n_rows; r++) inject[t * 4 + r - 256] = (float)h[r];
+        for (uint32_t c = 0; c < 2048; c++) {
+            double out = 0;
+            for (uint32_t st = 0; st < 4; st++) {
+                double g = 0;
+                for (uint32_t i = 0; i < 256; i++) g += (double)up[((size_t)st * 2048 + c) * 256 + i] * h[i];
+                out += x[st * 2048 + c] / (1.0 + exp(-g));
+            }
+            cur[t * 2048 + c] = (float)(0.25 * out);
+        }
+    });
+}
+
+static void test_hyper_connection_q8(uint32_t n_rows, uint32_t nt)
+{
+    const uint32_t stride = nt > MAX_ROWS ? nt : MAX_ROWS, cfg[3] = {n_rows, nt, stride};
+    id<MTLBuffer> wd = gaussian_bf16((size_t)n_rows * 8192, 0.012f), wu = gaussian_bf16((size_t)8192 * 256, 0.05f);
+    id<MTLBuffer> qd = hc_q8(wd, n_rows, 8192), qu = hc_q8(wu, 8192, 256), x = activations((size_t)nt * 8192);
+    id<MTLBuffer> part = buffer((size_t)HC_SPLITS_Q8 * stride * HC_STRIDE * 4), down = buffer((size_t)nt * HC_STRIDE * 4), cur = buffer((size_t)nt * 2048 * 4);
+    dispatch(pipeline(metal4_lib, "m4_hc_down_q8"), cfg, 12, (arg_t[]){{qd, 0}, {x, 0}, {part, 0}}, 3, (dispatch_t){MTLSizeMake((n_rows + 31) / 32, (nt + 15) / 16, HC_SPLITS_Q8), 128}, 1);
+    dispatch(pipeline(metal4_lib, "m4_hc_up_mix_q8"), cfg, 12, (arg_t[]){{qu, 0}, {part, 0}, {x, 0}, {down, 0}, {cur, 0}}, 5, (dispatch_t){MTLSizeMake(64, (nt + 15) / 16, 1), 128}, 1);
+    float *fd = bf16_floats(wd, (size_t)n_rows * 8192), *fu = bf16_floats(wu, (size_t)8192 * 256);
+    float *gd = hc_q8_floats(qd, n_rows, 8192), *gu = hc_q8_floats(qu, 8192, 256);
+    float *ref = malloc((size_t)nt * 2048 * 4), *qref = malloc((size_t)nt * 2048 * 4);
+    float *inj = calloc((size_t)nt * 4, 4), *qinj = calloc((size_t)nt * 4, 4), *got = calloc((size_t)nt * 4, 4);
+    hc_reference(fd, fu, [x contents], n_rows, nt, ref, inj);
+    hc_reference(gd, gu, [x contents], n_rows, nt, qref, qinj);
+    char name[64];
+    snprintf(name, sizeof name, "hc q8 rows=%u nt=%u", n_rows, nt);
+    report_quantized(name, ref, qref, [cur contents], (size_t)nt * 2048, 0.99995);
+    if (n_rows > 256) {
+        for (size_t t = 0; t < nt; t++) memcpy(got + t * 4, (const float *)[down contents] + t * HC_STRIDE + 256, 16);
+        snprintf(name, sizeof name, "hc q8 inject nt=%u", nt);
+        report_quantized(name, inj, qinj, got, (size_t)nt * 4, 0.9995);
+    }
+    free(fd); free(fu); free(gd); free(gu); free(ref); free(qref); free(inj); free(qinj); free(got);
+}
+
+typedef struct { id<MTLBuffer> codes, scales; float *floats; } i8_rows_t;
+
+static double encode_i8(id<MTLBuffer> x, i8_rows_t r, size_t n, int repeats)
+{
+    const uint32_t groups = (uint32_t)(n / 64);
+    return dispatch(pipeline(metal4_lib, "m4_i8_quantize"), &groups, 4, (arg_t[]){{x, 0}, {r.codes, 0}, {r.scales, 0}}, 3,
+                    (dispatch_t){MTLSizeMake((groups + 127) / 128, 1, 1), 128}, repeats);
+}
+
+static i8_rows_t quantize_i8(id<MTLBuffer> x, size_t n)
+{
+    i8_rows_t r = {buffer(n), buffer(n / 8), malloc(n * 4)};
+    encode_i8(x, r, n, 1);
+    const float *in = [x contents];
+    size_t mismatched = 0;
+    for (size_t g = 0; g < n / 64; g++) {
+        float peak = 0;
+        for (size_t i = 0; i < 64; i++) peak = fmaxf(peak, fabsf(in[g * 64 + i]));
+        for (size_t i = 0; i < 64; i++) {
+            const double q = peak > 0 ? rint((double)in[g * 64 + i] * 127.0 / peak) : 0;
+            mismatched += abs((int)q - ((const int8_t *)[r.codes contents])[g * 64 + i]) > 1;
+            r.floats[g * 64 + i] = (float)(((const int8_t *)[r.codes contents])[g * 64 + i] * (double)peak / 127.0);
+        }
+    }
+    if (mismatched) { failures++; printf("i8 quantize FAIL: %zu codes differ from the reference\n", mismatched); }
+    return r;
+}
+
+static void q4a_reference(id<MTLBuffer> w, size_t off, uint32_t n, uint32_t k, const float *x, uint32_t nt, float *out)
+{
+    const uint8_t *m = (const uint8_t *)[w contents] + off;
+    parallel(n, ^(size_t r) {
+        for (uint32_t t = 0; t < nt; t++) out[(size_t)t * n + r] = (float)q4a_dot(m, n, k, r, x + (size_t)t * k, NULL);
+    });
+}
+
+static void test_i8_gemm(uint32_t k, uint32_t n, uint32_t nt)
+{
+    id<MTLBuffer> w = random_matrices(1, n, k), wi = interleaved(w, 1, n, k), x = activations((size_t)nt * k), y = buffer((size_t)nt * n * 4);
+    i8_rows_t r = quantize_i8(x, (size_t)nt * k);
+    const uint32_t cfg[3] = {k, n, nt};
+    dispatch(pipeline(metal4_lib, "m4_i8_gemm"), cfg, 12, (arg_t[]){{wi, 0}, {r.codes, 0}, {r.scales, 0}, {y, 0}}, 4,
+             (dispatch_t){MTLSizeMake((n + 127) / 128, (nt + 31) / 32, 1), 128}, 1);
+    float *ref = malloc((size_t)nt * n * 4), *qref = malloc((size_t)nt * n * 4);
+    q4a_reference(w, 0, n, k, [x contents], nt, ref);
+    q4a_reference(w, 0, n, k, r.floats, nt, qref);
+    char name[64];
+    snprintf(name, sizeof name, "i8 gemm %ux%u nt=%u", n, k, nt);
+    report_quantized(name, ref, qref, [y contents], (size_t)nt * n, 0.9995);
+    free(ref); free(qref); free(r.floats);
 }
 
 typedef struct { id<MTLBuffer> gate, up, down, sgate, sup, sdown; } moe_weights_t;
@@ -398,21 +567,27 @@ static void test_moe_decode(moe_weights_t w, moe_weights_t wi, uint32_t nt)
     moe_end(m, w, nt, "moe", count);
 }
 
+static uint32_t fill_work_tiles(const int32_t *ids, uint32_t nt, uint32_t *tok, uint32_t *slot, uint32_t *tiles)
+{
+    uint32_t n_tiles = 0, off = 0;
+    for (uint32_t e = 0; e < EXPERTS; e++) {
+        const uint32_t start = off;
+        for (uint32_t i = 0; i < nt * 8; i++)
+            if (ids[i] == (int32_t)e) { tok[off] = i / 8; slot[off++] = i % 8; }
+        for (uint32_t b = start; b < off; b += 64, n_tiles++) {
+            tiles[n_tiles * 4] = e;
+            tiles[n_tiles * 4 + 1] = b;
+            tiles[n_tiles * 4 + 2] = off - b < 64 ? off - b : 64;
+        }
+    }
+    return n_tiles;
+}
+
 static void test_moe_prefill(moe_weights_t w, moe_weights_t wi, uint32_t nt)
 {
     moe_run_t m = moe_begin(nt, 64);
     id<MTLBuffer> tok = buffer(nt * 32), slot = buffer(nt * 32), tiles = buffer((EXPERTS + nt) * 16);
-    uint32_t *tp = [tok contents], *sp = [slot contents], *wp = [tiles contents], n_tiles = 0, off = 0;
-    for (uint32_t e = 0; e < EXPERTS; e++) {
-        const uint32_t start = off;
-        for (uint32_t i = 0; i < nt * 8; i++)
-            if (m.ids[i] == (int32_t)e) { tp[off] = i / 8; sp[off++] = i % 8; }
-        for (uint32_t b = start; b < off; b += 64, n_tiles++) {
-            wp[n_tiles * 4] = e;
-            wp[n_tiles * 4 + 1] = b;
-            wp[n_tiles * 4 + 2] = off - b < 64 ? off - b : 64;
-        }
-    }
+    const uint32_t n_tiles = fill_work_tiles(m.ids, nt, [tok contents], [slot contents], [tiles contents]);
     const uint32_t shexp_cfg[5] = {2048, 512, nt, 9 * 512, 8 * 512};
     for (int v = 0; v < 2; v++) {
         const moe_weights_t ww = v ? wi : w;
@@ -429,6 +604,182 @@ static void test_moe_prefill(moe_weights_t w, moe_weights_t wi, uint32_t nt)
     moe_end(m, w, nt, "pf moe", n_tiles);
 }
 
+static void test_i8_moe(moe_weights_t w, moe_weights_t wi, uint32_t nt)
+{
+    moe_run_t m = moe_begin(nt, 64);
+    m.cur = activations((size_t)nt * 2048);
+    const size_t act_n = (size_t)nt * SLOTS * 512, out_n = (size_t)nt * SLOTS * 2048;
+    id<MTLBuffer> tok = buffer(nt * 32), slot = buffer(nt * 32), tiles = buffer((EXPERTS + nt) * 16);
+    const uint32_t n_tiles = fill_work_tiles(m.ids, nt, [tok contents], [slot contents], [tiles contents]);
+    i8_rows_t cur = quantize_i8(m.cur, (size_t)nt * 2048);
+    const uint32_t shexp_cfg[5] = {2048, 512, nt, 9 * 512, 8 * 512};
+    dispatch(pipeline(metal4_lib, "m4_i8_moe_gate_up"), NULL, 0,
+        (arg_t[]){{wi.gate, 0}, {wi.up, 0}, {cur.codes, 0}, {tok, 0}, {slot, 0}, {tiles, 0}, {m.act[0], 0}, {cur.scales, 0}}, 8, (dispatch_t){MTLSizeMake(16, n_tiles, 1), 128}, 1);
+    dispatch(pipeline(metal4_lib, "m4_i8_swiglu"), shexp_cfg, 20,
+        (arg_t[]){{wi.sgate, 0}, {wi.sup, 0}, {cur.codes, 0}, {cur.scales, 0}, {m.act[0], 0}}, 5, (dispatch_t){MTLSizeMake(4, (nt + 31) / 32, 1), 128}, 1);
+    i8_rows_t act = quantize_i8(m.act[0], act_n);
+    dispatch(pipeline(metal4_lib, "m4_i8_moe_down"), NULL, 0,
+        (arg_t[]){{wi.down, 0}, {act.codes, 0}, {m.top_w, 0}, {tok, 0}, {slot, 0}, {tiles, 0}, {m.out[0], 0}, {act.scales, 0}}, 8, (dispatch_t){MTLSizeMake(32, n_tiles, 1), 64}, 1);
+    dispatch(pipeline(metal4_lib, "m4_i8_shexp_down"), &nt, 4,
+        (arg_t[]){{wi.sdown, 0}, {act.codes, 0}, {m.top_w, 0}, {m.out[0], 0}, {act.scales, 0}}, 5, (dispatch_t){MTLSizeMake(32, (nt + 31) / 32, 1), 64}, 1);
+    float *a = malloc(act_n * 4), *o = malloc(out_n * 4), *qa = malloc(act_n * 4), *qo = malloc(out_n * 4);
+    cpu_moe(w, nt, m.ids, [m.cur contents], [m.act[0] contents], [m.top_w contents], a, o);
+    cpu_moe(w, nt, m.ids, cur.floats, act.floats, [m.top_w contents], qa, qo);
+    char name[64];
+    snprintf(name, sizeof name, "i8 moe gate/up nt=%u", nt);
+    report_quantized(name, a, qa, [m.act[0] contents], act_n, 0.999);
+    snprintf(name, sizeof name, "i8 moe down nt=%u", nt);
+    report_quantized(name, o, qo, [m.out[0] contents], out_n, 0.9995);
+    free(a); free(o); free(qa); free(qo); free(cur.floats); free(act.floats); free(m.ids);
+}
+
+typedef void (^encode_t)(id<MTLComputeCommandEncoder>);
+
+static double gpu_ms(encode_t body)
+{
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    body(e);
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) { fprintf(stderr, "benchmark failed\n"); exit(1); }
+    return (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+}
+
+static int by_value(const void *a, const void *b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+typedef struct { double best, median; } timing_t;
+
+static void compare(const encode_t *arms, int n_arms, int rounds, timing_t *out)
+{
+    enum { MAX_ARMS = 4, MAX_ROUNDS = 64 };
+    double ms[MAX_ARMS][MAX_ROUNDS];
+    for (int a = 0; a < n_arms; a++) gpu_ms(arms[a]);
+    for (int r = 0; r < rounds; r++)
+        for (int a = 0; a < n_arms; a++) {
+            const int arm = (a + r) % n_arms;
+            ms[arm][r] = gpu_ms(arms[arm]);
+        }
+    for (int a = 0; a < n_arms; a++) {
+        qsort(ms[a], (size_t)rounds, sizeof(double), by_value);
+        out[a] = (timing_t){ms[a][0], ms[a][rounds / 2]};
+    }
+}
+
+static void encode(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, const uint32_t *cfg, size_t cfg_bytes,
+                   const arg_t *args, int n_args, dispatch_t d)
+{
+    [e setComputePipelineState:p];
+    if (cfg) [e setBytes:cfg length:cfg_bytes atIndex:0];
+    for (int i = 0; i < n_args; i++) [e setBuffer:args[i].buf offset:args[i].off atIndex:(cfg ? 1 : 0) + i];
+    [e dispatchThreadgroups:d.grid threadsPerThreadgroup:MTLSizeMake(d.threads, 1, 1)];
+}
+
+static id<MTLBuffer> copies(id<MTLBuffer> src, size_t count)
+{
+    id<MTLBuffer> b = [dev newBufferWithLength:[src length] * count options:MTLResourceStorageModeShared];
+    uint8_t *dst = [b contents];
+    parallel(count, ^(size_t i) { memcpy(dst + i * [src length], [src contents], [src length]); });
+    return b;
+}
+
+static void bench_hc(uint32_t nt)
+{
+    enum { LAYERS = 40, K = 8192, ROWS = 260 };
+    id<MTLBuffer> wd = gaussian_bf16((size_t)ROWS * K, 0.012f), wu = gaussian_bf16((size_t)K * 256, 0.05f);
+    id<MTLBuffer> bd = interleaved_bf16(wd, ROWS, K), bu = interleaved_bf16(wu, K, 256), qd = hc_q8(wd, ROWS, K), qu = hc_q8(wu, K, 256);
+    id<MTLBuffer> x = activations((size_t)nt * K), part = buffer((size_t)HC_SPLITS_Q8 * MAX_ROWS * HC_STRIDE * 4), down = buffer((size_t)nt * HC_STRIDE * 4), cur = buffer((size_t)nt * 2048 * 4);
+    const uint32_t cfg[3] = {ROWS, nt, MAX_ROWS}, *c = cfg;
+    double bytes[2];
+    encode_t arms[2];
+    timing_t t[2];
+    for (int q8 = 0; q8 < 2; q8++) {
+        id<MTLBuffer> d = q8 ? qd : bd, u = q8 ? qu : bu, ds = copies(d, LAYERS), us = copies(u, LAYERS);
+        id<MTLComputePipelineState> pd = pipeline(metal4_lib, q8 ? "m4_hc_down_q8" : "m4_hc_down"), pu = pipeline(metal4_lib, q8 ? "m4_hc_up_mix_q8" : "m4_hc_up_mix");
+        const NSUInteger splits = q8 ? HC_SPLITS_Q8 : HC_SPLITS_BF16;
+        bytes[q8] = LAYERS * (double)([d length] + [u length]);
+        arms[q8] = ^(id<MTLComputeCommandEncoder> e) {
+            for (size_t l = 0; l < LAYERS; l++) {
+                encode(e, pd, c, 12, (arg_t[]){{ds, l * [d length]}, {x, 0}, {part, 0}}, 3, (dispatch_t){MTLSizeMake((ROWS + 31) / 32, 1, splits), 128});
+                encode(e, pu, c, 12, (arg_t[]){{us, l * [u length]}, {part, 0}, {x, 0}, {down, 0}, {cur, 0}}, 5, (dispatch_t){MTLSizeMake(64, 1, 1), 128});
+            }
+        };
+    }
+    compare(arms, 2, 40, t);
+    const double pass = 81.0 / LAYERS;
+    printf("COLD hc nt=%-2u x81 per pass: median %.2f -> %.2f ms, best %.2f -> %.2f ms (best-case %.0f -> %.0f GB/s)\n", nt,
+           pass * t[0].median, pass * t[1].median, pass * t[0].best, pass * t[1].best, bytes[0] / t[0].best * 1e-6, bytes[1] / t[1].best * 1e-6);
+}
+
+static void bench_gemm(uint32_t k, uint32_t n, uint32_t nt)
+{
+    enum { COPIES = 12 };
+    id<MTLBuffer> w = random_matrices(1, n, k), wi = interleaved(w, 1, n, k), ws = copies(wi, COPIES), old = copies(w, COPIES);
+    id<MTLBuffer> x = activations((size_t)nt * k), y = buffer((size_t)nt * n * 4), codes = buffer((size_t)nt * k), scales = buffer((size_t)nt * k / 8);
+    const uint32_t cfg[4] = {k, n, nt, n}, groups = nt * k / 64, *c = cfg, *gc = &groups;
+    id<MTLComputePipelineState> p32 = pipeline(prefill_lib, "q4_pf_gemm_q4a"), pf = pipeline(metal4_lib, "m4_gemm"), pq = pipeline(metal4_lib, "m4_i8_quantize"), pi = pipeline(metal4_lib, "m4_i8_gemm");
+    const size_t stride = [wi length];
+    const encode_t arms[3] = {
+        ^(id<MTLComputeCommandEncoder> e) {
+            for (size_t l = 0; l < COPIES; l++) encode(e, p32, c, 12, (arg_t[]){{old, l * stride}, {x, 0}, {y, 0}}, 3, (dispatch_t){MTLSizeMake((n + 63) / 64, (nt + 63) / 64, 1), 128});
+        },
+        ^(id<MTLComputeCommandEncoder> e) {
+            for (size_t l = 0; l < COPIES; l++) encode(e, pf, c, 16, (arg_t[]){{ws, l * stride}, {x, 0}, {y, 0}}, 3, (dispatch_t){MTLSizeMake(n / 32, (nt + 15) / 16, 1), 128});
+        },
+        ^(id<MTLComputeCommandEncoder> e) {
+            for (size_t l = 0; l < COPIES; l++) {
+                encode(e, pq, gc, 4, (arg_t[]){{x, 0}, {codes, 0}, {scales, 0}}, 3, (dispatch_t){MTLSizeMake((groups + 127) / 128, 1, 1), 128});
+                encode(e, pi, c, 12, (arg_t[]){{ws, l * stride}, {codes, 0}, {scales, 0}, {y, 0}}, 4, (dispatch_t){MTLSizeMake((n + 127) / 128, (nt + 31) / 32, 1), 128});
+            }
+        }};
+    timing_t t[3];
+    compare(arms, 3, 5, t);
+    printf("COLD gemm %5ux%-5u nt=%-4u median msl32 %.3f | metal4 fp16 %.3f | metal4 int8+quantize %.3f ms (%.2fx fp16)\n", n, k, nt,
+           t[0].median / COPIES, t[1].median / COPIES, t[2].median / COPIES, t[1].median / t[2].median);
+}
+
+static void bench_moe(moe_weights_t wi, uint32_t nt)
+{
+    moe_run_t m = moe_begin(nt, EXPERTS);
+    const size_t act_n = (size_t)nt * SLOTS * 512;
+    id<MTLBuffer> tok = buffer(nt * 32), slot = buffer(nt * 32), tiles = buffer((EXPERTS + nt) * 16);
+    id<MTLBuffer> cc = buffer((size_t)nt * 2048), cs = buffer((size_t)nt * 256), ac = buffer(act_n), as = buffer(act_n / 8);
+    id<MTLBuffer> cur = m.cur, act = m.act[0], out = m.out[0], top_w = m.top_w;
+    const uint32_t n_tiles = fill_work_tiles(m.ids, nt, [tok contents], [slot contents], [tiles contents]);
+    const uint32_t shexp_cfg[5] = {2048, 512, nt, 9 * 512, 8 * 512}, *sc = shexp_cfg, g_cur = nt * 32, g_act = nt * SLOTS * 8, *gcur = &g_cur, *gact = &g_act, *ntp = &nt;
+    id<MTLComputePipelineState> fg = pipeline(metal4_lib, "m4_pf_moe_gate_up"), fs = pipeline(metal4_lib, "m4_swiglu"), fd = pipeline(metal4_lib, "m4_pf_moe_down"), fsd = pipeline(metal4_lib, "m4_pf_shexp_down");
+    id<MTLComputePipelineState> pq = pipeline(metal4_lib, "m4_i8_quantize"), ig = pipeline(metal4_lib, "m4_i8_moe_gate_up"), is = pipeline(metal4_lib, "m4_i8_swiglu"), dn = pipeline(metal4_lib, "m4_i8_moe_down"), isd = pipeline(metal4_lib, "m4_i8_shexp_down");
+    const encode_t f_gu = ^(id<MTLComputeCommandEncoder> e) {
+        encode(e, fg, NULL, 0, (arg_t[]){{wi.gate, 0}, {wi.up, 0}, {cur, 0}, {tok, 0}, {slot, 0}, {tiles, 0}, {act, 0}}, 7, (dispatch_t){MTLSizeMake(16, n_tiles, 1), 128});
+        encode(e, fs, sc, 20, (arg_t[]){{wi.sgate, 0}, {wi.sup, 0}, {cur, 0}, {act, 0}}, 4, (dispatch_t){MTLSizeMake(16, (nt + 15) / 16, 1), 128});
+    };
+    const encode_t f_dn = ^(id<MTLComputeCommandEncoder> e) {
+        encode(e, fd, NULL, 0, (arg_t[]){{wi.down, 0}, {act, 0}, {top_w, 0}, {tok, 0}, {slot, 0}, {tiles, 0}, {out, 0}}, 7, (dispatch_t){MTLSizeMake(32, n_tiles, 1), 64});
+        encode(e, fsd, ntp, 4, (arg_t[]){{wi.sdown, 0}, {act, 0}, {top_w, 0}, {out, 0}}, 4, (dispatch_t){MTLSizeMake(32, (nt + 15) / 16, 1), 64});
+    };
+    const encode_t i_gu = ^(id<MTLComputeCommandEncoder> e) {
+        encode(e, pq, gcur, 4, (arg_t[]){{cur, 0}, {cc, 0}, {cs, 0}}, 3, (dispatch_t){MTLSizeMake((g_cur + 127) / 128, 1, 1), 128});
+        encode(e, ig, NULL, 0, (arg_t[]){{wi.gate, 0}, {wi.up, 0}, {cc, 0}, {tok, 0}, {slot, 0}, {tiles, 0}, {act, 0}, {cs, 0}}, 8, (dispatch_t){MTLSizeMake(16, n_tiles, 1), 128});
+        encode(e, is, sc, 20, (arg_t[]){{wi.sgate, 0}, {wi.sup, 0}, {cc, 0}, {cs, 0}, {act, 0}}, 5, (dispatch_t){MTLSizeMake(4, (nt + 31) / 32, 1), 128});
+    };
+    const encode_t i_dn = ^(id<MTLComputeCommandEncoder> e) {
+        encode(e, pq, gact, 4, (arg_t[]){{act, 0}, {ac, 0}, {as, 0}}, 3, (dispatch_t){MTLSizeMake((g_act + 127) / 128, 1, 1), 128});
+        encode(e, dn, NULL, 0, (arg_t[]){{wi.down, 0}, {ac, 0}, {top_w, 0}, {tok, 0}, {slot, 0}, {tiles, 0}, {out, 0}, {as, 0}}, 8, (dispatch_t){MTLSizeMake(32, n_tiles, 1), 64});
+        encode(e, isd, ntp, 4, (arg_t[]){{wi.sdown, 0}, {ac, 0}, {top_w, 0}, {out, 0}, {as, 0}}, 5, (dispatch_t){MTLSizeMake(32, (nt + 31) / 32, 1), 64});
+    };
+    timing_t gu[2], down[2];
+    compare((const encode_t[]){f_gu, i_gu}, 2, 5, gu);
+    compare((const encode_t[]){f_dn, i_dn}, 2, 5, down);
+    printf("COLD pf moe nt=%-4u tiles=%-3u median gate/up fp16 %.3f -> int8 %.3f ms (%.2fx) | down fp16 %.3f -> int8 %.3f ms (%.2fx)\n", nt, n_tiles,
+           gu[0].median, gu[1].median, gu[0].median / gu[1].median, down[0].median, down[1].median, down[0].median / down[1].median);
+    free(m.ids);
+}
+
 static id<MTLLibrary> library(const char *path, MTLLanguageVersion version)
 {
     NSError *err = nil;
@@ -441,8 +792,75 @@ static id<MTLLibrary> library(const char *path, MTLLanguageVersion version)
     return lib;
 }
 
-int main(void)
+static void check_layout(const char *probe)
 {
+    id<MTLBuffer> bad = buffer(128);
+    dispatch(pipeline(metal4_lib, probe), NULL, 0, (arg_t[]){{bad, 0}}, 1, (dispatch_t){MTLSizeMake(1, 1, 1), 32}, 1);
+    uint32_t mismatches = 0;
+    for (int i = 0; i < 32; i++) mismatches += ((uint32_t *)[bad contents])[i];
+    printf("%s mismatches: %u\n", probe, mismatches);
+    failures += mismatches != 0;
+}
+
+static const uint32_t rows[] = {1, 3, 8, 13, 16};
+
+static void run_gemm(void)
+{
+    for (int i = 0; i < 5; i++) test_gemm(2048, 12288, rows[i]);
+    test_gemm(10240, 2048, 8);
+    test_gemm(6144, 2048, 8);
+    test_gemm(2048, 12288, 48);
+    test_gemm(2048, 512, 90);
+    for (int i = 0; i < 5; i++) test_ssm_out(rows[i]);
+    test_swiglu(8);
+    test_swiglu(5);
+}
+
+static void run_hyper_connections(void)
+{
+    for (int i = 0; i < 5; i++) test_hyper_connection(260, rows[i]);
+    test_hyper_connection(256, 8);
+    test_hyper_connection(260, 57);
+    for (int i = 0; i < 5; i++) test_hyper_connection_q8(260, rows[i]);
+    test_hyper_connection_q8(256, 1);
+    test_hyper_connection_q8(260, 57);
+}
+
+static void run_moe(void)
+{
+    const moe_weights_t w = moe_random(), wi = moe_interleaved(w);
+    for (int i = 0; i < 5; i++) test_moe_decode(w, wi, rows[i]);
+    test_moe_prefill(w, wi, 48);
+    test_moe_prefill(w, wi, 300);
+}
+
+static void run_int8(void)
+{
+    const moe_weights_t w = moe_random(), wi = moe_interleaved(w);
+    test_i8_gemm(2048, 12288, 48);
+    test_i8_gemm(2048, 512, 17);
+    test_i8_gemm(4096, 2048, 90);
+    test_i8_gemm(2048, 256, 33);
+    test_i8_moe(w, wi, 48);
+    test_i8_moe(w, wi, 300);
+}
+
+static void run_benchmarks(void)
+{
+    const uint32_t lengths[] = {16, 32, 48, 96, 256, 1024};
+    const moe_weights_t wi = moe_random();
+    bench_hc(1);
+    bench_hc(8);
+    bench_hc(16);
+    for (int i = 0; i < 6; i++) bench_gemm(2048, 12288, lengths[i]);
+    for (int i = 0; i < 6; i++) bench_gemm(4096, 2048, lengths[i]);
+    for (int i = 0; i < 6; i++) bench_moe(wi, lengths[i]);
+}
+
+int main(int argc, char **argv)
+{
+    const char *group = argc > 1 ? argv[1] : NULL;
+    int (^selected)(const char *) = ^(const char *name) { return group == NULL || strcmp(group, name) == 0; };
     @autoreleasepool {
         dev = MTLCreateSystemDefaultDevice();
         queue = [dev newCommandQueue];
@@ -455,30 +873,15 @@ int main(void)
         spec_lib = library("src/metal/qwen4_spec.metal", MTLLanguageVersion3_2);
         prefill_lib = library("src/metal/qwen4_prefill.metal", MTLLanguageVersion3_2);
         srand(7);
-        id<MTLBuffer> bad = buffer(128);
-        dispatch(pipeline(metal4_lib, "m4_layout_probe"), NULL, 0, (arg_t[]){{bad, 0}}, 1, (dispatch_t){MTLSizeMake(1, 1, 1), 32}, 1);
-        uint32_t mismatches = 0;
-        for (int i = 0; i < 32; i++) mismatches += ((uint32_t *)[bad contents])[i];
-        printf("layout probe mismatches: %u\n", mismatches);
-        failures += mismatches != 0;
+        check_layout("m4_layout_probe");
+        check_layout("m4_layout_probe_i8");
 
-        const uint32_t rows[] = {1, 3, 8, 13, 16};
-        for (int i = 0; i < 5; i++) test_gemm(2048, 12288, rows[i]);
-        test_gemm(10240, 2048, 8);
-        test_gemm(6144, 2048, 8);
-        test_gemm(2048, 12288, 48);
-        test_gemm(2048, 512, 90);
-        for (int i = 0; i < 5; i++) test_ssm_out(rows[i]);
-        test_swiglu(8);
-        test_swiglu(5);
-        for (int i = 0; i < 5; i++) test_hyper_connection(260, rows[i]);
-        test_hyper_connection(256, 8);
-        test_hyper_connection(260, 57);
-        const moe_weights_t w = moe_random(), wi = moe_interleaved(w);
-        for (int i = 0; i < 5; i++) test_moe_decode(w, wi, rows[i]);
-        test_moe_prefill(w, wi, 48);
-        test_moe_prefill(w, wi, 300);
-        printf("%s (%d failures)\n", failures ? "FAILED" : "ALL PASS", failures);
+        if (selected("gemm")) run_gemm();
+        if (selected("hc")) run_hyper_connections();
+        if (selected("moe")) run_moe();
+        if (selected("int8")) run_int8();
+        if (selected("bench")) run_benchmarks();
+        printf("%s (%s, %d failures)\n", failures ? "FAILED" : "ALL PASS", group ? group : "all groups", failures);
     }
     return failures != 0;
 }
