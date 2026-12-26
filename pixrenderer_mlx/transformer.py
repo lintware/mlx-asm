@@ -174,7 +174,7 @@ class RendererTransformer(nn.Module):
         return self._known_times[key]
 
     def embed_time(self, times):
-        modulation, embedding = zip(*[self._time(value) for value in times])
+        modulation, embedding = zip(*[self._time(value) for value in times], strict=True)
         return mx.stack(modulation), mx.stack(embedding)
 
     def embed_text(self, text):

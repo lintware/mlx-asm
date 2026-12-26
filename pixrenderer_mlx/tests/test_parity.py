@@ -97,7 +97,10 @@ def test_readout(pair):
 
 
 @pytest.mark.parametrize("fast", [False, True])
-@pytest.mark.parametrize("options", [{}, {"bake": True}, {"strength": 0.5, "look": "reference_image"}, {"strength": 0.0, "look": None}])
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"bake": True}, {"strength": 0.5, "look": "reference_image"}, {"strength": 0.0, "look": None}],
+)
 def test_stream(pair, monkeypatch, fast, options):
     import torch
     from pixrenderer import PixRenderer as Upstream
@@ -117,11 +120,11 @@ def test_stream(pair, monkeypatch, fast, options):
     text = rng.normal(size=(5, 16)).astype(np.float32)
     frames = 9 + 12 * 16 + 4
     video = rng.integers(0, 256, (frames, 64, 96, 3), np.uint8)
-    theirs = Upstream(CONFIG, *parts).stream(prompt=torch.from_numpy(text), num_frames=frames, fast=fast, **look, **options)
-    tapes = [None if x is None else mx.array(x[0].permute(1, 2, 3, 0).numpy()) for x in (theirs.noise, theirs.structure_noise)]
-    ours = renderer.stream(
-        text=text, num_frames=frames, fast=fast, noise=tapes[0], structure_noise=tapes[1], **look, **options
-    )
+    shared = {"num_frames": frames, "fast": fast, **look, **options}
+    theirs = Upstream(CONFIG, *parts).stream(prompt=torch.from_numpy(text), **shared)
+    drawn = (theirs.noise, theirs.structure_noise)
+    tapes = [None if x is None else mx.array(x[0].permute(1, 2, 3, 0).numpy()) for x in drawn]
+    ours = renderer.stream(text=text, noise=tapes[0], structure_noise=tapes[1], **shared)
     done, worst = 0, 0.0
     while done < frames:
         part = video[done : done + ours.next_frames]

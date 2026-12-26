@@ -39,8 +39,8 @@ def build(kernel, input_types, output_types, template):
             constants.append(f"static constexpr int {name} = {int(value)};")
     names = [*kernel.inputs, *kernel.outputs]
     types = [f"const {t}" for t in input_types] + list(output_types)
-    buffers = "\n".join(f"static {t} *{n};" for t, n in zip(types, names))
-    bind = "\n".join(f"{n} = ({t} *)buffers[{i}];" for i, (t, n) in enumerate(zip(types, names)))
+    buffers = "\n".join(f"static {t} *{n};" for t, n in zip(types, names, strict=True))
+    bind = "\n".join(f"{n} = ({t} *)buffers[{i}];" for i, (t, n) in enumerate(zip(types, names, strict=True)))
     code = "\n".join(
         [
             f'#include "{SHIM}"',
@@ -96,7 +96,7 @@ def emulate(kernel, inputs, grid, threadgroup, shapes, dtypes, template=()):
         holders.append(block)
         pointers.append(view.ctypes.data)
     outputs = []
-    for shape, dtype in zip(shapes, dtypes):
+    for shape, dtype in zip(shapes, dtypes, strict=True):
         block, view = aligned(int(np.prod(shape)), TYPES[dtype][1])
         outputs.append((block, view, shape, dtype))
         pointers.append(view.ctypes.data)

@@ -73,7 +73,8 @@ def check_convolutional(folder, reference, kind):
     video, image = known["structure"][:9], known["image"][None]
     report(f"structure encoder {kind}", compare(host(structure(rounded_pixels(video))[0]), wanted))
     if kind == "float32":
-        report("structure encoder float32, exact pixels", compare(host(structure(pipeline.to_pixels(video))[0]), wanted))
+        exact = host(structure(pipeline.to_pixels(video))[0])
+        report("structure encoder float32, exact pixels", compare(exact, wanted))
     wanted = latent(known["appearance_latent_f32"])
     report(f"appearance encoder {kind}", compare(host(appearance(rounded_pixels(image))), wanted))
     wanted = known["readout_f32"][:5].transpose(0, 2, 3, 1)

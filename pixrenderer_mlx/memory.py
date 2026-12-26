@@ -164,7 +164,7 @@ class StreamMemory:
             self.originals = [mx.contiguous(keys.leading(end, self.rotary.time_dim)) for keys in self.keys]
             mx.eval(self.originals)
         turn = self.rotary.time_turn(offset)
-        for keys, original in zip(self.keys, self.originals):
+        for keys, original in zip(self.keys, self.originals, strict=True):
             keys.write_leading(rotate(original, *turn))
         mx.eval([keys.arrays() for keys in self.keys])
         self.offset = offset

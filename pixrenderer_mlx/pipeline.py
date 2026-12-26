@@ -220,7 +220,7 @@ class Stream:
             modulation, embedding = self.model.embed_time(begins)
             memory = self.memory.video(self.block, n)
             hidden = self.model(self.model.patchify(x, VIDEO), modulation, positions, self.text, memory)
-            x = x + (end - start) * self.model.velocity(hidden, embedding, list(zip(begins, ends)))
+            x = x + (end - start) * self.model.velocity(hidden, embedding, list(zip(begins, ends, strict=True)))
             mx.eval(x, hidden)
         return self._pin(x).astype(self.model.dtype), hidden
 

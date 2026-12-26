@@ -2,8 +2,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-
 from emulate import emulate
+
 from pixrenderer_mlx.kernels import Kernel
 from pixrenderer_mlx.memory import Int8Store
 from pixrenderer_mlx.metal_ops import MetalOps
@@ -49,10 +49,10 @@ def test_modulated_norms(metal, dim, frames):
     weight, bias = normal(dim), normal(dim)
     plain = MlxOps()
     close(metal.adaln(x, shift, scale), plain.adaln(*wide(x, shift, scale)))
-    for got, want in zip(metal.add_adaln(x, y, shift, scale), plain.add_adaln(*wide(x, y, shift, scale))):
+    for got, want in zip(metal.add_adaln(x, y, shift, scale), plain.add_adaln(*wide(x, y, shift, scale)), strict=True):
         close(got, want)
     got = metal.gated_add_norm(x, y, gate, weight, bias)
-    for a, b in zip(got, plain.gated_add_norm(*wide(x, y, gate, weight, bias))):
+    for a, b in zip(got, plain.gated_add_norm(*wide(x, y, gate, weight, bias)), strict=True):
         close(a, b)
 
 
@@ -102,13 +102,13 @@ def test_attention(metal, bits, ranges):
     query, keys, values = normal(1, 3, 70, 128), normal(1, 3, 80, 128, scale=2), normal(1, 3, 80, 128)
     if bits:
         stores = [Int8Store(keys.shape, B, 44), Int8Store(values.shape, B)]
-        for store, x in zip(stores, (keys, values)):
+        for store, x in zip(stores, (keys, values), strict=True):
             store.write(0, 80, x)
         keys, values = (store.view() for store in stores)
     else:
         keys, values = (keys, None), (values, None)
-    want = MlxOps().attention(query.astype(mx.float32), *([a if s is None else a.astype(mx.float32) * s, None]
-                              if s is not None else [a.astype(mx.float32), None] for a, s in (keys, values)), ranges)
+    exact = [(a.astype(mx.float32) * (1 if s is None else s), None) for a, s in (keys, values)]
+    want = MlxOps().attention(query.astype(mx.float32), *exact, ranges)
     close(metal.attention(query, keys, values, ranges), want, relative=0.012, cosine=0.9999)
 
 

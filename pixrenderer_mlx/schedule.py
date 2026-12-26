@@ -1,3 +1,5 @@
+from itertools import pairwise
+
 import numpy as np
 
 
@@ -13,7 +15,7 @@ def model_time(value):
 
 def step_intervals(num_steps, shift, last_step):
     times = [model_time(t) for t in interval_times(num_steps, shift, last_step)]
-    return list(zip(times[:-1], times[1:]))
+    return list(pairwise(times))
 
 
 def structure_relaxation(strength):
