@@ -42,7 +42,7 @@ ifeq ($(UNAME_S),Darwin)
   CFLAGS += -DAI_HAS_METAL=1
   LDFLAGS += -framework Metal -framework Foundation
   METAL_OBJ := $(BUILD)/metal_backend.o
-  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/nemochonk_metal.o $(BUILD)/nc_radix_cache.o $(BUILD)/server.o
+  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/nemochonk_metal.o $(BUILD)/glimmer_metal.o $(BUILD)/nc_radix_cache.o $(BUILD)/server.o
 endif
 
 ifneq ($(ARCH_DIR),)
@@ -58,11 +58,11 @@ REF_PLAIN_SRC := $(filter-out src/ref/opt_%,$(wildcard src/ref/*.c))
 REF_OPT_OBJ := $(patsubst src/ref/opt_%.c,$(BUILD)/ref_opt_%.o,$(REF_OPT_SRC))
 REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
-MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
+MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/hf_tokenizer.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
 
 .PHONY: all test test-gguf test-server bench bench-0.8b clean
 
-all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b
+all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/test_glimmer $(BUILD)/bench_dot $(BUILD)/bench_0_8b
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -96,6 +96,12 @@ $(BUILD)/nc_radix_cache.o: src/metal/nc_radix_cache.c src/metal/nc_radix_cache.h
 $(BUILD)/nemochonk_metal.o: src/metal/nemochonk_metal.m src/nemochonk.h src/safetensors.h src/tekken.h src/ngram_sam.h src/metal/nc_radix_cache.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
+$(BUILD)/glimmer_metal.o: src/metal/glimmer_metal.m src/glimmer.h src/safetensors.h src/hf_tokenizer.h src/ngram_sam.h src/metal/nc_radix_cache.h | $(BUILD)
+	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+
+$(BUILD)/hf_tokenizer.o: src/hf_tokenizer.c src/hf_tokenizer.h src/unicode_tables.h | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
 $(BUILD)/ngram_sam.o: src/ngram_sam.c src/ngram_sam.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
@@ -108,7 +114,7 @@ $(BUILD)/tekken.o: src/tekken.c src/tekken.h | $(BUILD)
 $(BUILD)/ngram_sam.o: src/ngram_sam.c src/ngram_sam.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/server.o: src/server.c src/qwen4.h src/nemochonk.h src/web_ui.h | $(BUILD)
+$(BUILD)/server.o: src/server.c src/qwen4.h src/nemochonk.h src/glimmer.h src/web_ui.h | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-overlength-strings -Isrc -c $< -o $@
 
 $(BUILD)/test_server_parse: tests/test_server_parse.c src/server.c $(KERNEL_OBJ) $(filter-out $(BUILD)/server.o,$(MODEL_OBJ))
@@ -135,16 +141,20 @@ $(BUILD)/test_kernels: tests/test_kernels.c $(KERNEL_OBJ)
 $(BUILD)/test_tokenizer: tests/test_tokenizer.c $(BUILD)/tokenizer.o
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
+$(BUILD)/test_glimmer: tests/test_glimmer.c $(BUILD)/safetensors.o $(BUILD)/hf_tokenizer.o $(BUILD)/ngram_sam.o $(if $(METAL_OBJ),$(BUILD)/nc_radix_cache.o $(BUILD)/glimmer_metal.o)
+	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) -o $@
+
 $(BUILD)/bench_dot: bench/bench_dot.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/bench_0_8b: bench/bench_0_8b.c $(KERNEL_OBJ)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
-test: $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer
+test: $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/test_glimmer
 	$(BUILD)/test_dot
 	$(BUILD)/test_kernels
 	$(BUILD)/test_tokenizer
+	$(BUILD)/test_glimmer
 	$(if $(METAL_OBJ),$(MAKE) test-server)
 
 test-server: $(BUILD)/test_server_parse

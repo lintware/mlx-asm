@@ -23,6 +23,7 @@
 
 #ifdef AI_HAS_METAL
 
+#include "glimmer.h"
 #include "nemochonk.h"
 #include "qwen4.h"
 #include "web_ui.h"
@@ -4118,6 +4119,915 @@ int mlxasm_serve_nemochonk(const char *model_dir, const char *shader_path,
     close(sfd);
     pthread_mutex_destroy(&srv.stats_mu);
     nc_engine_destroy(eng);
+    return 0;
+}
+
+/* ============================================================================
+ * Muse-Glimmer-1.5 HTTP/SSE Server (OpenAI + Anthropic + Studio UI)
+ * ============================================================================ */
+
+typedef struct {
+    glimmer_engine_t *eng;
+    int32_t           tok_start;
+    int32_t           tok_msg;
+    int32_t           tok_eom;
+    int32_t           tok_eot;
+    pthread_mutex_t   stats_mu;
+    uint64_t          req_count;
+    uint64_t          total_prompt_toks;
+    uint64_t          total_cached_toks;
+    uint64_t          total_gen_toks;
+    double            last_prefill_tps;
+    double            last_decode_tps;
+} gl_srv_ctx_t;
+
+typedef struct {
+    const glimmer_engine_t *eng;
+    int32_t                *ids;
+    size_t                  len;
+    size_t                  cap;
+} gl_tok_buf_t;
+
+static void gl_tb_append(gl_tok_buf_t *tb, const char *s, size_t n, int allow_special)
+{
+    if (!s || n == 0 || tb->len >= tb->cap) return;
+    tb->len += glimmer_engine_tokenize(tb->eng, s, n, tb->ids + tb->len, tb->cap - tb->len, allow_special);
+}
+
+static void gl_tb_special(gl_tok_buf_t *tb, const char *tag)
+{
+    gl_tb_append(tb, tag, strlen(tag), 1);
+}
+
+static void gl_sb_append_esc(sbuf_t *b, const char *s)
+{
+    if (!s) return;
+    for (const char *p = s; *p; p++) {
+        if (p[0] == '<' && p[1] == '|') {
+            sb_append(b, "< |");
+            p++;
+        } else {
+            sb_append_n(b, p, 1);
+        }
+    }
+}
+
+static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_req_t *r,
+                                      int enable_think, int32_t *out_ids, size_t max_out)
+{
+    gl_tok_buf_t tb = { eng, out_ids, 0, max_out };
+    gl_tb_special(&tb, "<|begin_of_text|>");
+    gl_tb_special(&tb, "<|start|>");
+    gl_tb_append(&tb, "system", 6, 0);
+    gl_tb_special(&tb, "<|message|>");
+
+    int effort_num = 256;
+    if (!enable_think || strcmp(r->reasoning_effort, "off") == 0 || strcmp(r->reasoning_effort, "none") == 0) {
+        effort_num = 8;
+    } else if (strcmp(r->reasoning_effort, "low") == 0) {
+        effort_num = 8;
+    } else if (strcmp(r->reasoning_effort, "medium") == 0) {
+        effort_num = 32;
+    } else if (strcmp(r->reasoning_effort, "high") == 0) {
+        effort_num = 256;
+    } else if (strcmp(r->reasoning_effort, "xhigh") == 0 || strcmp(r->reasoning_effort, "max") == 0) {
+        effort_num = 512;
+    }
+
+    sbuf_t sys; sb_init(&sys, 1024);
+    if (r->top_system && r->top_system[0]) {
+        gl_sb_append_esc(&sys, r->top_system);
+    }
+    for (size_t i = 0; i < r->n_msgs; i++) {
+        if (strcmp(r->msgs[i].role, "system") == 0 || strcmp(r->msgs[i].role, "developer") == 0) {
+            if (r->msgs[i].content && r->msgs[i].content[0]) {
+                if (sys.len > 0) sb_append(&sys, "\n\n");
+                gl_sb_append_esc(&sys, r->msgs[i].content);
+            }
+        }
+    }
+    if (r->n_tools > 0) {
+        if (sys.len > 0) sb_append(&sys, "\n\n");
+        sb_append(&sys,
+            "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+            "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+            "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n"
+            "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n"
+            "</atem:invoke>\n</atem:function_calls>\n\n"
+            "Here are the functions available in JSONSchema format:\n");
+        for (size_t i = 0; i < r->n_tools; i++) {
+            sb_append(&sys, r->tools_json[i]);
+            sb_append(&sys, "\n");
+        }
+    }
+    char eff_line[96];
+    snprintf(eff_line, sizeof(eff_line), "%sReasoning strength: %d.\n\n"
+             "Use the appropriate recipient for each message:\n"
+             "- \"self\": private reasoning and tool planning.\n"
+             "- \"commentary\": user-visible intermediate updates.\n"
+             "- \"user\": messages that end the assistant turn.",
+             sys.len > 0 ? "\n\n" : "", effort_num);
+    sb_append(&sys, eff_line);
+    gl_tb_append(&tb, sys.data, sys.len, 0);
+    sb_free(&sys);
+    gl_tb_special(&tb, "<|eot|>");
+
+    for (size_t i = 0; i < r->n_msgs; i++) {
+        const chat_msg_t *m = &r->msgs[i];
+        if (strcmp(m->role, "system") == 0 || strcmp(m->role, "developer") == 0) continue;
+        if (strcmp(m->role, "user") == 0) {
+            gl_tb_special(&tb, "<|start|>");
+            gl_tb_append(&tb, "user", 4, 0);
+            gl_tb_special(&tb, "<|message|>");
+            if (m->content && m->content[0]) {
+                sbuf_t clean; sb_init(&clean, strlen(m->content) + 16);
+                gl_sb_append_esc(&clean, m->content);
+                gl_tb_append(&tb, clean.data, clean.len, 0);
+                sb_free(&clean);
+            }
+            gl_tb_special(&tb, "<|eot|>");
+        } else if (strcmp(m->role, "tool") == 0) {
+            const char *tname = (m->tool_call_id && m->tool_call_id[0]) ? m->tool_call_id : "tool";
+            for (size_t j = i; j > 0; j--) {
+                const chat_msg_t *pm = &r->msgs[j - 1];
+                if (strcmp(pm->role, "assistant") == 0 && pm->n_tool_calls > 0 && m->tool_call_id) {
+                    for (size_t c = 0; c < pm->n_tool_calls; c++) {
+                        if (pm->tool_calls[c].id && strcmp(pm->tool_calls[c].id, m->tool_call_id) == 0 &&
+                            pm->tool_calls[c].name) {
+                            tname = pm->tool_calls[c].name;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            gl_tb_special(&tb, "<|start|>");
+            sbuf_t hdr; sb_init(&hdr, 128);
+            sb_append(&hdr, "tool ");
+            gl_sb_append_esc(&hdr, tname);
+            gl_tb_append(&tb, hdr.data, hdr.len, 0);
+            sb_free(&hdr);
+            gl_tb_special(&tb, "<|message|>");
+            sbuf_t tbdy; sb_init(&tbdy, 256);
+            sb_append(&tbdy, "<tool_output name=\"");
+            gl_sb_append_esc(&tbdy, tname);
+            sb_append(&tbdy, "\">\n");
+            if (m->content) gl_sb_append_esc(&tbdy, m->content);
+            sb_append(&tbdy, "\n</tool_output>");
+            gl_tb_append(&tb, tbdy.data, tbdy.len, 0);
+            sb_free(&tbdy);
+            gl_tb_special(&tb, "<|eot|>");
+        } else if (strcmp(m->role, "assistant") == 0) {
+            if (m->reasoning && m->reasoning[0]) {
+                gl_tb_special(&tb, "<|start|>");
+                gl_tb_append(&tb, "assistant to=self", 17, 0);
+                gl_tb_special(&tb, "<|message|>");
+                sbuf_t clean; sb_init(&clean, strlen(m->reasoning) + 16);
+                gl_sb_append_esc(&clean, m->reasoning);
+                gl_tb_append(&tb, clean.data, clean.len, 0);
+                sb_free(&clean);
+                gl_tb_special(&tb, "<|eom|>");
+            }
+            if (m->n_tool_calls > 0) {
+                if (m->content && m->content[0]) {
+                    gl_tb_special(&tb, "<|start|>");
+                    gl_tb_append(&tb, "assistant to=commentary", 23, 0);
+                    gl_tb_special(&tb, "<|message|>");
+                    sbuf_t clean; sb_init(&clean, strlen(m->content) + 16);
+                    gl_sb_append_esc(&clean, m->content);
+                    gl_tb_append(&tb, clean.data, clean.len, 0);
+                    sb_free(&clean);
+                    gl_tb_special(&tb, "<|eom|>");
+                }
+                for (size_t c = 0; c < m->n_tool_calls; c++) {
+                    const chat_tool_call_t *tc = &m->tool_calls[c];
+                    const char *fn = tc->name ? tc->name : "tool";
+                    gl_tb_special(&tb, "<|start|>");
+                    sbuf_t hdr; sb_init(&hdr, 128);
+                    sb_append(&hdr, "assistant to=");
+                    gl_sb_append_esc(&hdr, fn);
+                    gl_tb_append(&tb, hdr.data, hdr.len, 0);
+                    sb_free(&hdr);
+                    gl_tb_special(&tb, "<|message|>");
+                    sbuf_t atem; sb_init(&atem, 256);
+                    sb_append(&atem, "<atem:function_calls>\n<atem:invoke name=\"");
+                    gl_sb_append_esc(&atem, fn);
+                    sb_append(&atem, "\">\n");
+                    if (tc->arguments_json && tc->arguments_json[0]) {
+                        const char *p = js_skip_ws(tc->arguments_json);
+                        if (p && *p == '{') {
+                            p++;
+                            while (*p) {
+                                p = js_skip_ws(p);
+                                if (*p == '}' || !*p) break;
+                                sbuf_t ak; sb_init(&ak, 32);
+                                p = js_parse_str(p, &ak);
+                                if (!p) { sb_free(&ak); break; }
+                                p = js_skip_ws(p);
+                                if (*p == ':') p++;
+                                p = js_skip_ws(p);
+                                sb_append(&atem, "<atem:parameter name=\"");
+                                gl_sb_append_esc(&atem, ak.data);
+                                sb_append(&atem, "\">");
+                                if (*p == '"') {
+                                    sbuf_t av; sb_init(&av, 64);
+                                    p = js_parse_str(p, &av);
+                                    gl_sb_append_esc(&atem, av.data);
+                                    sb_free(&av);
+                                } else {
+                                    const char *ve = js_skip_val(p);
+                                    if (!ve) { sb_free(&ak); break; }
+                                    sb_append_n(&atem, p, (size_t)(ve - p));
+                                    p = ve;
+                                }
+                                sb_append(&atem, "</atem:parameter>\n");
+                                sb_free(&ak);
+                                if (!p) break;
+                                p = js_skip_ws(p);
+                                if (*p == ',') p++;
+                            }
+                        }
+                    }
+                    sb_append(&atem, "</atem:invoke>\n</atem:function_calls>");
+                    gl_tb_append(&tb, atem.data, atem.len, 0);
+                    sb_free(&atem);
+                    gl_tb_special(&tb, (c + 1 == m->n_tool_calls) ? "<|eot|>" : "<|eom|>");
+                }
+            } else if (m->content && m->content[0]) {
+                gl_tb_special(&tb, "<|start|>");
+                gl_tb_append(&tb, "assistant to=user", 17, 0);
+                gl_tb_special(&tb, "<|message|>");
+                sbuf_t clean; sb_init(&clean, strlen(m->content) + 16);
+                gl_sb_append_esc(&clean, m->content);
+                gl_tb_append(&tb, clean.data, clean.len, 0);
+                sb_free(&clean);
+                gl_tb_special(&tb, "<|eot|>");
+            }
+        }
+    }
+
+    gl_tb_special(&tb, "<|start|>");
+    gl_tb_append(&tb, "assistant", 9, 0);
+    return tb.len;
+}
+
+typedef enum {
+    GL_CH_WAIT_MSG = 0,
+    GL_CH_THINK = 1,
+    GL_CH_TEXT = 2,
+    GL_CH_TOOL = 3
+} gl_chan_t;
+
+typedef struct {
+    stream_state_t      st;
+    const gl_srv_ctx_t *srv;
+    gl_chan_t           ch;
+    sbuf_t              hdr;
+    sbuf_t              atem_buf;
+    int                 in_atem;
+} gl_stream_t;
+
+static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
+{
+    /* Parse <atem:invoke name="..."> ... <atem:parameter name="...">val</atem:parameter> */
+    const char *inv = strstr(body, "<atem:invoke");
+    if (!inv) {
+        emit_chunk(&gs->st, 0, body, len);
+        return;
+    }
+    const char *np = strstr(inv, "name=\"");
+    const char *gt = strchr(inv, '>');
+    if (!np || !gt || np > gt) {
+        emit_chunk(&gs->st, 0, body, len);
+        return;
+    }
+    np += 6;
+    const char *ne = strchr(np, '"');
+    if (!ne || ne > gt) {
+        emit_chunk(&gs->st, 0, body, len);
+        return;
+    }
+    sbuf_t fname; sb_init(&fname, 64);
+    sb_append_n(&fname, np, (size_t)(ne - np));
+    sbuf_t args; sb_init(&args, 256);
+    sb_append(&args, "{");
+
+    int n_params = 0;
+    const char *cur = gt + 1;
+    const char *end = body + len;
+    while (cur < end) {
+        const char *pt = strstr(cur, "<atem:parameter");
+        if (!pt || pt >= end) break;
+        const char *pk = strstr(pt, "name=\"");
+        const char *pgt = strchr(pt, '>');
+        if (!pk || !pgt || pk > pgt || pgt >= end) break;
+        pk += 6;
+        const char *pke = strchr(pk, '"');
+        if (!pke || pke > pgt) break;
+        sbuf_t pkey; sb_init(&pkey, 32);
+        sb_append_n(&pkey, pk, (size_t)(pke - pk));
+
+        const char *vs = pgt + 1;
+        const char *ve = strstr(vs, "</atem:parameter>");
+        if (!ve || ve > end) ve = end;
+        if (n_params > 0) sb_append(&args, ",");
+        sb_append_json_str(&args, pkey.data, pkey.len);
+        sb_append(&args, ":");
+        size_t vlen = (size_t)(ve - vs);
+        int schema_ns = chat_req_lookup_param_non_string(gs->st.req, fname.data, pkey.data);
+        if ((schema_ns == 1 || (schema_ns < 0 && vlen > 0 &&
+             (vs[0] == '{' || vs[0] == '[' || (vlen == 4 && memcmp(vs, "true", 4) == 0) ||
+              (vlen == 5 && memcmp(vs, "false", 5) == 0) || (vlen == 4 && memcmp(vs, "null", 4) == 0)))) &&
+            is_valid_json_value(vs, vlen)) {
+            sb_append_n(&args, vs, vlen);
+        } else {
+            sb_append_json_str(&args, vs, vlen);
+        }
+        sb_free(&pkey);
+        n_params++;
+        cur = (ve < end) ? (ve + 17) : end;
+    }
+    sb_append(&args, "}");
+
+    /* Reuse Qwen4 XML tool emission path via temporary <function=NAME>... or direct JSON emit */
+    int idx = gs->st.n_tool_calls++;
+    char call_id[64];
+    snprintf(call_id, sizeof(call_id), "call_%lx_%d",
+             (unsigned long)gs->st.created ^ (unsigned long)(uintptr_t)&gs->st, idx);
+    if (gs->st.acc_tool_calls_json.len > 0) sb_append(&gs->st.acc_tool_calls_json, ",");
+    if (!gs->st.is_anthropic) {
+        sb_append(&gs->st.acc_tool_calls_json, "{\"id\":");
+        sb_append_json_str(&gs->st.acc_tool_calls_json, call_id, strlen(call_id));
+        sb_append(&gs->st.acc_tool_calls_json, ",\"type\":\"function\",\"function\":{\"name\":");
+        sb_append_json_str(&gs->st.acc_tool_calls_json, fname.data, fname.len);
+        sb_append(&gs->st.acc_tool_calls_json, ",\"arguments\":");
+        sb_append_json_str(&gs->st.acc_tool_calls_json, args.data, args.len);
+        sb_append(&gs->st.acc_tool_calls_json, "}}");
+    } else {
+        sb_append(&gs->st.acc_tool_calls_json, "{\"type\":\"tool_use\",\"id\":");
+        sb_append_json_str(&gs->st.acc_tool_calls_json, call_id, strlen(call_id));
+        sb_append(&gs->st.acc_tool_calls_json, ",\"name\":");
+        sb_append_json_str(&gs->st.acc_tool_calls_json, fname.data, fname.len);
+        sb_append(&gs->st.acc_tool_calls_json, ",\"input\":");
+        sb_append_n(&gs->st.acc_tool_calls_json, args.data, args.len);
+        sb_append(&gs->st.acc_tool_calls_json, "}");
+    }
+    if (gs->st.stream) {
+        sbuf_t ev; sb_init(&ev, fname.len + args.len + 320);
+        if (!gs->st.is_anthropic) {
+            char hd[256];
+            snprintf(hd, sizeof(hd),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"%s\","
+                "\"type\":\"function\",\"function\":{\"name\":",
+                gs->st.req_id, gs->st.created, gs->st.model, idx, call_id);
+            sb_append(&ev, hd);
+            sb_append_json_str(&ev, fname.data, fname.len);
+            sb_append(&ev, ",\"arguments\":");
+            sb_append_json_str(&ev, args.data, args.len);
+            sb_append(&ev, "}}]},\"finish_reason\":null}]}\n\n");
+        } else {
+            if (gs->st.anth_block_open) {
+                char sev[128];
+                snprintf(sev, sizeof(sev),
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\n",
+                    gs->st.anth_block_idx);
+                sb_append(&ev, sev);
+                gs->st.anth_block_idx++;
+                gs->st.anth_block_open = 0;
+            }
+            char sev[256];
+            snprintf(sev, sizeof(sev),
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":%d,"
+                "\"content_block\":{\"type\":\"tool_use\",\"id\":\"%s\",\"name\":",
+                gs->st.anth_block_idx, call_id);
+            sb_append(&ev, sev);
+            sb_append_json_str(&ev, fname.data, fname.len);
+            sb_append(&ev, ",\"input\":{}}}\n\n");
+            char dev[160];
+            snprintf(dev, sizeof(dev),
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":%d,"
+                "\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":",
+                gs->st.anth_block_idx);
+            sb_append(&ev, dev);
+            sb_append_json_str(&ev, args.data, args.len);
+            sb_append(&ev, "}}\n\n");
+            char eev[128];
+            snprintf(eev, sizeof(eev),
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\n",
+                gs->st.anth_block_idx);
+            sb_append(&ev, eev);
+            gs->st.anth_block_idx++;
+        }
+        if (send_all(gs->st.fd, ev.data, ev.len) != 0) gs->st.write_err = 1;
+        sb_free(&ev);
+    }
+    sb_free(&fname);
+    sb_free(&args);
+}
+
+static int gl_stream_token_cb(int32_t token_id, const char *piece, size_t piece_len,
+                              int n_gen, double elapsed_sec, void *user_ctx)
+{
+    gl_stream_t *gs = (gl_stream_t *)user_ctx;
+    gs->st.cur_n_gen = n_gen;
+    gs->st.cur_elapsed = elapsed_sec;
+
+    if ((n_gen & 15) == 0 && socket_peer_closed(gs->st.fd)) {
+        gs->st.write_err = 1;
+        return 1;
+    }
+
+    if (token_id == gs->srv->tok_start || token_id == gs->srv->tok_eom || token_id == gs->srv->tok_eot) {
+        if (gs->in_atem && gs->atem_buf.len > 0) {
+            gl_emit_atem_block(gs, gs->atem_buf.data, gs->atem_buf.len);
+            gs->atem_buf.len = 0;
+            gs->in_atem = 0;
+        }
+        gs->hdr.len = 0;
+        gs->ch = GL_CH_WAIT_MSG;
+        return gs->st.write_err ? 1 : 0;
+    }
+
+    if (token_id == gs->srv->tok_msg) {
+        if (gs->hdr.len > 0 && strstr(gs->hdr.data, "to=self") != NULL) {
+            gs->ch = GL_CH_THINK;
+        } else if (gs->hdr.len > 0 && (strstr(gs->hdr.data, "to=user") != NULL ||
+                                       strstr(gs->hdr.data, "to=commentary") != NULL)) {
+            gs->ch = GL_CH_TEXT;
+        } else {
+            gs->ch = GL_CH_TOOL;
+        }
+        gs->hdr.len = 0;
+        return 0;
+    }
+
+    if (gs->ch == GL_CH_WAIT_MSG) {
+        sb_append_n(&gs->hdr, piece, piece_len);
+        /* Fallback if non-Harmony text streams without <|message|> */
+        if (gs->hdr.len > 64 && strstr(gs->hdr.data, "to=") == NULL) {
+            emit_chunk(&gs->st, 0, gs->hdr.data, gs->hdr.len);
+            gs->hdr.len = 0;
+            gs->ch = GL_CH_TEXT;
+        }
+        return gs->st.write_err ? 1 : 0;
+    }
+
+    if (gs->ch == GL_CH_THINK) {
+        return emit_chunk(&gs->st, 1, piece, piece_len);
+    }
+
+    if (gs->ch == GL_CH_TOOL || gs->in_atem) {
+        sb_append_n(&gs->atem_buf, piece, piece_len);
+        gs->in_atem = 1;
+        if (strstr(gs->atem_buf.data, "</atem:invoke>") != NULL) {
+            gl_emit_atem_block(gs, gs->atem_buf.data, gs->atem_buf.len);
+            gs->atem_buf.len = 0;
+            gs->in_atem = 0;
+        }
+        return gs->st.write_err ? 1 : 0;
+    }
+
+    /* GL_CH_TEXT: check for inline <atem:function_calls> or <atem:invoke */
+    if (memchr(piece, '<', piece_len) != NULL) {
+        sb_append_n(&gs->atem_buf, piece, piece_len);
+        if (strstr(gs->atem_buf.data, "<atem:") != NULL) {
+            gs->in_atem = 1;
+            return 0;
+        }
+        int rc = emit_chunk(&gs->st, 0, gs->atem_buf.data, gs->atem_buf.len);
+        gs->atem_buf.len = 0;
+        return rc;
+    }
+    return emit_chunk(&gs->st, 0, piece, piece_len);
+}
+
+static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, int is_anthropic)
+{
+    chat_req_t req;
+    if (parse_chat_req(body, &req) != 0) {
+        const char *err = "{\"error\":{\"message\":\"Invalid JSON request body\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
+    if (!req.model[0] || strcmp(req.model, "qwen4-35b-a3b") == 0) {
+        snprintf(req.model, sizeof(req.model), "muse-glimmer-1.5");
+    }
+
+    int enable_think = (req.enable_thinking < 0) ? 1 : req.enable_thinking;
+    glimmer_gen_params_t gp = {0};
+    gp.temperature = req.has_temp ? req.temperature : 0.0f;
+    gp.top_p       = req.has_top_p ? req.top_p : 0.95f;
+    gp.top_k       = req.has_top_k ? req.top_k : 40;
+    gp.max_tokens  = req.has_max_tokens ? req.max_tokens : 4096;
+    gp.seed        = req.seed;
+
+    uint32_t max_ctx = glimmer_engine_max_ctx(srv->eng);
+    int32_t *prompt_ids = malloc((size_t)max_ctx * sizeof(int32_t));
+    size_t n_prompt = tokenize_glimmer_prompt(srv->eng, &req, enable_think, prompt_ids, max_ctx);
+    if (n_prompt == 0 || n_prompt + 4 >= max_ctx) {
+        free(prompt_ids);
+        const char *err = "{\"error\":{\"message\":\"Prompt exceeds context window or is empty\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
+
+    gl_stream_t gs_ctx;
+    memset(&gs_ctx, 0, sizeof(gs_ctx));
+    gs_ctx.srv = srv;
+    gs_ctx.ch = GL_CH_WAIT_MSG;
+    sb_init(&gs_ctx.hdr, 128);
+    sb_init(&gs_ctx.atem_buf, 512);
+
+    stream_state_t *st = &gs_ctx.st;
+    st->fd = fd;
+    st->is_anthropic = is_anthropic;
+    st->stream = req.stream;
+    st->req = &req;
+    st->created = (long)time(NULL);
+    snprintf(st->req_id, sizeof(st->req_id), "chatcmpl-%lx",
+             (unsigned long)st->created ^ (unsigned long)(uintptr_t)st);
+    snprintf(st->model, sizeof(st->model), "%s", req.model);
+    sb_init(&st->acc_think, 512);
+    sb_init(&st->acc_content, 2048);
+    sb_init(&st->tc_body, 128);
+    sb_init(&st->acc_tool_calls_json, 256);
+
+    if (req.stream) {
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(fd, sse_hdr, strlen(sse_hdr));
+        if (is_anthropic) {
+            char ms[320];
+            snprintf(ms, sizeof(ms),
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"%s\","
+                "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"%s\","
+                "\"usage\":{\"input_tokens\":%zu,\"output_tokens\":0}}}\n\n",
+                st->req_id, st->model, n_prompt);
+            send_all(fd, ms, strlen(ms));
+        }
+    }
+
+    glimmer_gen_stats_t gs = {0};
+    int rc = glimmer_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, gl_stream_token_cb, &gs_ctx, &gs);
+    free(prompt_ids);
+
+    if (!st->write_err) {
+        if (gs_ctx.hdr.len > 0) emit_chunk(st, 0, gs_ctx.hdr.data, gs_ctx.hdr.len);
+        if (gs_ctx.atem_buf.len > 0) {
+            if (gs_ctx.in_atem) gl_emit_atem_block(&gs_ctx, gs_ctx.atem_buf.data, gs_ctx.atem_buf.len);
+            else emit_chunk(st, 0, gs_ctx.atem_buf.data, gs_ctx.atem_buf.len);
+        }
+    }
+
+    pthread_mutex_lock(&srv->stats_mu);
+    srv->req_count++;
+    srv->total_prompt_toks += gs.prompt_tokens;
+    srv->total_cached_toks += gs.cached_tokens;
+    srv->total_gen_toks += (uint64_t)gs.gen_tokens;
+    srv->last_prefill_tps = gs.prefill_tps;
+    srv->last_decode_tps = gs.decode_tps;
+    pthread_mutex_unlock(&srv->stats_mu);
+
+    const char *fin = (st->n_tool_calls > 0 && gs.stop_reason == 1)
+        ? (is_anthropic ? "tool_use" : "tool_calls")
+        : (gs.stop_reason == 1 ? (is_anthropic ? "end_turn" : "stop")
+                               : (is_anthropic ? "max_tokens" : "length"));
+
+    if (rc != 0 && !req.stream) {
+        const char *err = "{\"error\":{\"message\":\"Inference engine error\"}}";
+        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+    } else if (req.stream && !st->write_err) {
+        if (!is_anthropic) {
+            char tail[640];
+            snprintf(tail, sizeof(tail),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+                "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
+                "\"mlx_asm_stats\":{\"prompt_tokens\":%zu,\"cached_tokens\":%zu,\"gen_tokens\":%d,"
+                "\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}\n\n"
+                "data: [DONE]\n\n",
+                st->req_id, st->created, st->model, fin,
+                gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+                gs.cached_tokens, gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens,
+                gs.prefill_tps, gs.decode_tps, gs.accept_rate);
+            send_all(fd, tail, strlen(tail));
+        } else {
+            char tail[512];
+            sbuf_t at; sb_init(&at, 512);
+            if (st->anth_block_open) {
+                snprintf(tail, sizeof(tail),
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\n",
+                    st->anth_block_idx);
+                sb_append(&at, tail);
+            }
+            snprintf(tail, sizeof(tail),
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"%s\"},"
+                "\"usage\":{\"output_tokens\":%d}}\n\n"
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                fin, gs.gen_tokens);
+            sb_append(&at, tail);
+            send_all(fd, at.data, at.len);
+            sb_free(&at);
+        }
+    } else if (!req.stream) {
+        sbuf_t resp; sb_init(&resp, st->acc_content.len + st->acc_think.len + st->acc_tool_calls_json.len + 640);
+        if (!is_anthropic) {
+            char h[256];
+            snprintf(h, sizeof(h),
+                "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
+                "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":",
+                st->req_id, st->created, st->model);
+            sb_append(&resp, h);
+            if (st->acc_content.len > 0 || st->n_tool_calls == 0) {
+                sb_append_json_str(&resp, st->acc_content.data, st->acc_content.len);
+            } else {
+                sb_append(&resp, "null");
+            }
+            if (st->acc_think.len > 0) {
+                sb_append(&resp, ",\"reasoning_content\":");
+                sb_append_json_str(&resp, st->acc_think.data, st->acc_think.len);
+            }
+            if (st->n_tool_calls > 0) {
+                sb_append(&resp, ",\"tool_calls\":[");
+                sb_append_n(&resp, st->acc_tool_calls_json.data, st->acc_tool_calls_json.len);
+                sb_append(&resp, "]");
+            }
+            char t[448];
+            snprintf(t, sizeof(t),
+                "},\"finish_reason\":\"%s\"}],"
+                "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
+                "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
+                "\"mlx_asm_stats\":{\"prompt_tokens\":%zu,\"cached_tokens\":%zu,\"gen_tokens\":%d,"
+                "\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}",
+                fin, gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+                gs.cached_tokens, gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens,
+                gs.prefill_tps, gs.decode_tps, gs.accept_rate);
+            sb_append(&resp, t);
+        } else {
+            char h[256];
+            snprintf(h, sizeof(h),
+                "{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"%s\",\"content\":[",
+                st->req_id, st->model);
+            sb_append(&resp, h);
+            int need_comma = 0;
+            if (st->acc_think.len > 0) {
+                sb_append(&resp, "{\"type\":\"thinking\",\"thinking\":");
+                sb_append_json_str(&resp, st->acc_think.data, st->acc_think.len);
+                sb_append(&resp, "}");
+                need_comma = 1;
+            }
+            if (st->acc_content.len > 0 || st->n_tool_calls == 0) {
+                if (need_comma) sb_append(&resp, ",");
+                sb_append(&resp, "{\"type\":\"text\",\"text\":");
+                sb_append_json_str(&resp, st->acc_content.data, st->acc_content.len);
+                sb_append(&resp, "}");
+                need_comma = 1;
+            }
+            if (st->n_tool_calls > 0) {
+                if (need_comma) sb_append(&resp, ",");
+                sb_append_n(&resp, st->acc_tool_calls_json.data, st->acc_tool_calls_json.len);
+            }
+            char t[256];
+            snprintf(t, sizeof(t),
+                "],\"stop_reason\":\"%s\",\"usage\":{\"input_tokens\":%zu,\"output_tokens\":%d}}",
+                fin, gs.prompt_tokens, gs.gen_tokens);
+            sb_append(&resp, t);
+        }
+        send_http_resp(fd, 200, "OK", "application/json", resp.data, resp.len);
+        sb_free(&resp);
+    }
+
+    sb_free(&gs_ctx.hdr);
+    sb_free(&gs_ctx.atem_buf);
+    sb_free(&st->acc_think);
+    sb_free(&st->acc_content);
+    sb_free(&st->tc_body);
+    sb_free(&st->acc_tool_calls_json);
+    chat_req_free(&req);
+}
+
+typedef struct {
+    gl_srv_ctx_t *srv;
+    int           fd;
+} gl_conn_arg_t;
+
+static void *gl_conn_thread(void *arg)
+{
+    gl_conn_arg_t *ca = (gl_conn_arg_t *)arg;
+    gl_srv_ctx_t *srv = ca->srv;
+    int fd = ca->fd;
+    free(ca);
+
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(fd); return NULL; }
+
+    char *hdr_end = NULL;
+    while (!hdr_end) {
+        if (len + 4096 >= cap) {
+            if (cap >= 1024 * 1024) break;
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) break;
+            buf = nb;
+        }
+        ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+        buf[len] = '\0';
+        hdr_end = strstr(buf, "\r\n\r\n");
+    }
+    if (!hdr_end) { free(buf); close(fd); return NULL; }
+
+    size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+    size_t content_len = 0;
+    const char *cl = buf;
+    while (cl < hdr_end) {
+        if (strncasecmp(cl, "Content-Length:", 15) == 0) {
+            content_len = (size_t)strtoull(cl + 15, NULL, 10);
+            break;
+        }
+        const char *nl = strchr(cl, '\n');
+        if (!nl) break;
+        cl = nl + 1;
+    }
+    if (content_len > 16 * 1024 * 1024) {
+        const char *e = "{\"error\":\"Payload too large\"}";
+        send_http_resp(fd, 413, "Payload Too Large", "application/json", e, strlen(e));
+        free(buf); close(fd); return NULL;
+    }
+    if (strstr(buf, "100-continue") && strstr(buf, "100-continue") < hdr_end) {
+        const char *c100 = "HTTP/1.1 100 Continue\r\n\r\n";
+        send_all(fd, c100, strlen(c100));
+    }
+    size_t total_need = hdr_len + content_len;
+    if (total_need + 1 > cap) {
+        char *nb = realloc(buf, total_need + 1);
+        if (!nb) { free(buf); close(fd); return NULL; }
+        buf = nb; cap = total_need + 1;
+    }
+    while (len < total_need) {
+        ssize_t n = recv(fd, buf + len, total_need - len, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    buf[len] = '\0';
+
+    char method[16] = {0}, path[256] = {0};
+    sscanf(buf, "%15s %255s", method, path);
+    char *qmark = strchr(path, '?');
+    if (qmark) *qmark = '\0';
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_http_resp(fd, 204, "No Content", "text/plain", "", 0);
+    } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
+        sbuf_t html; sb_init(&html, 20000);
+        for (size_t i = 0; i < MLXASM_WEB_UI_NUM_PARTS; i++) sb_append(&html, MLXASM_WEB_UI_PARTS[i]);
+        send_http_resp(fd, 200, "OK", "text/html; charset=utf-8", html.data, html.len);
+        sb_free(&html);
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/health") == 0) {
+        char out[512];
+        snprintf(out, sizeof(out),
+            "{\"status\":\"ok\",\"engine\":\"mlx-asm\",\"model\":\"muse-glimmer-1.5\","
+            "\"quant\":\"%s\",\"draft\":\"%s\",\"n_draft\":%d,\"tools\":true,"
+            "\"max_ctx\":%u,\"device\":\"%s\"}",
+            glimmer_engine_quant_name(srv->eng),
+            glimmer_engine_has_draft(srv->eng) ? "DFlash2-fractional_q4" : "ngram-sam",
+            glimmer_engine_n_draft(srv->eng),
+            glimmer_engine_max_ctx(srv->eng),
+            glimmer_engine_device_name(srv->eng));
+        send_http_resp(fd, 200, "OK", "application/json", out, strlen(out));
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/v1/models") == 0) {
+        char out[512];
+        snprintf(out, sizeof(out),
+            "{\"object\":\"list\",\"data\":[{\"id\":\"muse-glimmer-1.5\",\"object\":\"model\","
+            "\"owned_by\":\"mlx-asm\",\"meta\":{\"n_ctx\":%u,\"quant\":\"%s\",\"draft\":\"%s\"}}]}",
+            glimmer_engine_max_ctx(srv->eng),
+            glimmer_engine_quant_name(srv->eng),
+            glimmer_engine_has_draft(srv->eng) ? "DFlash2" : "ngram-sam");
+        send_http_resp(fd, 200, "OK", "application/json", out, strlen(out));
+    } else if (strcmp(method, "GET") == 0 && strcmp(path, "/metrics") == 0) {
+        char out[512];
+        pthread_mutex_lock(&srv->stats_mu);
+        snprintf(out, sizeof(out),
+            "mlxasm_requests_total %llu\n"
+            "mlxasm_prompt_tokens_total %llu\n"
+            "mlxasm_cached_tokens_total %llu\n"
+            "mlxasm_generated_tokens_total %llu\n"
+            "mlxasm_last_prefill_tps %.2f\n"
+            "mlxasm_last_decode_tps %.2f\n",
+            (unsigned long long)srv->req_count,
+            (unsigned long long)srv->total_prompt_toks,
+            (unsigned long long)srv->total_cached_toks,
+            (unsigned long long)srv->total_gen_toks,
+            srv->last_prefill_tps, srv->last_decode_tps);
+        pthread_mutex_unlock(&srv->stats_mu);
+        send_http_resp(fd, 200, "OK", "text/plain; charset=utf-8", out, strlen(out));
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
+        gl_handle_generation(srv, fd, buf + hdr_len, 0);
+    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/messages") == 0) {
+        gl_handle_generation(srv, fd, buf + hdr_len, 1);
+    } else {
+        const char *nf = "{\"error\":\"Not Found\"}";
+        send_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
+    }
+
+    free(buf);
+    close(fd);
+    return NULL;
+}
+
+int mlxasm_serve_glimmer(const char *model_dir, const char *shader_path, const char *draft_dir,
+                         const char *host, int port, uint32_t max_ctx, int n_draft)
+{
+    signal(SIGPIPE, SIG_IGN);
+    glimmer_engine_t *eng = glimmer_engine_create(model_dir, shader_path, draft_dir, max_ctx, n_draft);
+    if (!eng) {
+        fprintf(stderr, "mlx-asm serve: failed to initialize Muse-Glimmer engine\n");
+        return -1;
+    }
+
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) { perror("socket"); glimmer_engine_destroy(eng); return -1; }
+    int opt = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (!host || !host[0] || strcmp(host, "0.0.0.0") == 0) {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else {
+        inet_pton(AF_INET, host, &addr.sin_addr);
+    }
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind");
+        close(sfd); glimmer_engine_destroy(eng); return -1;
+    }
+    if (listen(sfd, 128) != 0) {
+        perror("listen");
+        close(sfd); glimmer_engine_destroy(eng); return -1;
+    }
+
+    gl_srv_ctx_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.eng = eng;
+    srv.tok_start = glimmer_engine_find_token(eng, "<|start|>", 9);
+    srv.tok_msg   = glimmer_engine_find_token(eng, "<|message|>", 11);
+    srv.tok_eom   = glimmer_engine_find_token(eng, "<|eom|>", 7);
+    srv.tok_eot   = glimmer_engine_find_token(eng, "<|eot|>", 7);
+    pthread_mutex_init(&srv.stats_mu, NULL);
+
+    fprintf(stderr,
+            "========================================================================\n"
+            "  mlx-asm Muse-Glimmer-1.5 Server READY (Pure C11 + Metal%s)\n"
+            "  Web Studio & Chat UI : http://%s:%d/\n"
+            "  OpenAI API           : http://%s:%d/v1/chat/completions\n"
+            "  Anthropic API        : http://%s:%d/v1/messages\n"
+            "  Context Window       : %u tokens\n"
+            "  GPU Device           : %s\n"
+            "========================================================================\n",
+            glimmer_engine_has_draft(eng) ? " + DFlash2" : "",
+            host ? host : "0.0.0.0", port,
+            host ? host : "0.0.0.0", port,
+            host ? host : "0.0.0.0", port,
+            glimmer_engine_max_ctx(eng), glimmer_engine_device_name(eng));
+
+    while (1) {
+        int cfd = accept(sfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        gl_conn_arg_t *ca = malloc(sizeof(gl_conn_arg_t));
+        ca->srv = &srv;
+        ca->fd = cfd;
+        pthread_t th;
+        if (pthread_create(&th, NULL, gl_conn_thread, ca) == 0) {
+            pthread_detach(th);
+        } else {
+            free(ca);
+            close(cfd);
+        }
+    }
+
+    close(sfd);
+    pthread_mutex_destroy(&srv.stats_mu);
+    glimmer_engine_destroy(eng);
     return 0;
 }
 

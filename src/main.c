@@ -6,6 +6,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include "gguf.h"
+#include "glimmer.h"
 #include "model.h"
 #include "nemochonk.h"
 #include "qwen4.h"
@@ -209,6 +210,14 @@ int main(int argc, char **argv)
             }
             return mlxasm_run_nemochonk(model_path, "src/metal/nemochonk.metal",
                                         prompt, max_new, raw, n_draft, nc_ctx) == 0 ? 0 : 1;
+        }
+        if (glimmer_is_model_dir(model_path)) {
+            if (serve) {
+                return mlxasm_serve_glimmer(model_path, "src/metal/glimmer.metal",
+                                            draft_path, host, port, max_ctx, n_draft) == 0 ? 0 : 1;
+            }
+            return mlxasm_run_glimmer(model_path, "src/metal/glimmer.metal",
+                                      draft_path, prompt, max_new, raw, n_draft, max_ctx) == 0 ? 0 : 1;
         }
     }
 #endif

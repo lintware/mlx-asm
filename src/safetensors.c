@@ -28,6 +28,10 @@ static st_dtype_t parse_dtype(const char *s, size_t len)
     if (len == 2 && memcmp(s, "U8", 2) == 0) return ST_U8;
     if (len == 3 && memcmp(s, "I32", 3) == 0) return ST_I32;
     if (len == 7 && memcmp(s, "F8_E4M3", 7) == 0) return ST_F8_E4M3;
+    if (len == 3 && memcmp(s, "U32", 3) == 0) return ST_U32;
+    if (len == 3 && memcmp(s, "U16", 3) == 0) return ST_U16;
+    if (len == 3 && memcmp(s, "I64", 3) == 0) return ST_I64;
+    if (len == 4 && memcmp(s, "BOOL", 4) == 0) return ST_BOOL;
     return ST_UNKNOWN;
 }
 
@@ -97,7 +101,9 @@ static const char *parse_u64(const char *p, const char *end, uint64_t *out)
     if (p >= end || !isdigit((unsigned char)*p)) return NULL;
     uint64_t v = 0;
     while (p < end && isdigit((unsigned char)*p)) {
-        v = v * 10 + (uint64_t)(*p - '0');
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > (UINT64_MAX - d) / 10ULL) return NULL;
+        v = v * 10ULL + d;
         p++;
     }
     *out = v;
@@ -123,8 +129,8 @@ static int parse_shard_header(st_model_t *m, uint32_t shard_idx)
     if (sh->file_size < 8) return -1;
     uint64_t hdr_len = 0;
     memcpy(&hdr_len, sh->base, 8);
-    if (8 + hdr_len > sh->file_size) return -1;
-    sh->data_offset = 8 + hdr_len;
+    if (hdr_len > (uint64_t)sh->file_size - 8ULL) return -1;
+    sh->data_offset = 8ULL + hdr_len;
 
     const char *p = (const char *)sh->base + 8;
     const char *end = p + hdr_len;
@@ -206,13 +212,17 @@ static int parse_shard_header(st_model_t *m, uint32_t shard_idx)
                 p = skip_ws(p, end);
                 if (p < end && *p == ',') p++;
             }
+            if (off1 < off0 || off1 > (uint64_t)sh->file_size - sh->data_offset) return -1;
             t.offset = sh->data_offset + off0;
             t.nbytes = off1 - off0;
             t.name = malloc(klen + 1);
             if (!t.name) return -1;
             memcpy(t.name, k, klen);
             t.name[klen] = '\0';
-            if (push_tensor(m, &t) != 0) return -1;
+            if (push_tensor(m, &t) != 0) {
+                free(t.name);
+                return -1;
+            }
         }
         p = skip_ws(p, end);
         if (p < end && *p == ',') p++;
@@ -246,12 +256,14 @@ static int open_shard(st_model_t *m, const char *path)
     if (m->n_shards >= ST_MAX_SHARDS) return -1;
     st_shard_t *sh = &m->shards[m->n_shards];
     memset(sh, 0, sizeof(*sh));
-    snprintf(sh->path, sizeof(sh->path), "%s", path);
+    sh->fd = -1;
+    if (snprintf(sh->path, sizeof(sh->path), "%s", path) >= (int)sizeof(sh->path)) return -1;
     sh->fd = open(path, O_RDONLY);
     if (sh->fd < 0) return -1;
     struct stat st;
-    if (fstat(sh->fd, &st) != 0) {
+    if (fstat(sh->fd, &st) != 0 || st.st_size < 8) {
         close(sh->fd);
+        sh->fd = -1;
         return -1;
     }
     sh->file_size = (size_t)st.st_size;
@@ -259,15 +271,115 @@ static int open_shard(st_model_t *m, const char *path)
     if (sh->base == MAP_FAILED) {
         sh->base = NULL;
         close(sh->fd);
+        sh->fd = -1;
         return -1;
     }
     uint32_t idx = m->n_shards++;
     return parse_shard_header(m, idx);
 }
 
+static int collect_shards_from_index(const char *dir, const char *index_path,
+                                     char *files[ST_MAX_SHARDS], uint32_t *out_nf)
+{
+    FILE *f = fopen(index_path, "rb");
+    if (!f) return -1;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long fsz = ftell(f);
+    if (fsz <= 0 || fsz > 64L * 1024L * 1024L) { fclose(f); return -1; }
+    rewind(f);
+    char *buf = malloc((size_t)fsz + 1);
+    if (!buf) { fclose(f); return -1; }
+    if (fread(buf, 1, (size_t)fsz, f) != (size_t)fsz) { free(buf); fclose(f); return -1; }
+    fclose(f);
+    buf[fsz] = '\0';
+
+    const char *p = buf;
+    const char *end = buf + fsz;
+    p = skip_ws(p, end);
+    if (p >= end || *p != '{') { free(buf); return -1; }
+    p++;
+
+    uint32_t nf = 0;
+    int found_wm = 0;
+    while (p < end) {
+        p = skip_ws(p, end);
+        if (p >= end || *p == '}') break;
+        const char *k;
+        size_t klen;
+        p = parse_json_string(p, end, &k, &klen);
+        if (!p) { nf = 0; break; }
+        p = skip_ws(p, end);
+        if (p >= end || *p != ':') { nf = 0; break; }
+        p++;
+        p = skip_ws(p, end);
+        if (klen == 10 && memcmp(k, "weight_map", 10) == 0) {
+            if (p >= end || *p != '{') { nf = 0; break; }
+            found_wm = 1;
+            p++;
+            while (p < end) {
+                p = skip_ws(p, end);
+                if (p >= end) { nf = 0; break; }
+                if (*p == '}') { p++; break; }
+                const char *tk;
+                size_t tklen;
+                p = parse_json_string(p, end, &tk, &tklen);
+                if (!p) { nf = 0; break; }
+                p = skip_ws(p, end);
+                if (p >= end || *p != ':') { nf = 0; break; }
+                p++;
+                const char *sv;
+                size_t svlen;
+                p = parse_json_string(p, end, &sv, &svlen);
+                if (!p) { nf = 0; break; }
+                if (svlen > 0 && svlen < 512 && memchr(sv, '/', svlen) == NULL &&
+                    !(svlen == 2 && sv[0] == '.' && sv[1] == '.')) {
+                    size_t dlen = strlen(dir);
+                    char *full = malloc(dlen + svlen + 2);
+                    if (!full) { nf = 0; break; }
+                    memcpy(full, dir, dlen);
+                    full[dlen] = '/';
+                    memcpy(full + dlen + 1, sv, svlen);
+                    full[dlen + 1 + svlen] = '\0';
+                    int dup = 0;
+                    for (uint32_t i = 0; i < nf; i++) {
+                        if (strcmp(files[i], full) == 0) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        if (nf < ST_MAX_SHARDS) {
+                            files[nf++] = full;
+                        } else {
+                            free(full);
+                            nf = 0;
+                            break;
+                        }
+                    } else {
+                        free(full);
+                    }
+                }
+                p = skip_ws(p, end);
+                if (p < end && *p == ',') p++;
+            }
+            if (!found_wm || nf == 0) break;
+        } else {
+            p = skip_json_value(p, end);
+            if (!p) { nf = 0; break; }
+        }
+        p = skip_ws(p, end);
+        if (p < end && *p == ',') p++;
+    }
+    free(buf);
+    if (!found_wm || nf == 0) {
+        for (uint32_t i = 0; i < nf; i++) free(files[i]);
+        return -1;
+    }
+    *out_nf = nf;
+    return 0;
+}
+
 int st_model_open(st_model_t *m, const char *dir_or_file)
 {
     memset(m, 0, sizeof(*m));
+    for (uint32_t i = 0; i < ST_MAX_SHARDS; i++) m->shards[i].fd = -1;
     struct stat st;
     if (stat(dir_or_file, &st) != 0) return -1;
     if (S_ISREG(st.st_mode)) {
@@ -287,26 +399,43 @@ int st_model_open(st_model_t *m, const char *dir_or_file)
         }
         dir_or_file = m->dir;
     } else {
-        snprintf(m->dir, sizeof(m->dir), "%s", dir_or_file);
+        if (snprintf(m->dir, sizeof(m->dir), "%s", dir_or_file) >= (int)sizeof(m->dir)) return -1;
     }
 
-    DIR *d = opendir(m->dir);
-    if (!d) return -1;
-    char *files[ST_MAX_SHARDS];
+    char *files[ST_MAX_SHARDS] = {0};
     uint32_t nf = 0;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        size_t nlen = strlen(ent->d_name);
-        if (nlen > 12 && strcmp(ent->d_name + nlen - 12, ".safetensors") == 0) {
-            if (nf < ST_MAX_SHARDS) {
-                char *full = malloc(strlen(m->dir) + nlen + 2);
-                if (!full) { closedir(d); st_model_close(m); return -1; }
-                sprintf(full, "%s/%s", m->dir, ent->d_name);
-                files[nf++] = full;
+    char idx_path[1200];
+    if (snprintf(idx_path, sizeof(idx_path), "%s/model.safetensors.index.json", m->dir) < (int)sizeof(idx_path)) {
+        struct stat ist;
+        if (stat(idx_path, &ist) == 0 && S_ISREG(ist.st_mode)) {
+            if (collect_shards_from_index(m->dir, idx_path, files, &nf) != 0) {
+                nf = 0;
             }
         }
     }
-    closedir(d);
+
+    if (nf == 0) {
+        DIR *d = opendir(m->dir);
+        if (!d) return -1;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            size_t nlen = strlen(ent->d_name);
+            if (nlen > 12 && strcmp(ent->d_name + nlen - 12, ".safetensors") == 0) {
+                if (nf < ST_MAX_SHARDS) {
+                    char *full = malloc(strlen(m->dir) + nlen + 2);
+                    if (!full) {
+                        closedir(d);
+                        for (uint32_t i = 0; i < nf; i++) free(files[i]);
+                        st_model_close(m);
+                        return -1;
+                    }
+                    sprintf(full, "%s/%s", m->dir, ent->d_name);
+                    files[nf++] = full;
+                }
+            }
+        }
+        closedir(d);
+    }
     if (nf == 0) return -1;
     qsort(files, nf, sizeof(char *), cmp_str);
     int rc = 0;
