@@ -107,7 +107,7 @@ typedef struct {
     size_t     nbytes;
 } st_write_entry_t;
 
-static int write_safetensors_file(const char *path, const st_write_entry_t *entries, size_t n)
+static int write_safetensors_file_mod(const char *path, const st_write_entry_t *entries, size_t n, uint64_t target_mod4)
 {
     char *hdr = malloc(262144);
     if (!hdr) return -1;
@@ -128,7 +128,7 @@ static int write_safetensors_file(const char *path, const st_write_entry_t *entr
         off = end_off;
     }
     pos += (size_t)snprintf(hdr + pos, 262144 - pos, "}");
-    while ((pos & 7u) != 0) hdr[pos++] = ' ';
+    while (((8ULL + pos) & 3ULL) != (target_mod4 & 3ULL)) hdr[pos++] = ' ';
 
     FILE *f = fopen(path, "wb");
     if (!f) { free(hdr); return -1; }
@@ -141,6 +141,11 @@ static int write_safetensors_file(const char *path, const st_write_entry_t *entr
     fclose(f);
     free(hdr);
     return 0;
+}
+
+static int write_safetensors_file(const char *path, const st_write_entry_t *entries, size_t n)
+{
+    return write_safetensors_file_mod(path, entries, n, 0ULL);
 }
 
 static void rm_rf_tmp(const char *dir)
@@ -725,6 +730,161 @@ static void test_metal_kernel_parity(void)
         free(ref); free(got);
     }
 
+    /* 12. fast affine4 g64 matvec (T=1), reg-MMA (T=8), GEMM (T=64) with aligned & unaligned offsets */
+    {
+        uint32_t N = 128, K = 256, gs = 64, Tmax = 64;
+        uint32_t *W = malloc((size_t)N * (K / 8u) * sizeof(uint32_t));
+        uint16_t *S = malloc((size_t)N * (K / gs) * sizeof(uint16_t));
+        uint16_t *B = malloc((size_t)N * (K / gs) * sizeof(uint16_t));
+        float *X = malloc((size_t)Tmax * K * sizeof(float));
+        float *ref = calloc((size_t)Tmax * N, sizeof(float));
+        float *got = calloc((size_t)Tmax * N, sizeof(float));
+        for (size_t i = 0; i < (size_t)N * (K / 8u); i++) W[i] = next_u32();
+        for (size_t i = 0; i < (size_t)N * (K / gs); i++) {
+            S[i] = f32_to_bf16(next_f32(0.05f));
+            B[i] = f32_to_bf16(next_f32(0.1f));
+        }
+        for (size_t i = 0; i < (size_t)Tmax * K; i++) X[i] = next_f32(1.0f);
+        for (uint32_t t = 0; t < Tmax; t++) {
+            ref_affine_matvec(4, gs, 0, W, S, B, X + (size_t)t * K, ref + (size_t)t * N, N, K);
+        }
+
+        double max_mv = 0.0;
+        for (uint32_t wo = 0; wo < 4u; wo++) {
+            uint32_t so = wo ? 1u : 0u;
+            CHECK(glimmer_test_affine_op_off(tc, 4, gs, 0, W, S, B, X, got, 64u, K, 1u, wo, so) == 0);
+            double d = max_abs_diff_f32(ref, got, 64u);
+            if (d > max_mv) max_mv = d;
+        }
+        printf("  affine4_g64_mv4r   max_abs_diff=%.2e (w_off=0..3, s_off=0..1)\n", max_mv);
+        CHECK(max_mv < 1e-4);
+
+        double max_rm = 0.0;
+        for (uint32_t wo = 0; wo < 2u; wo++) {
+            CHECK(glimmer_test_affine_op_off(tc, 4, gs, 0, W, S, B, X, got, 64u, K, 8u, wo, wo) == 0);
+            double d = 0.0;
+            for (uint32_t t = 0; t < 8u; t++) {
+                double dt = max_abs_diff_f32(ref + (size_t)t * N, got + (size_t)t * 64u, 64u);
+                if (dt > d) d = dt;
+            }
+            if (d > max_rm) max_rm = d;
+        }
+        printf("  affine4_g64_regmma max_abs_diff=%.2e (T=8, w_off=0..1)\n", max_rm);
+        CHECK(max_rm < 5e-3);
+
+        double max_gm = 0.0;
+        for (uint32_t wo = 0; wo < 2u; wo++) {
+            CHECK(glimmer_test_affine_op_off(tc, 4, gs, 0, W, S, B, X, got, N, K, 64u, wo, wo) == 0);
+            double d = max_abs_diff_f32(ref, got, (size_t)64u * N);
+            if (d > max_gm) max_gm = d;
+        }
+        printf("  affine4_g64_gemm   max_abs_diff=%.2e (T=64, w_off=0..1)\n", max_gm);
+        CHECK(max_gm < 5e-3);
+
+        double max_sb = 0.0;
+        for (uint32_t wo = 0; wo < 2u; wo++) {
+            CHECK(glimmer_test_affine4_n16_sb_h(tc, W, S, B, X, got, N, K, 8u, wo, wo) == 0);
+            double d = max_abs_diff_f32(ref, got, (size_t)8u * N);
+            if (d > max_sb) max_sb = d;
+        }
+        printf("  affine4_n16_sb_h   max_abs_diff=%.2e (T=8, w_off=0..1)\n", max_sb);
+        CHECK(max_sb < 5e-3);
+
+        free(W); free(S); free(B); free(X); free(ref); free(got);
+    }
+
+    /* 13. fq4 ks4/t16/gemm FP16-activation kernels (T=8, T=12, w_off=0..1) */
+    {
+        uint32_t N = 64, K = 256, gs = 256, Tmax = 12;
+        uint8_t *W = malloc((size_t)N * (K / 2u));
+        uint16_t *S = malloc((size_t)N * sizeof(uint16_t));
+        uint16_t *O = malloc((size_t)N * sizeof(uint16_t));
+        float *X = malloc((size_t)Tmax * K * sizeof(float));
+        float *ref = calloc((size_t)Tmax * N, sizeof(float));
+        float *got = calloc((size_t)Tmax * N, sizeof(float));
+        for (size_t i = 0; i < (size_t)N * (K / 2u); i++) W[i] = (uint8_t)(next_u32() & 0xFFu);
+        for (size_t i = 0; i < N; i++) {
+            S[i] = f32_to_f16(next_f32(0.05f));
+            O[i] = f32_to_f16(-7.5f + next_f32(0.5f));
+        }
+        for (size_t i = 0; i < (size_t)Tmax * K; i++) X[i] = next_f32(1.0f);
+        for (uint32_t t = 0; t < Tmax; t++) {
+            ref_fq4_matvec(gs, W, S, O, X + (size_t)t * K, ref + (size_t)t * N, N, K);
+        }
+        double max_f8 = 0.0, max_f12 = 0.0;
+        for (uint32_t wo = 0; wo < 2u; wo++) {
+            CHECK(glimmer_test_fq4_ks4_h(tc, gs, W, S, O, X, got, N, K, 8u, wo) == 0);
+            double d8 = max_abs_diff_f32(ref, got, (size_t)8u * N);
+            if (d8 > max_f8) max_f8 = d8;
+            CHECK(glimmer_test_fq4_ks4_h(tc, gs, W, S, O, X, got, N, K, 12u, wo) == 0);
+            double d12 = max_abs_diff_f32(ref, got, (size_t)12u * N);
+            if (d12 > max_f12) max_f12 = d12;
+        }
+        printf("  fq4_ks4_h          max_abs_diff=%.2e / %.2e (T=8 / T=12, w_off=0..1)\n", max_f8, max_f12);
+        CHECK(max_f8 < 5e-3 && max_f12 < 5e-3);
+        free(W); free(S); free(O); free(X); free(ref); free(got);
+    }
+
+    /* 14. draft GQA-16 d=128 split-K FlashAttention (causal=0 and causal=1) */
+    {
+        uint32_t rows = 8, ctx_len = 96, nh = 32, nkvh = 2, hd = 128, gqa = nh / nkvh;
+        uint32_t kv_dim = nkvh * hd;
+        float *Q = malloc((size_t)rows * nh * hd * sizeof(float));
+        uint16_t *KV = malloc((size_t)ctx_len * 2u * kv_dim * sizeof(uint16_t));
+        float *blkK = malloc((size_t)rows * kv_dim * sizeof(float));
+        float *blkV = malloc((size_t)rows * kv_dim * sizeof(float));
+        float *ref = calloc((size_t)rows * nh * hd, sizeof(float));
+        float *got = calloc((size_t)rows * nh * hd, sizeof(float));
+        for (size_t i = 0; i < (size_t)rows * nh * hd; i++) Q[i] = next_f32(0.5f);
+        for (size_t i = 0; i < (size_t)ctx_len * 2u * kv_dim; i++) KV[i] = f32_to_bf16(next_f32(0.5f));
+        for (size_t i = 0; i < (size_t)rows * kv_dim; i++) { blkK[i] = next_f32(0.5f); blkV[i] = next_f32(0.5f); }
+        double scale = 1.0 / sqrt((double)hd);
+        double max_c0 = 0.0, max_c1 = 0.0;
+        for (int causal = 0; causal <= 1; causal++) {
+            uint32_t total_k = ctx_len + rows;
+            double *scores = malloc(total_k * sizeof(double));
+            for (uint32_t r = 0; r < rows; r++) {
+                uint32_t k_lim = causal ? (ctx_len + r + 1u) : total_k;
+                for (uint32_t h = 0; h < nh; h++) {
+                    uint32_t kvh = h / gqa;
+                    const float *qp = Q + ((size_t)r * nh + h) * hd;
+                    double mx = -1e30;
+                    for (uint32_t kp = 0; kp < k_lim; kp++) {
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < hd; d++) {
+                            double kv = (kp < ctx_len)
+                                ? (double)bf16_to_f32(KV[(size_t)kp * 2u * kv_dim + kvh * hd + d])
+                                : (double)blkK[(size_t)(kp - ctx_len) * kv_dim + kvh * hd + d];
+                            dot += (double)qp[d] * kv;
+                        }
+                        scores[kp] = dot * scale;
+                        if (scores[kp] > mx) mx = scores[kp];
+                    }
+                    double sum = 0.0;
+                    for (uint32_t kp = 0; kp < k_lim; kp++) { scores[kp] = exp(scores[kp] - mx); sum += scores[kp]; }
+                    float *op = ref + ((size_t)r * nh + h) * hd;
+                    for (uint32_t d = 0; d < hd; d++) {
+                        double acc = 0.0;
+                        for (uint32_t kp = 0; kp < k_lim; kp++) {
+                            double vv = (kp < ctx_len)
+                                ? (double)bf16_to_f32(KV[(size_t)kp * 2u * kv_dim + kv_dim + kvh * hd + d])
+                                : (double)blkV[(size_t)(kp - ctx_len) * kv_dim + kvh * hd + d];
+                            acc += scores[kp] * vv;
+                        }
+                        op[d] = (float)(acc / sum);
+                    }
+                }
+            }
+            free(scores);
+            CHECK(glimmer_test_draft_attn_sk(tc, Q, KV, blkK, blkV, got, rows, ctx_len, nh, nkvh, hd, 0u, causal, 8u) == 0);
+            double d = max_abs_diff_f32(ref, got, (size_t)rows * nh * hd);
+            if (causal == 0) max_c0 = d; else max_c1 = d;
+        }
+        printf("  draft_attn_sk      max_abs_diff=%.2e / %.2e (causal=0 / causal=1)\n", max_c0, max_c1);
+        CHECK(max_c0 < 3e-3 && max_c1 < 3e-3);
+        free(Q); free(KV); free(blkK); free(blkV); free(ref); free(got);
+    }
+
     glimmer_test_ctx_destroy(tc);
 }
 
@@ -895,7 +1055,7 @@ static void test_synthetic_end_to_end(void)
 
     char stp[512];
     snprintf(stp, sizeof(stp), "%s/model.safetensors", tdir);
-    CHECK(write_safetensors_file(stp, ents, ne) == 0);
+    CHECK(write_safetensors_file_mod(stp, ents, ne, 1ULL) == 0);
     for (size_t i = 0; i < np; i++) free(ptrs[i]);
 
     /* Synthetic 5-layer fractional_q4 DFlash-2 draft */

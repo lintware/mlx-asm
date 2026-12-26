@@ -40,9 +40,9 @@ METAL_OBJ :=
 METAL_MODEL_OBJ :=
 ifeq ($(UNAME_S),Darwin)
   CFLAGS += -DAI_HAS_METAL=1
-  LDFLAGS += -framework Metal -framework Foundation
+  LDFLAGS += -framework Metal -framework Foundation -framework CoreML -framework CoreVideo -framework IOSurface
   METAL_OBJ := $(BUILD)/metal_backend.o
-  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/nemochonk_metal.o $(BUILD)/glimmer_metal.o $(BUILD)/nc_radix_cache.o $(BUILD)/server.o
+  METAL_MODEL_OBJ := $(BUILD)/metal_model.o $(BUILD)/qwen4_metal.o $(BUILD)/nemochonk_metal.o $(BUILD)/glimmer_metal.o $(BUILD)/glimmer_ane.o $(BUILD)/nc_radix_cache.o $(BUILD)/server.o
 endif
 
 ifneq ($(ARCH_DIR),)
@@ -96,7 +96,10 @@ $(BUILD)/nc_radix_cache.o: src/metal/nc_radix_cache.c src/metal/nc_radix_cache.h
 $(BUILD)/nemochonk_metal.o: src/metal/nemochonk_metal.m src/nemochonk.h src/safetensors.h src/tekken.h src/ngram_sam.h src/metal/nc_radix_cache.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
-$(BUILD)/glimmer_metal.o: src/metal/glimmer_metal.m src/glimmer.h src/safetensors.h src/hf_tokenizer.h src/ngram_sam.h src/metal/nc_radix_cache.h | $(BUILD)
+$(BUILD)/glimmer_ane.o: src/metal/glimmer_ane.m src/metal/glimmer_ane.h | $(BUILD)
+	$(CC) -O2 -fobjc-arc -Wall -Wextra -Isrc -c $< -o $@
+
+$(BUILD)/glimmer_metal.o: src/metal/glimmer_metal.m src/glimmer.h src/safetensors.h src/hf_tokenizer.h src/ngram_sam.h src/metal/nc_radix_cache.h src/metal/glimmer_ane.h | $(BUILD)
 	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/hf_tokenizer.o: src/hf_tokenizer.c src/hf_tokenizer.h src/unicode_tables.h | $(BUILD)
@@ -141,7 +144,7 @@ $(BUILD)/test_kernels: tests/test_kernels.c $(KERNEL_OBJ)
 $(BUILD)/test_tokenizer: tests/test_tokenizer.c $(BUILD)/tokenizer.o
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 
-$(BUILD)/test_glimmer: tests/test_glimmer.c $(BUILD)/safetensors.o $(BUILD)/hf_tokenizer.o $(BUILD)/ngram_sam.o $(if $(METAL_OBJ),$(BUILD)/nc_radix_cache.o $(BUILD)/glimmer_metal.o)
+$(BUILD)/test_glimmer: tests/test_glimmer.c $(BUILD)/safetensors.o $(BUILD)/hf_tokenizer.o $(BUILD)/ngram_sam.o $(if $(METAL_OBJ),$(BUILD)/nc_radix_cache.o $(BUILD)/glimmer_metal.o $(BUILD)/glimmer_ane.o)
 	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) -o $@
 
 $(BUILD)/bench_dot: bench/bench_dot.c $(KERNEL_OBJ)

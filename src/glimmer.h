@@ -143,12 +143,36 @@ void                glimmer_test_ctx_destroy(glimmer_test_ctx_t *ctx);
 int glimmer_test_affine_matvec(glimmer_test_ctx_t *ctx, int bits, int group_size, int scale_dtype,
                                const uint32_t *w_packed, const void *scales, const void *biases,
                                const float *x, float *y, uint32_t N, uint32_t K);
+int glimmer_test_affine_op_off(glimmer_test_ctx_t *ctx, int bits, int group_size, int scale_dtype,
+                               const uint32_t *w_packed, const void *scales, const void *biases,
+                               const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                               uint32_t w_byte_off, uint32_t s_byte_off);
 int glimmer_test_affine_embed(glimmer_test_ctx_t *ctx, int bits, int group_size, int scale_dtype,
                               const uint32_t *w_packed, const void *scales, const void *biases,
                               const int32_t *tokens, float *out, uint32_t T, uint32_t vocab, uint32_t hidden);
 int glimmer_test_fq4_matvec(glimmer_test_ctx_t *ctx, int group_size,
                             const uint8_t *w_packed, const uint16_t *scales_f16, const uint16_t *offsets_f16,
                             const float *x, float *y, uint32_t N, uint32_t K);
+int glimmer_test_fq4_op_off(glimmer_test_ctx_t *ctx, int group_size,
+                            const uint8_t *w_packed, const uint16_t *scales_f16, const uint16_t *offsets_f16,
+                            const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                            uint32_t w_byte_off);
+int glimmer_test_affine4_n16_sb_h(glimmer_test_ctx_t *ctx,
+                                  const uint32_t *w_packed, const uint16_t *scales_bf16, const uint16_t *biases_bf16,
+                                  const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                                  uint32_t w_byte_off, uint32_t s_byte_off);
+int glimmer_test_fq4_ks4_h(glimmer_test_ctx_t *ctx, int group_size,
+                           const uint8_t *w_packed, const uint16_t *scales_f16, const uint16_t *offsets_f16,
+                           const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                           uint32_t w_byte_off);
+int glimmer_test_draft_attn_sk(glimmer_test_ctx_t *ctx,
+                               const float *q, const uint16_t *kv_bf16, const float *blk_k, const float *blk_v,
+                               float *out, uint32_t rows, uint32_t ctx_len, uint32_t n_heads, uint32_t n_kv_heads,
+                               uint32_t head_dim, uint32_t sliding_window, int is_causal, uint32_t n_splits);
+int glimmer_test_gated_attn_sk(glimmer_test_ctx_t *ctx,
+                               const float *q, const float *k_cache, const float *v_cache, const float *gate,
+                               float *out, uint32_t q_pos, uint32_t n_heads, uint32_t n_kv_heads,
+                               uint32_t head_dim, uint32_t sliding_window, uint32_t n_splits);
 int glimmer_test_rmsnorm(glimmer_test_ctx_t *ctx, int mode, int w_dtype,
                          const float *x, const void *w, float *out,
                          uint32_t T, uint32_t hidden, float eps);

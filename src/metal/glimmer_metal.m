@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <mach/mach.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -16,6 +18,7 @@
 #include "../ngram_sam.h"
 #include "../safetensors.h"
 #include "nc_radix_cache.h"
+#import "glimmer_ane.h"
 
 /* ============================================================================
  * Utilities & Minimal JSON Helpers
@@ -830,10 +833,12 @@ static uint32_t st_to_scalar_dtype(st_dtype_t dt)
 }
 
 /* Parameter structs matching glimmer.metal */
-typedef struct { uint32_t N, K, T, group_size, bits, scale_dtype, add_res, pad; } gl_affine_p_t;
+typedef struct { uint32_t N, K, T, group_size, bits, scale_dtype, add_res, w_shift, K_stride, pad[3]; } gl_affine_p_t;
+typedef struct { uint32_t N_slice, K_slice, K_full, row_off, col_off, scale_dtype, w_shift, pad; } gl_af4_i8_p_t;
+typedef struct { uint32_t N, K, T, group_size, scale_dtype, w_shift_g, w_shift_u, pad; } gl_fused_swiglu_p_t;
 typedef struct { uint32_t N, K, T, dtype, add_res, pad[3]; } gl_dense_p_t;
-typedef struct { uint32_t N, K, T, group_size, add_res, pad[3]; } gl_fq4_p_t;
-typedef struct { uint32_t T, vocab, hidden, group_size, bits, scale_dtype, pad[2]; } gl_embed_p_t;
+typedef struct { uint32_t N, K, T, group_size, add_res, w_shift, pad[2]; } gl_fq4_p_t;
+typedef struct { uint32_t T, vocab, hidden, group_size, bits, scale_dtype, w_shift, pad; } gl_embed_p_t;
 typedef struct { uint32_t T, hidden, mode, w_dtype, add_res; float eps; uint32_t pad[2]; } gl_norm_p_t;
 typedef struct { uint32_t T, n_heads, n_kv_heads, head_dim; float eps, qk_scale; uint32_t has_weights, pad; } gl_qk_norm_p_t;
 typedef struct { uint32_t T, n_heads, head_dim, start_pos; float rope_theta; uint32_t pad[3]; } gl_rope_p_t;
@@ -845,6 +850,10 @@ typedef struct { uint32_t rows, ctx_len, n_heads, n_kv_heads, head_dim, sliding_
 typedef struct { uint32_t rows, vocab, pad[2]; } gl_topk_p_t;
 typedef struct { uint32_t rows, vocab, rank; int32_t anchor; } gl_sel_p_t;
 typedef struct { uint32_t T, hidden, n_target_layers, slot; } gl_cap_p_t;
+typedef struct { uint32_t T, hidden, mode1, w1_dtype, mode2, w2_dtype, has_norm2; int32_t capture_slot; uint32_t n_target_layers; float eps1, eps2; uint32_t pad; } gl_nan_p_t;
+typedef struct { uint32_t T, start_pos, n_heads, n_kv_heads, head_dim, max_ctx; float eps, qk_scale, rope_theta; uint32_t pad[3]; } gl_qknrk_p_t;
+typedef struct { uint32_t T, start_pos, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, part_stride; } gl_attn_sk_p_t;
+typedef struct { uint32_t vocab, n_blk, pad[2]; } gl_argmax_s_p_t;
 
 @interface GlimmerBufRef : NSObject
 @property (nonatomic, strong) id<MTLBuffer> buf;
@@ -922,42 +931,132 @@ typedef struct { uint32_t T, hidden, n_target_layers, slot; } gl_cap_p_t;
     glimmer_model_desc_t desc;
     glimmer_draft_desc_t ddesc;
     int hasDraft;
+    int kvInt8;
+    uint32_t kvStrideBytes;
     uint32_t maxCtx;
     int nDraft;
     NSUInteger pageSize;
     char devName[128];
     char quantName[64];
+    int profile;
+    double profPfTarget;
+    double profPfDraft;
+    double profDecTarget;
+    double profDecDraftProp;
+    double profDecDraftComm;
+    uint32_t profVerifySteps;
+    uint32_t profTotalDrafted;
+    uint32_t profTotalAccepted;
 }
 @property (nonatomic, strong) id<MTLDevice> dev;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
 @property (nonatomic, strong) id<MTLLibrary> lib;
+@property (nonatomic, strong) id residencySet;
 @property (nonatomic, strong) NSMutableArray<id<MTLBuffer>> *ownedBufs;
+@property (nonatomic, strong) NSMutableArray *targetShardBufs;
+@property (nonatomic, strong) NSMutableArray *draftShardBufs;
 
 /* Pipelines */
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4MvU4;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Mv4r;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMma;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaSwiGlu;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaSwiGluAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaPair;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaPairAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaT16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaT16Al;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaT16SwiGlu;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4RegMmaT16SwiGluAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Gemm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Mv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Mm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pAffine8Mv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pAffine8Mm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDenseMv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDenseMm;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4RegMma;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4RegMmaSwiGlu;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4RegMmaT16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4Gemm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pFq4Mv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pFq4Mm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pEmbed;
 @property (nonatomic, strong) id<MTLComputePipelineState> pRmsNorm;
+@property (nonatomic, strong) id<MTLComputePipelineState> pNormAddNorm;
+@property (nonatomic, strong) id<MTLComputePipelineState> pQkNormRopeKv;
+@property (nonatomic, strong) id<MTLComputePipelineState> pQkNormRopeKvI8;
 @property (nonatomic, strong) id<MTLComputePipelineState> pQkNorm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pRope;
 @property (nonatomic, strong) id<MTLComputePipelineState> pKvStore;
 @property (nonatomic, strong) id<MTLComputePipelineState> pAttnGate;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAttnSplitK;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAttnCombine;
 @property (nonatomic, strong) id<MTLComputePipelineState> pSwiGlu;
 @property (nonatomic, strong) id<MTLComputePipelineState> pVecAdd;
 @property (nonatomic, strong) id<MTLComputePipelineState> pSoftcap;
 @property (nonatomic, strong) id<MTLComputePipelineState> pArgmax;
+@property (nonatomic, strong) id<MTLComputePipelineState> pArgmax1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pArgmax2;
 @property (nonatomic, strong) id<MTLComputePipelineState> pCaptureH;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDraftConv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDraftKvStore;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDraftAttn;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDraftTopk16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDraftTopk16S1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDraftTopk16S2;
 @property (nonatomic, strong) id<MTLComputePipelineState> pDraftSelChain;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4MvU4H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4MvU4HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Ks4H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Ks4HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4N16SbH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4N16SbHAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Ks4SwiGluH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Ks4SwiGluHAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Ks4PairH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4Ks4PairHAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4T16Ks4H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4T16Ks4HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4T16Ks4SwiGluH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4T16Ks4SwiGluHAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4GemmK64H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4GemmK64HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4GemmM32N64H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4GemmM32N64HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4MvH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine4MmH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine8MvH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAffine8MmH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDenseRegMmaKs4H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDenseMvH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDenseMmH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4Ks4H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4Ks4HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4Ks4SwiGluH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4Ks4SwiGluHAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4T16Ks4H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4T16Ks4HAl;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4GemmK64H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4MvH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFq4MmH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pRmsNormH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pNormAddNormH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pSwiGluH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFaGqa16D128H;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFaGqa16D128HI8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFaGqa16D128Sk;
+@property (nonatomic, strong) id<MTLComputePipelineState> pFaGqa16D128SkI8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAttnCombineH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAttnGateH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDraftConvPrepH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDraftAttnH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDraftFaSk;
+@property (nonatomic, strong) id<MTLComputePipelineState> pDraftAttnCombineH;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAf4ToI8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pAf4ToI8Al;
+@property (nonatomic, strong) GlimmerAneCtx *ane;
 
 /* Target Weights */
 @property (nonatomic, strong) GlimmerLin *embedTokens;
@@ -980,28 +1079,29 @@ typedef struct { uint32_t T, hidden, n_target_layers, slot; } gl_cap_p_t;
 @property (nonatomic, assign) uint32_t scratchCapT;
 @property (nonatomic, strong) id<MTLBuffer> bToks;
 @property (nonatomic, strong) id<MTLBuffer> bX;
-@property (nonatomic, strong) id<MTLBuffer> bNorm;
 @property (nonatomic, strong) id<MTLBuffer> bSub;
 @property (nonatomic, strong) id<MTLBuffer> bQ;
 @property (nonatomic, strong) id<MTLBuffer> bK;
 @property (nonatomic, strong) id<MTLBuffer> bV;
 @property (nonatomic, strong) id<MTLBuffer> bGate;
-@property (nonatomic, strong) id<MTLBuffer> bAttn;
 @property (nonatomic, strong) id<MTLBuffer> bFfGate;
 @property (nonatomic, strong) id<MTLBuffer> bFfUp;
 @property (nonatomic, strong) id<MTLBuffer> bLogits;
 @property (nonatomic, strong) id<MTLBuffer> bArgmax;
-@property (nonatomic, strong) id<MTLBuffer> bCapturedH;
+@property (nonatomic, strong) id<MTLBuffer> bArgmaxPartV;
+@property (nonatomic, strong) id<MTLBuffer> bArgmaxPartI;
+@property (nonatomic, strong) id<MTLBuffer> bAttnPart;
+@property (nonatomic, strong) id<MTLBuffer> bNormH;
+@property (nonatomic, strong) id<MTLBuffer> bAttnH;
+@property (nonatomic, strong) id<MTLBuffer> bFfGateH;
+@property (nonatomic, strong) id<MTLBuffer> bCapturedHH;
 
 @property (nonatomic, strong) id<MTLBuffer> bDraftToks;
 @property (nonatomic, strong) id<MTLBuffer> bDraftX;
-@property (nonatomic, strong) id<MTLBuffer> bDraftNorm;
 @property (nonatomic, strong) id<MTLBuffer> bDraftDyn;
-@property (nonatomic, strong) id<MTLBuffer> bDraftConv;
 @property (nonatomic, strong) id<MTLBuffer> bDraftQ;
 @property (nonatomic, strong) id<MTLBuffer> bDraftK;
 @property (nonatomic, strong) id<MTLBuffer> bDraftV;
-@property (nonatomic, strong) id<MTLBuffer> bDraftAttn;
 @property (nonatomic, strong) id<MTLBuffer> bDraftProj;
 @property (nonatomic, strong) id<MTLBuffer> bDraftFfGate;
 @property (nonatomic, strong) id<MTLBuffer> bDraftFfUp;
@@ -1009,12 +1109,26 @@ typedef struct { uint32_t T, hidden, n_target_layers, slot; } gl_cap_p_t;
 @property (nonatomic, strong) id<MTLBuffer> bDraftSelH;
 @property (nonatomic, strong) id<MTLBuffer> bDraftCandIds;
 @property (nonatomic, strong) id<MTLBuffer> bDraftCandVals;
+@property (nonatomic, strong) id<MTLBuffer> bDraftTopkPartI;
+@property (nonatomic, strong) id<MTLBuffer> bDraftTopkPartV;
 @property (nonatomic, strong) id<MTLBuffer> bDraftOutIds;
+@property (nonatomic, strong) id<MTLBuffer> bDraftNormH;
+@property (nonatomic, strong) id<MTLBuffer> bDraftConvH;
+@property (nonatomic, strong) id<MTLBuffer> bDraftAttnH;
+@property (nonatomic, strong) id<MTLBuffer> bDraftFfGateH;
 @end
 
 @implementation GlimmerCtx
 - (void)dealloc
 {
+    if (@available(macOS 15.0, *)) {
+        if (_residencySet) {
+            id<MTLResidencySet> rset = (id<MTLResidencySet>)_residencySet;
+            [_queue removeResidencySet:rset];
+            [rset endResidency];
+            _residencySet = nil;
+        }
+    }
     _embedTokens = nil;
     _lmHead = nil;
     _finalNorm = nil;
@@ -1027,8 +1141,13 @@ typedef struct { uint32_t T, hidden, n_target_layers, slot; } gl_cap_p_t;
     _draftSuccCb = nil;
     _draftMaskEmb = nil;
     _draftLayers = nil;
+    _ane = nil;
     [_ownedBufs removeAllObjects];
     _ownedBufs = nil;
+    [_targetShardBufs removeAllObjects];
+    _targetShardBufs = nil;
+    [_draftShardBufs removeAllObjects];
+    _draftShardBufs = nil;
     if (stTargetOpen) { st_model_close(&stTarget); stTargetOpen = 0; }
     if (stDraftOpen) { st_model_close(&stDraft); stDraftOpen = 0; }
     if (tokOpen) { hf_tokenizer_free(&tok); tokOpen = 0; }
@@ -1050,6 +1169,47 @@ static id<MTLComputePipelineState> gl_make_pso(id<MTLDevice> dev, id<MTLLibrary>
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) {
         fprintf(stderr, "glimmer: PSO %s failed: %s\n", name.UTF8String,
+                err.localizedDescription.UTF8String);
+    }
+    return pso;
+}
+
+static id<MTLComputePipelineState> gl_make_pso_fc(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
+                                                  bool aligned_w, bool aligned_bf16_s)
+{
+    NSError *err = nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&aligned_w type:MTLDataTypeBool atIndex:0];
+    [cv setConstantValue:&aligned_bf16_s type:MTLDataTypeBool atIndex:1];
+    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
+    if (!fn) {
+        fprintf(stderr, "glimmer: shader function %s (fc) not found: %s\n", name.UTF8String,
+                err ? err.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "glimmer: PSO %s (fc) failed: %s\n", name.UTF8String,
+                err.localizedDescription.UTF8String);
+    }
+    return pso;
+}
+
+static id<MTLComputePipelineState> gl_make_pso_kv(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name,
+                                                  bool kv_int8)
+{
+    NSError *err = nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    [cv setConstantValue:&kv_int8 type:MTLDataTypeBool atIndex:2];
+    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:cv error:&err];
+    if (!fn) {
+        fprintf(stderr, "glimmer: shader function %s (kv) not found: %s\n", name.UTF8String,
+                err ? err.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "glimmer: PSO %s (kv) failed: %s\n", name.UTF8String,
                 err.localizedDescription.UTF8String);
     }
     return pso;
@@ -1082,40 +1242,153 @@ static int gl_compile_shaders(GlimmerCtx *ctx, const char *shader_path)
                 err.localizedDescription.UTF8String);
         return -1;
     }
+    ctx.pAffine4MvU4  = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_matvec_g64_u4_f32");
+    ctx.pAffine4Mv4r  = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_matvec_g64_4r_f32");
+    ctx.pAffine4RegMma = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_f32", false, false);
+    ctx.pAffine4RegMmaAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_f32", true, true);
+    ctx.pAffine4RegMmaSwiGlu = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_swiglu_f32", false, false);
+    ctx.pAffine4RegMmaSwiGluAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_swiglu_f32", true, true);
+    ctx.pAffine4RegMmaPair = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_pair_f32", false, false);
+    ctx.pAffine4RegMmaPairAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_pair_f32", true, true);
+    ctx.pAffine4RegMmaT16 = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_f32", false, false);
+    ctx.pAffine4RegMmaT16Al = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_f32", true, true);
+    ctx.pAffine4RegMmaT16SwiGlu = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_swiglu_f32", false, false);
+    ctx.pAffine4RegMmaT16SwiGluAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_swiglu_f32", true, true);
+    ctx.pAffine4Gemm  = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_gemm_g64_f32");
     ctx.pAffine4Mv    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_matvec_f32");
     ctx.pAffine4Mm    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_matmul_f32");
     ctx.pAffine8Mv    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine8_matvec_f32");
     ctx.pAffine8Mm    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine8_matmul_f32");
     ctx.pDenseMv      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_dense_matvec_f32");
     ctx.pDenseMm      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_dense_matmul_f32");
+    ctx.pFq4RegMma    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_f32");
+    ctx.pFq4RegMmaSwiGlu = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_swiglu_f32");
+    ctx.pFq4RegMmaT16 = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_t16_f32");
+    ctx.pFq4Gemm      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_gemm_f32");
     ctx.pFq4Mv        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_matvec_f32");
     ctx.pFq4Mm        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_matmul_f32");
     ctx.pEmbed        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_embed_f32");
     ctx.pRmsNorm      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_rmsnorm_f32");
+    ctx.pNormAddNorm  = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_norm_add_norm_f32");
+    ctx.pQkNormRopeKv = gl_make_pso_kv(ctx.dev, ctx.lib, @"glimmer_qk_norm_rope_kv_f32", false);
+    ctx.pQkNormRopeKvI8 = gl_make_pso_kv(ctx.dev, ctx.lib, @"glimmer_qk_norm_rope_kv_f32", true);
     ctx.pQkNorm       = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_qk_norm_f32");
     ctx.pRope         = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_rope_half_split_f32");
     ctx.pKvStore      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_kv_store_bf16");
     ctx.pAttnGate     = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_attn_gate_f32");
+    ctx.pAttnSplitK   = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_attn_splitk_f32");
+    ctx.pAttnCombine  = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_attn_combine_f32");
     ctx.pSwiGlu       = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_swiglu_f32");
     ctx.pVecAdd       = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_vec_add_f32");
     ctx.pSoftcap      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_softcap_f32");
     ctx.pArgmax       = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_argmax_f32");
+    ctx.pArgmax1      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_argmax_stage1_f32");
+    ctx.pArgmax2      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_argmax_stage2_f32");
     ctx.pCaptureH     = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_capture_h_f32");
     ctx.pDraftConv    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_conv_f32");
     ctx.pDraftKvStore = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_context_kv_store_f32");
     ctx.pDraftAttn    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_attn_f32");
     ctx.pDraftTopk16  = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_topk16_f32");
+    ctx.pDraftTopk16S1 = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_topk16_stage1_f32");
+    ctx.pDraftTopk16S2 = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_topk16_stage2_f32");
     ctx.pDraftSelChain = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_select_chain_f32");
+    ctx.pAffine4MvU4H      = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_matvec_g64_u4_h", false, false);
+    ctx.pAffine4MvU4HAl    = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_matvec_g64_u4_h", true, true);
+    ctx.pAffine4Ks4H       = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_ks4_h", false, false);
+    ctx.pAffine4Ks4HAl     = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_ks4_h", true, true);
+    ctx.pAffine4N16SbH     = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_n16_2sg_sb_h", false, false);
+    ctx.pAffine4N16SbHAl   = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_n16_2sg_sb_h", true, true);
+    ctx.pAffine4Ks4SwiGluH = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_ks4_swiglu_h", false, false);
+    ctx.pAffine4Ks4SwiGluHAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_ks4_swiglu_h", true, true);
+    ctx.pAffine4Ks4PairH   = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_ks4_pair_h", false, false);
+    ctx.pAffine4Ks4PairHAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_ks4_pair_h", true, true);
+    ctx.pAffine4T16Ks4H    = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_ks4_h", false, false);
+    ctx.pAffine4T16Ks4HAl  = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_ks4_h", true, true);
+    ctx.pAffine4T16Ks4SwiGluH = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_ks4_swiglu_h", false, false);
+    ctx.pAffine4T16Ks4SwiGluHAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_regmma_g64_t16_ks4_swiglu_h", true, true);
+    ctx.pAffine4GemmK64H   = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_gemm_g64_k64_h", false, false);
+    ctx.pAffine4GemmK64HAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_gemm_g64_k64_h", true, true);
+    ctx.pAffine4GemmM32N64H   = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_gemm_g64_m32n64_h", false, false);
+    ctx.pAffine4GemmM32N64HAl = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_affine4_gemm_g64_m32n64_h", true, true);
+    ctx.pAffine4MvH        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_matvec_h");
+    ctx.pAffine4MmH        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine4_matmul_h");
+    ctx.pAffine8MvH        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine8_matvec_h");
+    ctx.pAffine8MmH        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_affine8_matmul_h");
+    ctx.pDenseRegMmaKs4H   = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_dense_regmma_ks4_h");
+    ctx.pDenseMvH          = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_dense_matvec_h");
+    ctx.pDenseMmH          = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_dense_matmul_h");
+    ctx.pFq4Ks4H           = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_ks4_h", false, false);
+    ctx.pFq4Ks4HAl         = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_ks4_h", true, true);
+    ctx.pFq4Ks4SwiGluH     = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_ks4_swiglu_h", false, false);
+    ctx.pFq4Ks4SwiGluHAl   = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_ks4_swiglu_h", true, true);
+    ctx.pFq4T16Ks4H        = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_t16_ks4_h", false, false);
+    ctx.pFq4T16Ks4HAl      = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_fq4_regmma_t16_ks4_h", true, true);
+    ctx.pFq4GemmK64H       = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_gemm_k64_h");
+    ctx.pFq4MvH            = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_matvec_h");
+    ctx.pFq4MmH            = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fq4_matmul_h");
+    ctx.pRmsNormH          = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_rmsnorm_h");
+    ctx.pNormAddNormH      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_norm_add_norm_h");
+    ctx.pSwiGluH           = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_swiglu_h");
+    ctx.pFaGqa16D128H      = gl_make_pso_kv(ctx.dev, ctx.lib, @"glimmer_fa_gqa16_d128_h", false);
+    ctx.pFaGqa16D128HI8    = gl_make_pso_kv(ctx.dev, ctx.lib, @"glimmer_fa_gqa16_d128_h", true);
+    ctx.pFaGqa16D128Sk     = gl_make_pso_kv(ctx.dev, ctx.lib, @"glimmer_fa_gqa16_d128_splitk", false);
+    ctx.pFaGqa16D128SkI8   = gl_make_pso_kv(ctx.dev, ctx.lib, @"glimmer_fa_gqa16_d128_splitk", true);
+    ctx.pAttnCombineH      = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_attn_combine_h");
+    ctx.pAttnGateH         = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_attn_gate_h");
+    ctx.pDraftConvPrepH    = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_conv_prep_h");
+    ctx.pDraftAttnH        = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_attn_h");
+    ctx.pDraftFaSk         = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_fa_gqa16_d128_draft_sk");
+    ctx.pDraftAttnCombineH = gl_make_pso(ctx.dev, ctx.lib, @"glimmer_draft_attn_combine_h");
+    ctx.pAf4ToI8           = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_af4_to_i8_t", false, false);
+    ctx.pAf4ToI8Al         = gl_make_pso_fc(ctx.dev, ctx.lib, @"glimmer_af4_to_i8_t", true, true);
 
-    if (!ctx.pAffine4Mv || !ctx.pAffine4Mm || !ctx.pAffine8Mv || !ctx.pAffine8Mm ||
-        !ctx.pDenseMv || !ctx.pDenseMm || !ctx.pFq4Mv || !ctx.pFq4Mm ||
-        !ctx.pEmbed || !ctx.pRmsNorm || !ctx.pQkNorm || !ctx.pRope ||
-        !ctx.pKvStore || !ctx.pAttnGate || !ctx.pSwiGlu || !ctx.pVecAdd ||
-        !ctx.pSoftcap || !ctx.pArgmax || !ctx.pCaptureH || !ctx.pDraftConv ||
-        !ctx.pDraftKvStore || !ctx.pDraftAttn || !ctx.pDraftTopk16 || !ctx.pDraftSelChain) {
+    if (!ctx.pAffine4MvU4 || !ctx.pAffine4Mv4r || !ctx.pAffine4RegMma || !ctx.pAffine4RegMmaAl ||
+        !ctx.pAffine4RegMmaSwiGlu || !ctx.pAffine4RegMmaSwiGluAl || !ctx.pAffine4RegMmaPair || !ctx.pAffine4RegMmaPairAl ||
+        !ctx.pAffine4RegMmaT16 || !ctx.pAffine4RegMmaT16Al || !ctx.pAffine4RegMmaT16SwiGlu || !ctx.pAffine4RegMmaT16SwiGluAl || !ctx.pAffine4Gemm ||
+        !ctx.pAffine4Mv || !ctx.pAffine4Mm || !ctx.pAffine8Mv || !ctx.pAffine8Mm ||
+        !ctx.pDenseMv || !ctx.pDenseMm || !ctx.pFq4RegMma || !ctx.pFq4RegMmaSwiGlu || !ctx.pFq4RegMmaT16 || !ctx.pFq4Gemm ||
+        !ctx.pFq4Mv || !ctx.pFq4Mm ||
+        !ctx.pEmbed || !ctx.pRmsNorm || !ctx.pNormAddNorm || !ctx.pQkNormRopeKv || !ctx.pQkNormRopeKvI8 || !ctx.pQkNorm || !ctx.pRope ||
+        !ctx.pKvStore || !ctx.pAttnGate || !ctx.pAttnSplitK || !ctx.pAttnCombine || !ctx.pSwiGlu || !ctx.pVecAdd ||
+        !ctx.pSoftcap || !ctx.pArgmax || !ctx.pArgmax1 || !ctx.pArgmax2 || !ctx.pCaptureH || !ctx.pDraftConv ||
+        !ctx.pDraftKvStore || !ctx.pDraftAttn || !ctx.pDraftTopk16 || !ctx.pDraftTopk16S1 || !ctx.pDraftTopk16S2 || !ctx.pDraftSelChain ||
+        !ctx.pAffine4MvU4H || !ctx.pAffine4MvU4HAl || !ctx.pAffine4Ks4H || !ctx.pAffine4Ks4HAl || !ctx.pAffine4N16SbH || !ctx.pAffine4N16SbHAl ||
+        !ctx.pAffine4Ks4SwiGluH || !ctx.pAffine4Ks4SwiGluHAl || !ctx.pAffine4Ks4PairH || !ctx.pAffine4Ks4PairHAl ||
+        !ctx.pAffine4T16Ks4H || !ctx.pAffine4T16Ks4HAl || !ctx.pAffine4T16Ks4SwiGluH || !ctx.pAffine4T16Ks4SwiGluHAl ||
+        !ctx.pAffine4GemmK64H || !ctx.pAffine4GemmK64HAl ||
+        !ctx.pAffine4GemmM32N64H || !ctx.pAffine4GemmM32N64HAl || !ctx.pAffine4MvH || !ctx.pAffine4MmH ||
+        !ctx.pAffine8MvH || !ctx.pAffine8MmH || !ctx.pDenseRegMmaKs4H || !ctx.pDenseMvH || !ctx.pDenseMmH ||
+        !ctx.pFq4Ks4H || !ctx.pFq4Ks4HAl || !ctx.pFq4Ks4SwiGluH || !ctx.pFq4Ks4SwiGluHAl || !ctx.pFq4T16Ks4H || !ctx.pFq4T16Ks4HAl || !ctx.pFq4GemmK64H || !ctx.pFq4MvH || !ctx.pFq4MmH ||
+        !ctx.pRmsNormH || !ctx.pNormAddNormH || !ctx.pSwiGluH || !ctx.pFaGqa16D128H || !ctx.pFaGqa16D128HI8 || !ctx.pFaGqa16D128Sk || !ctx.pFaGqa16D128SkI8 ||
+        !ctx.pAttnCombineH || !ctx.pAttnGateH || !ctx.pDraftConvPrepH || !ctx.pDraftAttnH || !ctx.pDraftFaSk || !ctx.pDraftAttnCombineH ||
+        !ctx.pAf4ToI8 || !ctx.pAf4ToI8Al) {
         return -1;
     }
     return 0;
+}
+
+static id<MTLBuffer> gl_shard_buffer(GlimmerCtx *ctx, const st_model_t *st, uint32_t shard_idx)
+{
+    NSMutableArray *cache = (st == &ctx->stDraft) ? ctx.draftShardBufs : ctx.targetShardBufs;
+    if (!cache || shard_idx >= st->n_shards) return nil;
+    while (cache.count <= shard_idx) [cache addObject:[NSNull null]];
+    id cur = cache[shard_idx];
+    if (cur != [NSNull null]) return (id<MTLBuffer>)cur;
+
+    const st_shard_t *sh = &st->shards[shard_idx];
+    uint64_t pg = (uint64_t)ctx->pageSize;
+    uint64_t file_al = ((uint64_t)sh->file_size + pg - 1ULL) & ~(pg - 1ULL);
+    if (file_al <= (uint64_t)[ctx.dev maxBufferLength]) {
+        id<MTLBuffer> mb = [ctx.dev newBufferWithBytesNoCopy:(uint8_t *)sh->base
+                                                      length:(NSUInteger)file_al
+                                                     options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
+                                                 deallocator:nil];
+        if (mb) {
+            cache[shard_idx] = mb;
+            return mb;
+        }
+    }
+    return nil;
 }
 
 static GlimmerBufRef *gl_wrap_tensor(GlimmerCtx *ctx, const st_model_t *st, const st_tensor_t *t)
@@ -1123,22 +1396,36 @@ static GlimmerBufRef *gl_wrap_tensor(GlimmerCtx *ctx, const st_model_t *st, cons
     if (!t) return nil;
     const st_shard_t *sh = &st->shards[t->shard];
     if (t->offset + t->nbytes > sh->file_size) return nil;
+
+    id<MTLBuffer> shBuf = gl_shard_buffer(ctx, st, t->shard);
+    if (shBuf && t->offset + t->nbytes + 32ULL <= (uint64_t)shBuf.length) {
+        GlimmerBufRef *r = [GlimmerBufRef new];
+        r.buf = shBuf;
+        r.off = t->offset;
+        r.dtype = st_to_scalar_dtype(t->dtype);
+        return r;
+    }
+
     uint64_t pg = (uint64_t)ctx->pageSize;
     uint64_t st_off = t->offset & ~(pg - 1ULL);
     uint64_t en_off = (t->offset + t->nbytes + pg - 1ULL) & ~(pg - 1ULL);
     uint64_t file_al = ((uint64_t)sh->file_size + pg - 1ULL) & ~(pg - 1ULL);
     if (en_off > file_al) en_off = file_al;
     uint64_t len = en_off - st_off;
-    id<MTLBuffer> mb = [ctx.dev newBufferWithBytesNoCopy:(uint8_t *)sh->base + st_off
-                                                  length:(NSUInteger)len
-                                                 options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
-                                             deallocator:nil];
+    id<MTLBuffer> mb = nil;
+    if (t->offset + t->nbytes + 32ULL <= en_off) {
+        mb = [ctx.dev newBufferWithBytesNoCopy:(uint8_t *)sh->base + st_off
+                                        length:(NSUInteger)len
+                                       options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked)
+                                   deallocator:nil];
+    }
     if (!mb) {
-        /* Fallback copy if file tail isn't page-aligned for NoCopy */
-        mb = [ctx.dev newBufferWithBytes:(uint8_t *)sh->base + t->offset
-                                  length:(NSUInteger)t->nbytes
-                                 options:MTLResourceStorageModeShared];
+        uint64_t alloc_len = ((uint64_t)t->nbytes + 31ULL) & ~31ULL;
+        alloc_len += 32ULL;
+        mb = [ctx.dev newBufferWithLength:(NSUInteger)alloc_len options:MTLResourceStorageModeShared];
         if (!mb) return nil;
+        memset(mb.contents, 0, (size_t)alloc_len);
+        memcpy(mb.contents, (const uint8_t *)sh->base + t->offset, (size_t)t->nbytes);
         [ctx.ownedBufs addObject:mb];
         GlimmerBufRef *r = [GlimmerBufRef new];
         r.buf = mb;
@@ -1303,32 +1590,123 @@ static void gl_enc_lin(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc, Glimme
                        uint32_t T, uint32_t addRes)
 {
     if (lin.kind == GL_LIN_AFFINE4 || lin.kind == GL_LIN_AFFINE8) {
-        gl_affine_p_t p = { lin.N, lin.K, T, lin.groupSize, (lin.kind == GL_LIN_AFFINE8) ? 8u : 4u, lin.dtype, addRes, 0 };
-        id<MTLComputePipelineState> pso = (T == 1)
-            ? ((lin.kind == GL_LIN_AFFINE8) ? ctx.pAffine8Mv : ctx.pAffine4Mv)
-            : ((lin.kind == GL_LIN_AFFINE8) ? ctx.pAffine8Mm : ctx.pAffine4Mm);
+        uint64_t w_al_off;
+        uint32_t w_shift;
+        gl_affine_p_t p;
+        id<MTLComputePipelineState> pso;
+        MTLSize grid;
+        if (lin.kind == GL_LIN_AFFINE4 && lin.groupSize == 64u && (lin.K & 63u) == 0u) {
+            if (T == 1u && xOff == 0ULL) {
+                w_al_off = lin.wOff & ~15ULL;
+                w_shift = (uint32_t)(lin.wOff & 15ULL);
+                pso = ctx.pAffine4MvU4;
+                grid = MTLSizeMake((lin.N + 7u) >> 3, 1u, 1u);
+            } else if (T == 1u) {
+                w_al_off = lin.wOff & ~3ULL;
+                w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+                pso = ctx.pAffine4Mv4r;
+                grid = MTLSizeMake((lin.N + 15u) >> 4, 1u, 1u);
+            } else if (T <= 8u) {
+                w_al_off = lin.wOff & ~3ULL;
+                w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+                int is_al = (w_shift == 0u && lin.dtype == 0u && (lin.sOff & 1ULL) == 0ULL && (lin.bOff & 1ULL) == 0ULL);
+                pso = is_al ? ctx.pAffine4RegMmaAl : ctx.pAffine4RegMma;
+                grid = MTLSizeMake((lin.N + 31u) >> 5, 1u, 1u);
+            } else if (T <= 16u) {
+                w_al_off = lin.wOff & ~3ULL;
+                w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+                int is_al = (w_shift == 0u && lin.dtype == 0u && (lin.sOff & 1ULL) == 0ULL && (lin.bOff & 1ULL) == 0ULL);
+                pso = is_al ? ctx.pAffine4RegMmaT16Al : ctx.pAffine4RegMmaT16;
+                grid = MTLSizeMake((lin.N + 31u) >> 5, 1u, 1u);
+            } else {
+                w_al_off = lin.wOff & ~3ULL;
+                w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+                if (T > 64u && (T & 63u) > 0u && (T & 63u) <= 16u) {
+                    uint32_t t_main = T & ~63u;
+                    uint32_t t_rem = T - t_main;
+                    gl_affine_p_t pm = { lin.N, lin.K, t_main, lin.groupSize, 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
+                    [enc setComputePipelineState:ctx.pAffine4Gemm];
+                    [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                    [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                    [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                    [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                    [enc setBuffer:xBuf offset:(NSUInteger)xOff atIndex:4];
+                    [enc setBytes:&pm length:sizeof(pm) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((lin.N + 63u) >> 6, t_main >> 6, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    gl_affine_p_t pr = { lin.N, lin.K, t_rem, lin.groupSize, 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
+                    id<MTLComputePipelineState> rpso = (t_rem <= 8u) ? ctx.pAffine4RegMma : ctx.pAffine4RegMmaT16;
+                    MTLSize rgrid = MTLSizeMake((lin.N + 31u) >> 5, 1u, 1u);
+                    [enc setComputePipelineState:rpso];
+                    [enc setBuffer:yBuf offset:(NSUInteger)(yOff + (uint64_t)t_main * lin.N * sizeof(float)) atIndex:0];
+                    [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                    [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                    [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                    [enc setBuffer:xBuf offset:(NSUInteger)(xOff + (uint64_t)t_main * lin.K * sizeof(float)) atIndex:4];
+                    [enc setBytes:&pr length:sizeof(pr) atIndex:5];
+                    [enc dispatchThreadgroups:rgrid
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    return;
+                }
+                pso = ctx.pAffine4Gemm;
+                grid = MTLSizeMake((lin.N + 63u) >> 6, (T + 63u) >> 6, 1u);
+            }
+        } else {
+            w_al_off = lin.wOff & ~3ULL;
+            w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+            pso = (T == 1u)
+                ? ((lin.kind == GL_LIN_AFFINE8) ? ctx.pAffine8Mv : ctx.pAffine4Mv)
+                : ((lin.kind == GL_LIN_AFFINE8) ? ctx.pAffine8Mm : ctx.pAffine4Mm);
+            grid = MTLSizeMake((lin.N + 3u) >> 2, (T == 1u) ? 1u : ((T + 7u) >> 3), 1u);
+        }
+        p = (gl_affine_p_t){ lin.N, lin.K, T, lin.groupSize, (lin.kind == GL_LIN_AFFINE8) ? 8u : 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
         [enc setComputePipelineState:pso];
         [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
-        [enc setBuffer:lin.wBuf offset:(NSUInteger)lin.wOff atIndex:1];
+        [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
         [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
         [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
         [enc setBuffer:xBuf offset:(NSUInteger)xOff atIndex:4];
         [enc setBytes:&p length:sizeof(p) atIndex:5];
-        NSUInteger ntgx = (lin.N + 3u) >> 2;
-        NSUInteger ntgy = (T == 1) ? 1u : ((T + 7u) >> 3);
-        [enc dispatchThreadgroups:MTLSizeMake(ntgx, ntgy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else if (lin.kind == GL_LIN_FQ4) {
-        gl_fq4_p_t p = { lin.N, lin.K, T, lin.groupSize, addRes, {0, 0, 0} };
-        [enc setComputePipelineState:(T == 1) ? ctx.pFq4Mv : ctx.pFq4Mm];
-        [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
-        [enc setBuffer:lin.wBuf offset:(NSUInteger)lin.wOff atIndex:1];
-        [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
-        [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
-        [enc setBuffer:xBuf offset:(NSUInteger)xOff atIndex:4];
-        [enc setBytes:&p length:sizeof(p) atIndex:5];
-        NSUInteger ntgx = (lin.N + 3u) >> 2;
-        NSUInteger ntgy = (T == 1) ? 1u : ((T + 7u) >> 3);
-        [enc dispatchThreadgroups:MTLSizeMake(ntgx, ntgy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (T >= 2u && lin.groupSize >= 64u && (lin.groupSize & 63u) == 0u && (lin.K & 63u) == 0u) {
+            uint64_t w_al_off = lin.wOff & ~3ULL;
+            uint32_t w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+            gl_fq4_p_t p = { lin.N, lin.K, T, lin.groupSize, addRes, w_shift, {0, 0} };
+            id<MTLComputePipelineState> pso;
+            MTLSize grid;
+            if (T <= 8u) {
+                pso = ctx.pFq4RegMma;
+                grid = MTLSizeMake((lin.N + 31u) >> 5, 1u, 1u);
+            } else if (T <= 16u) {
+                pso = ctx.pFq4RegMmaT16;
+                grid = MTLSizeMake((lin.N + 31u) >> 5, 1u, 1u);
+            } else {
+                pso = ctx.pFq4Gemm;
+                grid = MTLSizeMake((lin.N + 63u) >> 6, (T + 63u) >> 6, 1u);
+            }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+            [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+            [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+            [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+            [enc setBuffer:xBuf offset:(NSUInteger)xOff atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            gl_fq4_p_t p = { lin.N, lin.K, T, lin.groupSize, addRes, 0u, {0, 0} };
+            [enc setComputePipelineState:(T == 1u) ? ctx.pFq4Mv : ctx.pFq4Mm];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+            [enc setBuffer:lin.wBuf offset:(NSUInteger)lin.wOff atIndex:1];
+            [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+            [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+            [enc setBuffer:xBuf offset:(NSUInteger)xOff atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            NSUInteger ntgx = (lin.N + 3u) >> 2;
+            NSUInteger ntgy = (T == 1u) ? 1u : ((T + 7u) >> 3);
+            [enc dispatchThreadgroups:MTLSizeMake(ntgx, ntgy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     } else {
         gl_dense_p_t p = { lin.N, lin.K, T, lin.dtype, addRes, {0, 0, 0} };
         [enc setComputePipelineState:(T == 1) ? ctx.pDenseMv : ctx.pDenseMm];
@@ -1340,6 +1718,311 @@ static void gl_enc_lin(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc, Glimme
         NSUInteger ntgy = (T == 1) ? 1u : ((T + 7u) >> 3);
         [enc dispatchThreadgroups:MTLSizeMake(ntgx, ntgy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
+}
+
+static void gl_enc_barrier(id<MTLComputeCommandEncoder> enc);
+
+static void gl_enc_lin_h_ex(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc, GlimmerLin *lin,
+                            id<MTLBuffer> yBuf, uint64_t yOff,
+                            id<MTLBuffer> xhBuf, uint64_t xhOff,
+                            uint32_t T, uint32_t addRes,
+                            uint32_t N_ov, uint32_t K_ov)
+{
+    uint32_t N = N_ov ? N_ov : lin.N;
+    uint32_t K = K_ov ? K_ov : lin.K;
+    uint32_t K_stride = (K != lin.K) ? lin.K : 0u;
+
+    if (lin.kind == GL_LIN_AFFINE4 || lin.kind == GL_LIN_AFFINE8) {
+        if (lin.kind == GL_LIN_AFFINE4 && lin.groupSize == 64u && (K & 63u) == 0u && lin.dtype == 0u) {
+            if (K_stride == 0u && T == 1u && xhOff == 0ULL) {
+                uint64_t w_al_off = lin.wOff & ~15ULL;
+                uint32_t w_shift = (uint32_t)(lin.wOff & 15ULL);
+                int is_al = (w_shift == 0u && (lin.sOff & 1ULL) == 0ULL && (lin.bOff & 1ULL) == 0ULL);
+                gl_affine_p_t p = { N, K, T, lin.groupSize, 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
+                [enc setComputePipelineState:(is_al ? ctx.pAffine4MvU4HAl : ctx.pAffine4MvU4H)];
+                [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                [enc setBuffer:xhBuf offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7u) >> 3, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+            uint64_t w_al_off = lin.wOff & ~3ULL;
+            uint32_t w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+            int is_al = (w_shift == 0u && (lin.sOff & 1ULL) == 0ULL && (lin.bOff & 1ULL) == 0ULL);
+            if (K_stride == 0u && T >= 2u && T <= 8u && (K & 127u) == 0u && K >= 256u) {
+                if (N >= 65536u) {
+                    gl_affine_p_t p = { N, K, T, lin.groupSize, 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
+                    [enc setComputePipelineState:(is_al ? ctx.pAffine4N16SbHAl : ctx.pAffine4N16SbH)];
+                    [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                    [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                    [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                    [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                    [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+                    [enc setBytes:&p length:sizeof(p) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 15u) >> 4, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    return;
+                }
+                gl_affine_p_t p = { N, K, T, lin.groupSize, 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
+                [enc setComputePipelineState:(is_al ? ctx.pAffine4Ks4HAl : ctx.pAffine4Ks4H)];
+                [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7u) >> 3, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+            if (K_stride == 0u && T >= 9u && T <= 16u && (K & 127u) == 0u && K >= 256u) {
+                gl_affine_p_t p = { N, K, T, lin.groupSize, 4u, lin.dtype, addRes, w_shift, 0u, {0u, 0u, 0u} };
+                [enc setComputePipelineState:(is_al ? ctx.pAffine4T16Ks4HAl : ctx.pAffine4T16Ks4H)];
+                [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7u) >> 3, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+            if (T > 16u) {
+                if (N <= 512u || T <= 32u) {
+                    gl_affine_p_t p = { N, K, T, lin.groupSize, 4u, lin.dtype, addRes, w_shift, K_stride, {0u, 0u, 0u} };
+                    [enc setComputePipelineState:(is_al ? ctx.pAffine4GemmM32N64HAl : ctx.pAffine4GemmM32N64H)];
+                    [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                    [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                    [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                    [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                    [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+                    [enc setBytes:&p length:sizeof(p) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6, (T + 31u) >> 5, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    return;
+                }
+                uint32_t rem = T & 63u;
+                uint32_t rem_min = (K_stride != 0u) ? 17u : 1u;
+                if (T > 64u && rem >= rem_min && rem <= 32u && (K & 127u) == 0u && K >= 256u) {
+                    uint32_t t_main = T & ~63u;
+                    uint32_t t_rem = T - t_main;
+                    gl_affine_p_t pm = { N, K, t_main, lin.groupSize, 4u, lin.dtype, addRes, w_shift, K_stride, {0u, 0u, 0u} };
+                    [enc setComputePipelineState:(is_al ? ctx.pAffine4GemmK64HAl : ctx.pAffine4GemmK64H)];
+                    [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                    [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                    [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                    [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                    [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+                    [enc setBytes:&pm length:sizeof(pm) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6, t_main >> 6, 1u)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    gl_enc_lin_h_ex(ctx, enc, lin,
+                                    yBuf, yOff + (uint64_t)t_main * N * sizeof(float),
+                                    xhBuf, xhOff + (uint64_t)t_main * K * sizeof(uint16_t),
+                                    t_rem, addRes, N_ov, K_ov);
+                    return;
+                }
+                gl_affine_p_t p = { N, K, T, lin.groupSize, 4u, lin.dtype, addRes, w_shift, K_stride, {0u, 0u, 0u} };
+                [enc setComputePipelineState:(is_al ? ctx.pAffine4GemmK64HAl : ctx.pAffine4GemmK64H)];
+                [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+                [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+                [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+                [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+                [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6, (T + 63u) >> 6, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
+        }
+        uint64_t w_al_off = lin.wOff & ~3ULL;
+        uint32_t w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+        id<MTLComputePipelineState> pso = (T == 1u)
+            ? ((lin.kind == GL_LIN_AFFINE8) ? ctx.pAffine8MvH : ctx.pAffine4MvH)
+            : ((lin.kind == GL_LIN_AFFINE8) ? ctx.pAffine8MmH : ctx.pAffine4MmH);
+        gl_affine_p_t p = { N, K, T, lin.groupSize, (lin.kind == GL_LIN_AFFINE8) ? 8u : 4u, lin.dtype, addRes, w_shift, K_stride, {0u, 0u, 0u} };
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+        [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+        [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+        [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+        [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+        [enc setBytes:&p length:sizeof(p) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) >> 2, (T == 1u) ? 1u : ((T + 7u) >> 3), 1u)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else if (lin.kind == GL_LIN_FQ4) {
+        if (lin.groupSize >= 64u && (lin.groupSize & 63u) == 0u && (lin.K & 63u) == 0u && lin.K >= 256u) {
+            uint64_t w_al_off = lin.wOff & ~3ULL;
+            uint32_t w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+            int is_al = (w_shift == 0u && (lin.sOff & 1ULL) == 0ULL && (lin.bOff & 1ULL) == 0ULL);
+            gl_fq4_p_t p = { lin.N, lin.K, T, lin.groupSize, addRes, w_shift, {0, 0} };
+            id<MTLComputePipelineState> pso;
+            MTLSize grid;
+            if (T <= 8u) {
+                pso = is_al ? ctx.pFq4Ks4HAl : ctx.pFq4Ks4H;
+                grid = MTLSizeMake((lin.N + 7u) >> 3, 1u, 1u);
+            } else if (T <= 16u) {
+                pso = is_al ? ctx.pFq4T16Ks4HAl : ctx.pFq4T16Ks4H;
+                grid = MTLSizeMake((lin.N + 7u) >> 3, 1u, 1u);
+            } else {
+                pso = ctx.pFq4GemmK64H;
+                grid = MTLSizeMake((lin.N + 63u) >> 6, (T + 63u) >> 6, 1u);
+            }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+            [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:1];
+            [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+            [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+            [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            gl_fq4_p_t p = { lin.N, lin.K, T, lin.groupSize, addRes, 0u, {0, 0} };
+            [enc setComputePipelineState:(T == 1u) ? ctx.pFq4MvH : ctx.pFq4MmH];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+            [enc setBuffer:lin.wBuf offset:(NSUInteger)lin.wOff atIndex:1];
+            [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:2];
+            [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:3];
+            [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((lin.N + 3u) >> 2, (T == 1u) ? 1u : ((T + 7u) >> 3), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    } else {
+        if (lin.dtype == 0u && T <= 8u && (lin.K & 63u) == 0u && lin.K >= 256u && (lin.wOff & 3ULL) == 0ULL) {
+            gl_dense_p_t p = { lin.N, lin.K, T, lin.dtype, addRes, {0, 0, 0} };
+            [enc setComputePipelineState:ctx.pDenseRegMmaKs4H];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+            [enc setBuffer:lin.wBuf offset:(NSUInteger)lin.wOff atIndex:1];
+            [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((lin.N + 15u) >> 4, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+        gl_dense_p_t p = { lin.N, lin.K, T, lin.dtype, addRes, {0, 0, 0} };
+        [enc setComputePipelineState:(T == 1) ? ctx.pDenseMvH : ctx.pDenseMmH];
+        [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:0];
+        [enc setBuffer:lin.wBuf offset:(NSUInteger)lin.wOff atIndex:1];
+        [enc setBuffer:xhBuf offset:(NSUInteger)xhOff atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        NSUInteger ntgx = (lin.N + 3u) >> 2;
+        NSUInteger ntgy = (T == 1) ? 1u : ((T + 7u) >> 3);
+        [enc dispatchThreadgroups:MTLSizeMake(ntgx, ntgy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+static void gl_enc_lin_h(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc, GlimmerLin *lin,
+                         id<MTLBuffer> yBuf, uint64_t yOff,
+                         id<MTLBuffer> xhBuf, uint64_t xhOff,
+                         uint32_t T, uint32_t addRes)
+{
+    gl_enc_lin_h_ex(ctx, enc, lin, yBuf, yOff, xhBuf, xhOff, T, addRes, 0u, 0u);
+}
+
+static void gl_enc_pair_h(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                          GlimmerLin *w0, id<MTLBuffer> y0Buf,
+                          GlimmerLin *w1, id<MTLBuffer> y1Buf,
+                          id<MTLBuffer> xhBuf, uint32_t T)
+{
+    if (T >= 2u && T <= 8u &&
+        w0.kind == GL_LIN_AFFINE4 && w1.kind == GL_LIN_AFFINE4 &&
+        w0.groupSize == 64u && w1.groupSize == 64u &&
+        w0.N == w1.N && w0.K == w1.K && (w0.K & 127u) == 0u && w0.K >= 256u &&
+        w0.dtype == 0u && w1.dtype == 0u) {
+        uint64_t w0_al = w0.wOff & ~3ULL, w1_al = w1.wOff & ~3ULL;
+        uint32_t sh0 = (uint32_t)((w0.wOff & 3ULL) * 8ULL);
+        uint32_t sh1 = (uint32_t)((w1.wOff & 3ULL) * 8ULL);
+        int is_al = (sh0 == 0u && sh1 == 0u &&
+                     (w0.sOff & 1ULL) == 0ULL && (w0.bOff & 1ULL) == 0ULL &&
+                     (w1.sOff & 1ULL) == 0ULL && (w1.bOff & 1ULL) == 0ULL);
+        gl_fused_swiglu_p_t p = { w0.N, w0.K, T, 64u, 0u, sh0, sh1, 0u };
+        [enc setComputePipelineState:(is_al ? ctx.pAffine4Ks4PairHAl : ctx.pAffine4Ks4PairH)];
+        [enc setBuffer:y0Buf offset:0 atIndex:0];
+        [enc setBuffer:y1Buf offset:0 atIndex:1];
+        [enc setBuffer:w0.wBuf offset:(NSUInteger)w0_al atIndex:2];
+        [enc setBuffer:w0.sBuf offset:(NSUInteger)w0.sOff atIndex:3];
+        [enc setBuffer:w0.bBuf offset:(NSUInteger)w0.bOff atIndex:4];
+        [enc setBuffer:w1.wBuf offset:(NSUInteger)w1_al atIndex:5];
+        [enc setBuffer:w1.sBuf offset:(NSUInteger)w1.sOff atIndex:6];
+        [enc setBuffer:w1.bBuf offset:(NSUInteger)w1.bOff atIndex:7];
+        [enc setBuffer:xhBuf offset:0 atIndex:8];
+        [enc setBytes:&p length:sizeof(p) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake((w0.N + 7u) >> 3, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    gl_enc_lin_h(ctx, enc, w0, y0Buf, 0, xhBuf, 0, T, 0u);
+    gl_enc_lin_h(ctx, enc, w1, y1Buf, 0, xhBuf, 0, T, 0u);
+}
+
+static void gl_enc_swiglu_fused_h(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                                  GlimmerLin *wGate, GlimmerLin *wUp,
+                                  id<MTLBuffer> outHBuf, id<MTLBuffer> tmpG, id<MTLBuffer> tmpU,
+                                  id<MTLBuffer> xhBuf, uint32_t T)
+{
+    if (T >= 2u && T <= 16u &&
+        wGate.kind == GL_LIN_AFFINE4 && wUp.kind == GL_LIN_AFFINE4 &&
+        wGate.groupSize == 64u && wUp.groupSize == 64u &&
+        wGate.N == wUp.N && wGate.K == wUp.K && (wGate.K & 127u) == 0u && wGate.K >= 256u &&
+        wGate.dtype == 0u && wUp.dtype == 0u) {
+        uint64_t wg_al = wGate.wOff & ~3ULL, wu_al = wUp.wOff & ~3ULL;
+        uint32_t shg = (uint32_t)((wGate.wOff & 3ULL) * 8ULL);
+        uint32_t shu = (uint32_t)((wUp.wOff & 3ULL) * 8ULL);
+        int is_al = (shg == 0u && shu == 0u &&
+                     (wGate.sOff & 1ULL) == 0ULL && (wGate.bOff & 1ULL) == 0ULL &&
+                     (wUp.sOff & 1ULL) == 0ULL && (wUp.bOff & 1ULL) == 0ULL);
+        gl_fused_swiglu_p_t p = { wGate.N, wGate.K, T, 64u, 0u, shg, shu, 0u };
+        id<MTLComputePipelineState> pso = (T <= 8u)
+            ? (is_al ? ctx.pAffine4Ks4SwiGluHAl : ctx.pAffine4Ks4SwiGluH)
+            : (is_al ? ctx.pAffine4T16Ks4SwiGluHAl : ctx.pAffine4T16Ks4SwiGluH);
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:outHBuf offset:0 atIndex:0];
+        [enc setBuffer:wGate.wBuf offset:(NSUInteger)wg_al atIndex:1];
+        [enc setBuffer:wGate.sBuf offset:(NSUInteger)wGate.sOff atIndex:2];
+        [enc setBuffer:wGate.bBuf offset:(NSUInteger)wGate.bOff atIndex:3];
+        [enc setBuffer:wUp.wBuf offset:(NSUInteger)wu_al atIndex:4];
+        [enc setBuffer:wUp.sBuf offset:(NSUInteger)wUp.sOff atIndex:5];
+        [enc setBuffer:wUp.bBuf offset:(NSUInteger)wUp.bOff atIndex:6];
+        [enc setBuffer:xhBuf offset:0 atIndex:7];
+        [enc setBytes:&p length:sizeof(p) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((wGate.N + 7u) >> 3, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    if (T >= 2u && T <= 8u &&
+        wGate.kind == GL_LIN_FQ4 && wUp.kind == GL_LIN_FQ4 &&
+        wGate.groupSize == wUp.groupSize && wGate.groupSize >= 64u && (wGate.groupSize & 63u) == 0u &&
+        wGate.N == wUp.N && wGate.K == wUp.K && (wGate.K & 63u) == 0u && wGate.K >= 256u) {
+        uint64_t wg_al = wGate.wOff & ~3ULL, wu_al = wUp.wOff & ~3ULL;
+        uint32_t shg = (uint32_t)((wGate.wOff & 3ULL) * 8ULL);
+        uint32_t shu = (uint32_t)((wUp.wOff & 3ULL) * 8ULL);
+        int is_al = (shg == 0u && shu == 0u &&
+                     (wGate.sOff & 1ULL) == 0ULL && (wGate.bOff & 1ULL) == 0ULL &&
+                     (wUp.sOff & 1ULL) == 0ULL && (wUp.bOff & 1ULL) == 0ULL);
+        gl_fused_swiglu_p_t p = { wGate.N, wGate.K, T, wGate.groupSize, 1u, shg, shu, 0u };
+        [enc setComputePipelineState:(is_al ? ctx.pFq4Ks4SwiGluHAl : ctx.pFq4Ks4SwiGluH)];
+        [enc setBuffer:outHBuf offset:0 atIndex:0];
+        [enc setBuffer:wGate.wBuf offset:(NSUInteger)wg_al atIndex:1];
+        [enc setBuffer:wGate.sBuf offset:(NSUInteger)wGate.sOff atIndex:2];
+        [enc setBuffer:wGate.bBuf offset:(NSUInteger)wGate.bOff atIndex:3];
+        [enc setBuffer:wUp.wBuf offset:(NSUInteger)wu_al atIndex:4];
+        [enc setBuffer:wUp.sBuf offset:(NSUInteger)wUp.sOff atIndex:5];
+        [enc setBuffer:wUp.bBuf offset:(NSUInteger)wUp.bOff atIndex:6];
+        [enc setBuffer:xhBuf offset:0 atIndex:7];
+        [enc setBytes:&p length:sizeof(p) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake((wGate.N + 7u) >> 3, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    gl_enc_lin_h(ctx, enc, wGate, tmpG, 0, xhBuf, 0, T, 0u);
+    gl_enc_lin_h(ctx, enc, wUp, tmpU, 0, xhBuf, 0, T, 0u);
+    gl_enc_barrier(enc);
+    uint32_t n_ff = T * wGate.N;
+    [enc setComputePipelineState:ctx.pSwiGluH];
+    [enc setBuffer:outHBuf offset:0 atIndex:0];
+    [enc setBuffer:tmpG offset:0 atIndex:1];
+    [enc setBuffer:tmpU offset:0 atIndex:2];
+    [enc setBytes:&n_ff length:sizeof(n_ff) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(n_ff, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
 static void gl_enc_rmsnorm(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
@@ -1357,12 +2040,27 @@ static void gl_enc_rmsnorm(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+static void gl_enc_rmsnorm_h(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                             id<MTLBuffer> outHBuf, uint64_t outHOff,
+                             id<MTLBuffer> xBuf, uint64_t xOff,
+                             GlimmerBufRef *wRef, uint32_t T, uint32_t hidden,
+                             uint32_t mode, float eps)
+{
+    gl_norm_p_t p = { T, hidden, mode, wRef ? wRef.dtype : 0u, 0u, eps, {0, 0} };
+    [enc setComputePipelineState:ctx.pRmsNormH];
+    [enc setBuffer:outHBuf offset:(NSUInteger)outHOff atIndex:0];
+    [enc setBuffer:xBuf offset:(NSUInteger)xOff atIndex:1];
+    [enc setBuffer:(wRef ? wRef.buf : xBuf) offset:(NSUInteger)(wRef ? wRef.off : 0) atIndex:2];
+    [enc setBytes:&p length:sizeof(p) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 static void gl_enc_embed(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
                          id<MTLBuffer> outBuf, id<MTLBuffer> tokBuf, uint32_t T)
 {
     GlimmerLin *emb = ctx.embedTokens;
     uint32_t bits = (emb.kind == GL_LIN_AFFINE4) ? 4u : ((emb.kind == GL_LIN_AFFINE8) ? 8u : 0u);
-    gl_embed_p_t p = { T, emb.N, emb.K, emb.groupSize ? emb.groupSize : 64u, bits, emb.dtype, {0, 0} };
+    gl_embed_p_t p = { T, emb.N, emb.K, emb.groupSize ? emb.groupSize : 64u, bits, emb.dtype, 0u, 0u };
     [enc setComputePipelineState:ctx.pEmbed];
     [enc setBuffer:outBuf offset:0 atIndex:0];
     [enc setBuffer:tokBuf offset:0 atIndex:1];
@@ -1371,6 +2069,194 @@ static void gl_enc_embed(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     [enc setBuffer:(emb.bBuf ? emb.bBuf : emb.wBuf) offset:(NSUInteger)(emb.bBuf ? emb.bOff : 0) atIndex:4];
     [enc setBytes:&p length:sizeof(p) atIndex:5];
     [enc dispatchThreads:MTLSizeMake(emb.K, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gl_residency_init(GlimmerCtx *ctx)
+{
+    if (@available(macOS 15.0, *)) {
+        if (ctx.residencySet) return;
+        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+        desc.initialCapacity = 256;
+        NSError *rerr = nil;
+        id<MTLResidencySet> rset = [ctx.dev newResidencySetWithDescriptor:desc error:&rerr];
+        if (!rset) return;
+        for (id b in ctx.targetShardBufs) if (b != [NSNull null]) [rset addAllocation:(id<MTLBuffer>)b];
+        for (id b in ctx.draftShardBufs) if (b != [NSNull null]) [rset addAllocation:(id<MTLBuffer>)b];
+        for (id<MTLBuffer> b in ctx.ownedBufs) [rset addAllocation:b];
+        for (GlimmerLayer *ly in ctx.layers) if (ly.kvCache) [rset addAllocation:ly.kvCache];
+        if (ctx.draftKv) [rset addAllocation:ctx.draftKv];
+        if (ctx.bToks) [rset addAllocation:ctx.bToks];
+        if (ctx.bX) [rset addAllocation:ctx.bX];
+        if (ctx.bSub) [rset addAllocation:ctx.bSub];
+        if (ctx.bQ) [rset addAllocation:ctx.bQ];
+        if (ctx.bK) [rset addAllocation:ctx.bK];
+        if (ctx.bV) [rset addAllocation:ctx.bV];
+        if (ctx.bGate) [rset addAllocation:ctx.bGate];
+        if (ctx.bFfGate) [rset addAllocation:ctx.bFfGate];
+        if (ctx.bFfUp) [rset addAllocation:ctx.bFfUp];
+        if (ctx.bLogits) [rset addAllocation:ctx.bLogits];
+        if (ctx.bArgmax) [rset addAllocation:ctx.bArgmax];
+        if (ctx.bArgmaxPartV) [rset addAllocation:ctx.bArgmaxPartV];
+        if (ctx.bArgmaxPartI) [rset addAllocation:ctx.bArgmaxPartI];
+        if (ctx.bAttnPart) [rset addAllocation:ctx.bAttnPart];
+        if (ctx.bNormH) [rset addAllocation:ctx.bNormH];
+        if (ctx.bAttnH) [rset addAllocation:ctx.bAttnH];
+        if (ctx.bFfGateH) [rset addAllocation:ctx.bFfGateH];
+        if (ctx.bCapturedHH) [rset addAllocation:ctx.bCapturedHH];
+        if (ctx.bDraftToks) [rset addAllocation:ctx.bDraftToks];
+        if (ctx.bDraftX) [rset addAllocation:ctx.bDraftX];
+        if (ctx.bDraftDyn) [rset addAllocation:ctx.bDraftDyn];
+        if (ctx.bDraftQ) [rset addAllocation:ctx.bDraftQ];
+        if (ctx.bDraftK) [rset addAllocation:ctx.bDraftK];
+        if (ctx.bDraftV) [rset addAllocation:ctx.bDraftV];
+        if (ctx.bDraftProj) [rset addAllocation:ctx.bDraftProj];
+        if (ctx.bDraftFfGate) [rset addAllocation:ctx.bDraftFfGate];
+        if (ctx.bDraftFfUp) [rset addAllocation:ctx.bDraftFfUp];
+        if (ctx.bDraftLogits) [rset addAllocation:ctx.bDraftLogits];
+        if (ctx.bDraftSelH) [rset addAllocation:ctx.bDraftSelH];
+        if (ctx.bDraftCandIds) [rset addAllocation:ctx.bDraftCandIds];
+        if (ctx.bDraftCandVals) [rset addAllocation:ctx.bDraftCandVals];
+        if (ctx.bDraftTopkPartI) [rset addAllocation:ctx.bDraftTopkPartI];
+        if (ctx.bDraftTopkPartV) [rset addAllocation:ctx.bDraftTopkPartV];
+        if (ctx.bDraftOutIds) [rset addAllocation:ctx.bDraftOutIds];
+        if (ctx.bDraftNormH) [rset addAllocation:ctx.bDraftNormH];
+        if (ctx.bDraftConvH) [rset addAllocation:ctx.bDraftConvH];
+        if (ctx.bDraftAttnH) [rset addAllocation:ctx.bDraftAttnH];
+        if (ctx.bDraftFfGateH) [rset addAllocation:ctx.bDraftFfGateH];
+        [rset commit];
+        [rset requestResidency];
+        [ctx.queue addResidencySet:rset];
+        ctx.residencySet = rset;
+    }
+}
+
+static void gl_residency_update_scratch(GlimmerCtx *ctx)
+{
+    if (@available(macOS 15.0, *)) {
+        if (!ctx.residencySet) return;
+        id<MTLResidencySet> rset = (id<MTLResidencySet>)ctx.residencySet;
+        if (ctx.bToks) [rset addAllocation:ctx.bToks];
+        if (ctx.bX) [rset addAllocation:ctx.bX];
+        if (ctx.bSub) [rset addAllocation:ctx.bSub];
+        if (ctx.bQ) [rset addAllocation:ctx.bQ];
+        if (ctx.bK) [rset addAllocation:ctx.bK];
+        if (ctx.bV) [rset addAllocation:ctx.bV];
+        if (ctx.bGate) [rset addAllocation:ctx.bGate];
+        if (ctx.bFfGate) [rset addAllocation:ctx.bFfGate];
+        if (ctx.bFfUp) [rset addAllocation:ctx.bFfUp];
+        if (ctx.bLogits) [rset addAllocation:ctx.bLogits];
+        if (ctx.bArgmax) [rset addAllocation:ctx.bArgmax];
+        if (ctx.bArgmaxPartV) [rset addAllocation:ctx.bArgmaxPartV];
+        if (ctx.bArgmaxPartI) [rset addAllocation:ctx.bArgmaxPartI];
+        if (ctx.bAttnPart) [rset addAllocation:ctx.bAttnPart];
+        if (ctx.bNormH) [rset addAllocation:ctx.bNormH];
+        if (ctx.bAttnH) [rset addAllocation:ctx.bAttnH];
+        if (ctx.bFfGateH) [rset addAllocation:ctx.bFfGateH];
+        if (ctx.bCapturedHH) [rset addAllocation:ctx.bCapturedHH];
+        [rset commit];
+    }
+}
+
+static void gl_enc_barrier(id<MTLComputeCommandEncoder> enc)
+{
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void gl_enc_argmax(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                          id<MTLBuffer> outIds, id<MTLBuffer> logits,
+                          uint32_t rows, uint32_t vocab)
+{
+    uint32_t n_blk = (vocab + 1023u) >> 10u;
+    if (n_blk >= 2u && n_blk <= 256u && ctx.bArgmaxPartV && ctx.bArgmaxPartI) {
+        gl_argmax_s_p_t ap = { vocab, n_blk, {0, 0} };
+        [enc setComputePipelineState:ctx.pArgmax1];
+        [enc setBuffer:ctx.bArgmaxPartV offset:0 atIndex:0];
+        [enc setBuffer:ctx.bArgmaxPartI offset:0 atIndex:1];
+        [enc setBuffer:logits offset:0 atIndex:2];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(n_blk, rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gl_enc_barrier(enc);
+        [enc setComputePipelineState:ctx.pArgmax2];
+        [enc setBuffer:outIds offset:0 atIndex:0];
+        [enc setBuffer:ctx.bArgmaxPartV offset:0 atIndex:1];
+        [enc setBuffer:ctx.bArgmaxPartI offset:0 atIndex:2];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        gl_topk_p_t akp = { rows, vocab, {0, 0} };
+        [enc setComputePipelineState:ctx.pArgmax];
+        [enc setBuffer:outIds offset:0 atIndex:0];
+        [enc setBuffer:logits offset:0 atIndex:1];
+        [enc setBytes:&akp length:sizeof(akp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+}
+
+static void gl_enc_norm_add_norm_h(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                                   id<MTLBuffer> xRes, id<MTLBuffer> ySub, id<MTLBuffer> normOutH,
+                                   GlimmerBufRef *w1, uint32_t mode1, float eps1,
+                                   GlimmerBufRef *w2, uint32_t mode2, float eps2,
+                                   uint32_t hasNorm2, int32_t captureSlot,
+                                   uint32_t T, uint32_t hidden,
+                                   id<MTLBuffer> aneYBuf)
+{
+    uint32_t ntap = ctx->hasDraft ? ctx->ddesc.n_target_layers : 0u;
+    gl_nan_p_t np = {
+        T, hidden,
+        mode1, w1 ? w1.dtype : 0u,
+        mode2, w2 ? w2.dtype : 0u,
+        hasNorm2, captureSlot,
+        ntap, eps1, eps2, (aneYBuf != nil) ? 1u : 0u
+    };
+    id<MTLBuffer> capBuf = (captureSlot >= 0 && ctx.bCapturedHH) ? ctx.bCapturedHH : xRes;
+    [enc setComputePipelineState:ctx.pNormAddNormH];
+    [enc setBuffer:xRes offset:0 atIndex:0];
+    [enc setBuffer:ySub offset:0 atIndex:1];
+    [enc setBuffer:(normOutH ? normOutH : xRes) offset:0 atIndex:2];
+    [enc setBuffer:(w1 ? w1.buf : xRes) offset:(NSUInteger)(w1 ? w1.off : 0) atIndex:3];
+    [enc setBuffer:(w2 ? w2.buf : xRes) offset:(NSUInteger)(w2 ? w2.off : 0) atIndex:4];
+    [enc setBuffer:capBuf offset:0 atIndex:5];
+    [enc setBytes:&np length:sizeof(np) atIndex:6];
+    [enc setBuffer:(aneYBuf ? aneYBuf : ySub) offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void gl_enc_af4_to_i8(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                             GlimmerLin *lin, id<MTLBuffer> i8Buf, id<MTLBuffer> scBuf,
+                             uint32_t row_off, uint32_t col_off,
+                             uint32_t N_slice, uint32_t K_slice)
+{
+    uint64_t w_al_off = lin.wOff & ~3ULL;
+    uint32_t w_shift = (uint32_t)((lin.wOff & 3ULL) * 8ULL);
+    int is_al = (w_shift == 0u && lin.dtype == 0u && (lin.sOff & 1ULL) == 0ULL && (lin.bOff & 1ULL) == 0ULL);
+    gl_af4_i8_p_t p = { N_slice, K_slice, lin.K, row_off, col_off, lin.dtype, w_shift, 0u };
+    [enc setComputePipelineState:(is_al ? ctx.pAf4ToI8Al : ctx.pAf4ToI8)];
+    [enc setBuffer:i8Buf offset:0 atIndex:0];
+    [enc setBuffer:scBuf offset:0 atIndex:1];
+    [enc setBuffer:lin.wBuf offset:(NSUInteger)w_al_off atIndex:2];
+    [enc setBuffer:lin.sBuf offset:(NSUInteger)lin.sOff atIndex:3];
+    [enc setBuffer:lin.bBuf offset:(NSUInteger)lin.bOff atIndex:4];
+    [enc setBytes:&p length:sizeof(p) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((N_slice + 31u) >> 5, 1u, 1u)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gl_enc_prep_ane_layer(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                                  GlimmerLayer *ly, uint32_t slot)
+{
+    GlimmerAneCtx *ac = ctx.ane;
+    for (uint32_t t = 0u; t < ac->n_tiles; t++) {
+        uint32_t off_ff = ac->FF_gpu + t * ac->FF_tile;
+        gl_enc_af4_to_i8(ctx, enc, ly.mlpGate,
+                         [ac wgBufForSlot:slot tile:t], [ac sgBufForSlot:slot tile:t],
+                         off_ff, 0u, ac->FF_tile, ac->H);
+        gl_enc_af4_to_i8(ctx, enc, ly.mlpUp,
+                         [ac wuBufForSlot:slot tile:t], [ac suBufForSlot:slot tile:t],
+                         off_ff, 0u, ac->FF_tile, ac->H);
+        gl_enc_af4_to_i8(ctx, enc, ly.mlpDown,
+                         [ac wdBufForSlot:slot tile:t], [ac sdBufForSlot:slot tile:t],
+                         0u, off_ff, ac->H, ac->FF_tile);
+    }
 }
 
 static int gl_ensure_scratch(GlimmerCtx *ctx, uint32_t needT)
@@ -1386,31 +2272,38 @@ static int gl_ensure_scratch(GlimmerCtx *ctx, uint32_t needT)
     uint32_t FF = ctx->desc.intermediate_size;
     uint32_t V = ctx->desc.vocab_size;
 
-    ctx.bToks   = [ctx.dev newBufferWithLength:(size_t)cap * sizeof(int32_t) options:opts];
-    ctx.bX      = [ctx.dev newBufferWithLength:(size_t)cap * H * sizeof(float) options:opts];
-    ctx.bNorm   = [ctx.dev newBufferWithLength:(size_t)cap * H * sizeof(float) options:opts];
-    ctx.bSub    = [ctx.dev newBufferWithLength:(size_t)cap * H * sizeof(float) options:opts];
-    ctx.bQ      = [ctx.dev newBufferWithLength:(size_t)cap * Qw * sizeof(float) options:opts];
-    ctx.bK      = [ctx.dev newBufferWithLength:(size_t)cap * KVw * sizeof(float) options:opts];
-    ctx.bV      = [ctx.dev newBufferWithLength:(size_t)cap * KVw * sizeof(float) options:opts];
-    ctx.bGate   = [ctx.dev newBufferWithLength:(size_t)cap * Qw * sizeof(float) options:opts];
-    ctx.bAttn   = [ctx.dev newBufferWithLength:(size_t)cap * Qw * sizeof(float) options:opts];
-    ctx.bFfGate = [ctx.dev newBufferWithLength:(size_t)cap * FF * sizeof(float) options:opts];
-    ctx.bFfUp   = [ctx.dev newBufferWithLength:(size_t)cap * FF * sizeof(float) options:opts];
+    ctx.bToks    = [ctx.dev newBufferWithLength:(size_t)cap * sizeof(int32_t) options:opts];
+    ctx.bX       = [ctx.dev newBufferWithLength:(size_t)cap * H * sizeof(float) options:opts];
+    ctx.bNormH   = [ctx.dev newBufferWithLength:(size_t)cap * H * sizeof(uint16_t) options:opts];
+    ctx.bSub     = [ctx.dev newBufferWithLength:(size_t)cap * H * sizeof(float) options:opts];
+    ctx.bQ       = [ctx.dev newBufferWithLength:(size_t)cap * Qw * sizeof(float) options:opts];
+    ctx.bK       = [ctx.dev newBufferWithLength:(size_t)cap * KVw * sizeof(float) options:opts];
+    ctx.bV       = [ctx.dev newBufferWithLength:(size_t)cap * KVw * sizeof(float) options:opts];
+    ctx.bGate    = [ctx.dev newBufferWithLength:(size_t)cap * Qw * sizeof(float) options:opts];
+    ctx.bAttnH   = [ctx.dev newBufferWithLength:(size_t)cap * Qw * sizeof(uint16_t) options:opts];
+    ctx.bFfGate  = [ctx.dev newBufferWithLength:(size_t)cap * FF * sizeof(float) options:opts];
+    ctx.bFfUp    = [ctx.dev newBufferWithLength:(size_t)cap * FF * sizeof(float) options:opts];
+    ctx.bFfGateH = [ctx.dev newBufferWithLength:(size_t)cap * FF * sizeof(uint16_t) options:opts];
     uint32_t logit_rows = cap < 32u ? cap : 32u;
     ctx.bLogits = [ctx.dev newBufferWithLength:(size_t)logit_rows * V * sizeof(float) options:opts];
     ctx.bArgmax = [ctx.dev newBufferWithLength:(size_t)logit_rows * sizeof(int32_t) options:opts];
-    if (!ctx.bToks || !ctx.bX || !ctx.bNorm || !ctx.bSub || !ctx.bQ || !ctx.bK ||
-        !ctx.bV || !ctx.bGate || !ctx.bAttn || !ctx.bFfGate || !ctx.bFfUp ||
-        !ctx.bLogits || !ctx.bArgmax) {
+    ctx.bArgmaxPartV = [ctx.dev newBufferWithLength:(size_t)logit_rows * 256u * sizeof(float) options:opts];
+    ctx.bArgmaxPartI = [ctx.dev newBufferWithLength:(size_t)logit_rows * 256u * sizeof(int32_t) options:opts];
+    uint32_t p_stride = (2u + ctx->desc.head_dim + 3u) & ~3u;
+    uint32_t sk_rows = cap < 16u ? cap : 16u;
+    ctx.bAttnPart = [ctx.dev newBufferWithLength:(size_t)sk_rows * ctx->desc.n_heads * 16u * p_stride * sizeof(float) options:opts];
+    if (!ctx.bToks || !ctx.bX || !ctx.bNormH || !ctx.bSub || !ctx.bQ || !ctx.bK ||
+        !ctx.bV || !ctx.bGate || !ctx.bAttnH || !ctx.bFfGate || !ctx.bFfUp || !ctx.bFfGateH ||
+        !ctx.bLogits || !ctx.bArgmax || !ctx.bArgmaxPartV || !ctx.bArgmaxPartI || !ctx.bAttnPart) {
         return -1;
     }
     if (ctx->hasDraft) {
         uint32_t ntap = ctx->ddesc.n_target_layers;
-        ctx.bCapturedH = [ctx.dev newBufferWithLength:(size_t)cap * ntap * H * sizeof(float) options:opts];
-        if (!ctx.bCapturedH) return -1;
+        ctx.bCapturedHH = [ctx.dev newBufferWithLength:(size_t)cap * ntap * H * sizeof(uint16_t) options:opts];
+        if (!ctx.bCapturedHH) return -1;
     }
     ctx.scratchCapT = cap;
+    gl_residency_update_scratch(ctx);
     return 0;
 }
 
@@ -1432,31 +2325,34 @@ static int gl_alloc_draft_scratch(GlimmerCtx *ctx)
     uint32_t max_rows = 512u;
     if (B > max_rows) max_rows = B;
 
-    ctx.bDraftToks    = [ctx.dev newBufferWithLength:(size_t)B * sizeof(int32_t) options:opts];
-    ctx.bDraftX       = [ctx.dev newBufferWithLength:(size_t)max_rows * H * sizeof(float) options:opts];
-    ctx.bDraftNorm    = [ctx.dev newBufferWithLength:(size_t)B * H * sizeof(float) options:opts];
-    ctx.bDraftDyn     = [ctx.dev newBufferWithLength:(size_t)B * DynW * sizeof(float) options:opts];
-    ctx.bDraftConv    = [ctx.dev newBufferWithLength:(size_t)B * H * sizeof(float) options:opts];
-    ctx.bDraftQ       = [ctx.dev newBufferWithLength:(size_t)B * Qw * sizeof(float) options:opts];
-    ctx.bDraftK       = [ctx.dev newBufferWithLength:(size_t)max_rows * KVw * sizeof(float) options:opts];
-    ctx.bDraftV       = [ctx.dev newBufferWithLength:(size_t)max_rows * KVw * sizeof(float) options:opts];
-    ctx.bDraftAttn    = [ctx.dev newBufferWithLength:(size_t)B * Qw * sizeof(float) options:opts];
-    ctx.bDraftProj    = [ctx.dev newBufferWithLength:(size_t)B * H * sizeof(float) options:opts];
-    ctx.bDraftFfGate  = [ctx.dev newBufferWithLength:(size_t)B * FF * sizeof(float) options:opts];
-    ctx.bDraftFfUp    = [ctx.dev newBufferWithLength:(size_t)B * FF * sizeof(float) options:opts];
-    ctx.bDraftLogits  = [ctx.dev newBufferWithLength:(size_t)B * V * sizeof(float) options:opts];
-    ctx.bDraftSelH    = [ctx.dev newBufferWithLength:(size_t)B * R * sizeof(float) options:opts];
-    ctx.bDraftCandIds = [ctx.dev newBufferWithLength:(size_t)B * 16u * sizeof(int32_t) options:opts];
+    ctx.bDraftToks     = [ctx.dev newBufferWithLength:(size_t)B * sizeof(int32_t) options:opts];
+    ctx.bDraftX        = [ctx.dev newBufferWithLength:(size_t)max_rows * H * sizeof(float) options:opts];
+    ctx.bDraftNormH    = [ctx.dev newBufferWithLength:(size_t)max_rows * H * sizeof(uint16_t) options:opts];
+    ctx.bDraftDyn      = [ctx.dev newBufferWithLength:(size_t)B * DynW * sizeof(float) options:opts];
+    ctx.bDraftConvH    = [ctx.dev newBufferWithLength:(size_t)B * H * sizeof(uint16_t) options:opts];
+    ctx.bDraftQ        = [ctx.dev newBufferWithLength:(size_t)B * Qw * sizeof(float) options:opts];
+    ctx.bDraftK        = [ctx.dev newBufferWithLength:(size_t)max_rows * KVw * sizeof(float) options:opts];
+    ctx.bDraftV        = [ctx.dev newBufferWithLength:(size_t)max_rows * KVw * sizeof(float) options:opts];
+    ctx.bDraftAttnH    = [ctx.dev newBufferWithLength:(size_t)B * Qw * sizeof(uint16_t) options:opts];
+    ctx.bDraftProj     = [ctx.dev newBufferWithLength:(size_t)B * H * sizeof(float) options:opts];
+    ctx.bDraftFfGate   = [ctx.dev newBufferWithLength:(size_t)B * FF * sizeof(float) options:opts];
+    ctx.bDraftFfUp     = [ctx.dev newBufferWithLength:(size_t)B * FF * sizeof(float) options:opts];
+    ctx.bDraftFfGateH  = [ctx.dev newBufferWithLength:(size_t)B * FF * sizeof(uint16_t) options:opts];
+    ctx.bDraftLogits   = [ctx.dev newBufferWithLength:(size_t)B * V * sizeof(float) options:opts];
+    ctx.bDraftSelH     = [ctx.dev newBufferWithLength:(size_t)B * R * sizeof(float) options:opts];
+    ctx.bDraftCandIds  = [ctx.dev newBufferWithLength:(size_t)B * 16u * sizeof(int32_t) options:opts];
     ctx.bDraftCandVals = [ctx.dev newBufferWithLength:(size_t)B * 16u * sizeof(float) options:opts];
-    ctx.bDraftOutIds  = [ctx.dev newBufferWithLength:(size_t)B * sizeof(int32_t) options:opts];
+    ctx.bDraftTopkPartI = [ctx.dev newBufferWithLength:(size_t)B * 32u * 16u * sizeof(int32_t) options:opts];
+    ctx.bDraftTopkPartV = [ctx.dev newBufferWithLength:(size_t)B * 32u * 16u * sizeof(float) options:opts];
+    ctx.bDraftOutIds   = [ctx.dev newBufferWithLength:(size_t)B * sizeof(int32_t) options:opts];
 
     size_t dkv_bytes = (size_t)ctx->maxCtx * ctx->ddesc.n_layers * 2u * KVw * sizeof(uint16_t);
     ctx.draftKv = [ctx.dev newBufferWithLength:dkv_bytes options:opts];
-    if (!ctx.bDraftToks || !ctx.bDraftX || !ctx.bDraftNorm || !ctx.bDraftDyn ||
-        !ctx.bDraftConv || !ctx.bDraftQ || !ctx.bDraftK || !ctx.bDraftV ||
-        !ctx.bDraftAttn || !ctx.bDraftProj || !ctx.bDraftFfGate || !ctx.bDraftFfUp ||
+    if (!ctx.bDraftToks || !ctx.bDraftX || !ctx.bDraftNormH || !ctx.bDraftDyn ||
+        !ctx.bDraftConvH || !ctx.bDraftQ || !ctx.bDraftK || !ctx.bDraftV ||
+        !ctx.bDraftAttnH || !ctx.bDraftProj || !ctx.bDraftFfGate || !ctx.bDraftFfUp || !ctx.bDraftFfGateH ||
         !ctx.bDraftLogits || !ctx.bDraftSelH || !ctx.bDraftCandIds ||
-        !ctx.bDraftCandVals || !ctx.bDraftOutIds || !ctx.draftKv) {
+        !ctx.bDraftCandVals || !ctx.bDraftTopkPartI || !ctx.bDraftTopkPartV || !ctx.bDraftOutIds || !ctx.draftKv) {
         return -1;
     }
     return 0;
@@ -1477,132 +2373,285 @@ static int gl_forward_tokens(GlimmerCtx *ctx, const int32_t *tokens, uint32_t T,
     @autoreleasepool {
         memcpy(ctx.bToks.contents, tokens, (size_t)T * sizeof(int32_t));
         uint32_t H = ctx->desc.hidden_size;
-        uint32_t Qw = ctx->desc.n_heads * ctx->desc.head_dim;
-        uint32_t KVw = ctx->desc.n_kv_heads * ctx->desc.head_dim;
         uint32_t FF = ctx->desc.intermediate_size;
+        uint32_t p_stride = (2u + ctx->desc.head_dim + 3u) & ~3u;
+        uint32_t gqa = ctx->desc.n_heads / ctx->desc.n_kv_heads;
+
+        static int s_prof2_ane = 0, s_prof2_dec = 0;
+        int do_prof_ane = 0, do_prof_dec = 0;
+        double t_cbA = 0, t_cbB = 0, t_ane_w = 0, t_cbB_w = 0;
+        double t_qkv = 0, t_qkn = 0, t_att = 0, t_op = 0, t_n1 = 0, t_sw = 0, t_dn = 0, t_n2 = 0, t_head = 0;
+
+        int use_ane = 0;
+        if (ctx.ane && [ctx.ane supportsT:T] && ctx->desc.n_layers > 0u) {
+            use_ane = 1;
+            for (uint32_t li = 0; li < ctx->desc.n_layers; li++) {
+                GlimmerLayer *ly = ctx.layers[li];
+                if (ly.mlpGate.kind != GL_LIN_AFFINE4 || ly.mlpGate.groupSize != 64u || ly.mlpGate.dtype != 0u ||
+                    ly.mlpUp.kind   != GL_LIN_AFFINE4 || ly.mlpUp.groupSize   != 64u || ly.mlpUp.dtype   != 0u ||
+                    ly.mlpDown.kind != GL_LIN_AFFINE4 || ly.mlpDown.groupSize != 64u || ly.mlpDown.dtype != 0u) {
+                    use_ane = 0;
+                    break;
+                }
+            }
+        }
+        if (ctx->profile >= 2) {
+            if (use_ane && !s_prof2_ane) { do_prof_ane = 1; s_prof2_ane = 1; }
+            if (!use_ane && T >= 2u && T <= 8u && need_logits == 2 && !s_prof2_dec) { do_prof_dec = 1; s_prof2_dec = 1; }
+        }
 
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
         gl_enc_embed(ctx, enc, ctx.bX, ctx.bToks, T);
+        gl_enc_barrier(enc);
         /* Unweighted token norm before layer 0 */
         gl_enc_rmsnorm(ctx, enc, ctx.bX, 0, ctx.bX, 0, nil, T, H, 0u, 0u, ctx->desc.rms_norm_eps);
+        gl_enc_barrier(enc);
+        if (ctx->desc.n_layers > 0u) {
+            GlimmerLayer *ly0 = ctx.layers[0];
+            gl_enc_rmsnorm_h(ctx, enc, ctx.bNormH, 0, ctx.bX, 0, ly0.inputNorm, T, H, 2u, ctx->desc.rms_norm_eps);
+            if (use_ane) gl_enc_prep_ane_layer(ctx, enc, ly0, 0u);
+            gl_enc_barrier(enc);
+        }
 
         for (uint32_t li = 0; li < ctx->desc.n_layers; li++) {
             GlimmerLayer *ly = ctx.layers[li];
-            /* Pre-attention centered RMSNorm */
-            gl_enc_rmsnorm(ctx, enc, ctx.bNorm, 0, ctx.bX, 0, ly.inputNorm, T, H, 2u, 0u, ctx->desc.rms_norm_eps);
 
-            gl_enc_lin(ctx, enc, ly.qProj, ctx.bQ, 0, ctx.bNorm, 0, T, 0u);
-            gl_enc_lin(ctx, enc, ly.kProj, ctx.bK, 0, ctx.bNorm, 0, T, 0u);
-            gl_enc_lin(ctx, enc, ly.vProj, ctx.bV, 0, ctx.bNorm, 0, T, 0u);
-            gl_enc_lin(ctx, enc, ly.gateProj, ctx.bGate, 0, ctx.bNorm, 0, T, 0u);
+            gl_enc_lin_h(ctx, enc, ly.qProj, ctx.bQ, 0, ctx.bNormH, 0, T, 0u);
+            gl_enc_lin_h(ctx, enc, ly.gateProj, ctx.bGate, 0, ctx.bNormH, 0, T, 0u);
+            gl_enc_lin_h(ctx, enc, ly.kProj, ctx.bK, 0, ctx.bNormH, 0, T, 0u);
+            gl_enc_lin_h(ctx, enc, ly.vProj, ctx.bV, 0, ctx.bNormH, 0, T, 0u);
+            gl_enc_barrier(enc);
+            if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_qkv += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
 
-            gl_qk_norm_p_t qkp = { T, ctx->desc.n_heads, ctx->desc.n_kv_heads, ctx->desc.head_dim,
-                                   ctx->desc.rms_norm_eps, ctx->desc.qk_scale_factor, 0u, 0u };
-            [enc setComputePipelineState:ctx.pQkNorm];
+            /* Fused QK RMSNorm + Q scale + Half-Split RoPE + BF16 KV store */
+            gl_qknrk_p_t qnp = {
+                T, start_pos, ctx->desc.n_heads, ctx->desc.n_kv_heads,
+                ctx->desc.head_dim, ctx->maxCtx,
+                ctx->desc.rms_norm_eps, ctx->desc.qk_scale_factor, ly.ropeTheta,
+                {0, 0, 0}
+            };
+            [enc setComputePipelineState:(ctx->kvInt8 ? ctx.pQkNormRopeKvI8 : ctx.pQkNormRopeKv)];
             [enc setBuffer:ctx.bQ offset:0 atIndex:0];
             [enc setBuffer:ctx.bK offset:0 atIndex:1];
-            [enc setBuffer:ctx.bQ offset:0 atIndex:2];
-            [enc setBuffer:ctx.bK offset:0 atIndex:3];
-            [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
+            [enc setBuffer:ctx.bV offset:0 atIndex:2];
+            [enc setBuffer:ly.kvCache offset:0 atIndex:3];
+            [enc setBytes:&qnp length:sizeof(qnp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(T * (ctx->desc.n_heads + ctx->desc.n_kv_heads), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            if (ly.ropeTheta > 0.0f) {
-                gl_rope_p_t rpq = { T, ctx->desc.n_heads, ctx->desc.head_dim, start_pos, ly.ropeTheta, {0, 0, 0} };
-                [enc setComputePipelineState:ctx.pRope];
-                [enc setBuffer:ctx.bQ offset:0 atIndex:0];
-                [enc setBytes:&rpq length:sizeof(rpq) atIndex:1];
-                [enc dispatchThreads:MTLSizeMake(ctx->desc.head_dim >> 1, ctx->desc.n_heads, T)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-                gl_rope_p_t rpk = { T, ctx->desc.n_kv_heads, ctx->desc.head_dim, start_pos, ly.ropeTheta, {0, 0, 0} };
-                [enc setComputePipelineState:ctx.pRope];
-                [enc setBuffer:ctx.bK offset:0 atIndex:0];
-                [enc setBytes:&rpk length:sizeof(rpk) atIndex:1];
-                [enc dispatchThreads:MTLSizeMake(ctx->desc.head_dim >> 1, ctx->desc.n_kv_heads, T)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-
-            gl_kv_store_p_t ksp = { T, ctx->desc.n_kv_heads, ctx->desc.head_dim, start_pos, ctx->maxCtx, li, ctx->desc.n_layers, 0 };
-            [enc setComputePipelineState:ctx.pKvStore];
-            [enc setBuffer:ly.kvCache offset:0 atIndex:0];
-            [enc setBuffer:ctx.bK offset:0 atIndex:1];
-            [enc setBuffer:ctx.bV offset:0 atIndex:2];
-            [enc setBytes:&ksp length:sizeof(ksp) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(KVw, T, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            gl_enc_barrier(enc);
+            if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_qkn += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
 
             uint32_t sw = ly.isSliding ? ctx->desc.sliding_window : 0u;
-            gl_attn_p_t ap = { T, start_pos, ctx->desc.n_heads, ctx->desc.n_kv_heads, ctx->desc.head_dim, sw, 1u, 1u };
-            [enc setComputePipelineState:ctx.pAttnGate];
-            [enc setBuffer:ctx.bAttn offset:0 atIndex:0];
-            [enc setBuffer:ctx.bQ offset:0 atIndex:1];
-            [enc setBuffer:ly.kvCache offset:0 atIndex:2];
-            [enc setBuffer:ctx.bGate offset:0 atIndex:3];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(ctx->desc.n_heads, T, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            uint32_t max_kv_len = start_pos + T;
+            if (sw > 0u && max_kv_len > sw) max_kv_len = sw;
+            if (T > 16u && ctx->desc.head_dim == 128u && gqa <= 16u) {
+                gl_attn_p_t ap = { T, start_pos, ctx->desc.n_heads, ctx->desc.n_kv_heads, ctx->desc.head_dim, sw, ctx->kvInt8 ? 2u : 1u, 1u };
+                [enc setComputePipelineState:(ctx->kvInt8 ? ctx.pFaGqa16D128HI8 : ctx.pFaGqa16D128H)];
+                [enc setBuffer:ctx.bAttnH offset:0 atIndex:0];
+                [enc setBuffer:ctx.bQ offset:0 atIndex:1];
+                [enc setBuffer:ly.kvCache offset:0 atIndex:2];
+                [enc setBuffer:ctx.bGate offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(ctx->desc.n_kv_heads, (T + 1u) >> 1, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (T <= 16u && max_kv_len > 256u && ctx.bAttnPart) {
+                uint32_t n_splits = (max_kv_len >= 1024u) ? 16u : 8u;
+                gl_attn_sk_p_t skp = { T, start_pos, ctx->desc.n_heads, ctx->desc.n_kv_heads,
+                                       ctx->desc.head_dim, sw, n_splits, p_stride };
+                if ((ctx->kvInt8 || T >= 2u) && ctx->desc.head_dim == 128u && gqa <= 16u) {
+                    [enc setComputePipelineState:(ctx->kvInt8 ? ctx.pFaGqa16D128SkI8 : ctx.pFaGqa16D128Sk)];
+                    [enc setBuffer:ctx.bAttnPart offset:0 atIndex:0];
+                    [enc setBuffer:ctx.bQ offset:0 atIndex:1];
+                    [enc setBuffer:ly.kvCache offset:0 atIndex:2];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(ctx->desc.n_kv_heads, (T + 1u) >> 1, n_splits)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:ctx.pAttnSplitK];
+                    [enc setBuffer:ctx.bAttnPart offset:0 atIndex:0];
+                    [enc setBuffer:ctx.bQ offset:0 atIndex:1];
+                    [enc setBuffer:ly.kvCache offset:0 atIndex:2];
+                    [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(ctx->desc.n_heads, T, n_splits)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                gl_enc_barrier(enc);
 
-            (void)Qw;
-            gl_enc_lin(ctx, enc, ly.oProj, ctx.bSub, 0, ctx.bAttn, 0, T, 0u);
-            /* Post-attention centered RMSNorm + residual add */
-            gl_enc_rmsnorm(ctx, enc, ctx.bX, 0, ctx.bSub, 0, ly.postAttnNorm, T, H, 2u, 1u, ctx->desc.post_norm_eps);
-
-            /* Pre-FFN centered RMSNorm */
-            gl_enc_rmsnorm(ctx, enc, ctx.bNorm, 0, ctx.bX, 0, ly.preFfnNorm, T, H, 2u, 0u, ctx->desc.rms_norm_eps);
-            gl_enc_lin(ctx, enc, ly.mlpGate, ctx.bFfGate, 0, ctx.bNorm, 0, T, 0u);
-            gl_enc_lin(ctx, enc, ly.mlpUp, ctx.bFfUp, 0, ctx.bNorm, 0, T, 0u);
-
-            uint32_t n_ff = T * FF;
-            [enc setComputePipelineState:ctx.pSwiGlu];
-            [enc setBuffer:ctx.bFfGate offset:0 atIndex:0];
-            [enc setBuffer:ctx.bFfGate offset:0 atIndex:1];
-            [enc setBuffer:ctx.bFfUp offset:0 atIndex:2];
-            [enc setBytes:&n_ff length:sizeof(n_ff) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(n_ff, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            gl_enc_lin(ctx, enc, ly.mlpDown, ctx.bSub, 0, ctx.bFfGate, 0, T, 0u);
-            /* Post-FFN centered RMSNorm + residual add */
-            gl_enc_rmsnorm(ctx, enc, ctx.bX, 0, ctx.bSub, 0, ly.postFfnNorm, T, H, 2u, 1u, ctx->desc.post_norm_eps);
-
-            if (capture_draft_h && ctx->hasDraft && ly.draftTapSlot >= 0) {
-                gl_cap_p_t cp = { T, H, ctx->ddesc.n_target_layers, (uint32_t)ly.draftTapSlot };
-                [enc setComputePipelineState:ctx.pCaptureH];
-                [enc setBuffer:ctx.bCapturedH offset:0 atIndex:0];
-                [enc setBuffer:ctx.bX offset:0 atIndex:1];
-                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                [enc dispatchThreads:MTLSizeMake(H, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:ctx.pAttnCombineH];
+                [enc setBuffer:ctx.bAttnH offset:0 atIndex:0];
+                [enc setBuffer:ctx.bAttnPart offset:0 atIndex:1];
+                [enc setBuffer:ctx.bGate offset:0 atIndex:2];
+                [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(ctx->desc.n_heads, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                gl_attn_p_t ap = { T, start_pos, ctx->desc.n_heads, ctx->desc.n_kv_heads, ctx->desc.head_dim, sw, ctx->kvInt8 ? 2u : 1u, 1u };
+                [enc setComputePipelineState:ctx.pAttnGateH];
+                [enc setBuffer:ctx.bAttnH offset:0 atIndex:0];
+                [enc setBuffer:ctx.bQ offset:0 atIndex:1];
+                [enc setBuffer:ly.kvCache offset:0 atIndex:2];
+                [enc setBuffer:ctx.bGate offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(ctx->desc.n_heads, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
+            gl_enc_barrier(enc);
+            if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_att += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+
+            gl_enc_lin_h(ctx, enc, ly.oProj, ctx.bSub, 0, ctx.bAttnH, 0, T, 0u);
+            gl_enc_barrier(enc);
+            if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_op += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+
+            /* Fused post-attn centered norm + residual add + pre-FFN centered norm -> bNormH */
+            gl_enc_norm_add_norm_h(ctx, enc, ctx.bX, ctx.bSub, ctx.bNormH,
+                                   ly.postAttnNorm, 2u, ctx->desc.post_norm_eps,
+                                   ly.preFfnNorm, 2u, ctx->desc.rms_norm_eps,
+                                   1u, -1, T, H, nil);
+            if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_n1 += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+
+            id<MTLBuffer> aneYBuf = nil;
+            if (use_ane) {
+                [enc endEncoding];
+                id<MTLBuffer> aneXBuf = [ctx.ane xBufForT:T];
+                aneYBuf = [ctx.ane yBufForT:T];
+                uint32_t modelT = [ctx.ane modelTForT:T];
+                NSUInteger copyBytes = (NSUInteger)T * H * sizeof(uint16_t);
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:ctx.bNormH sourceOffset:0 toBuffer:aneXBuf destinationOffset:0 size:copyBytes];
+                if (T < modelT) {
+                    NSUInteger tailBytes = (NSUInteger)(modelT - T) * H * sizeof(uint16_t);
+                    [blit fillBuffer:aneXBuf range:NSMakeRange(copyBytes, tailBytes) value:0];
+                }
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+                {
+                    double dt = cb.GPUEndTime - cb.GPUStartTime;
+                    if (dt > 0.0) { if (gpu_sec) *gpu_sec += dt; t_cbA += dt; }
+                }
+
+                double t_st = gl_now_sec();
+                int ane_ok = 1;
+                dispatch_group_t grp = dispatch_group_create();
+                [ctx.ane evalAsyncForT:T slot:(li & 1u) group:grp ok:&ane_ok];
+
+                id<MTLCommandBuffer> cbB = [ctx.queue commandBuffer];
+                id<MTLComputeCommandEncoder> encB = [cbB computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                uint32_t ff_gpu = ctx.ane->FF_gpu;
+                gl_enc_lin_h_ex(ctx, encB, ly.mlpGate, ctx.bFfGate, 0, ctx.bNormH, 0, T, 0u, ff_gpu, 0u);
+                gl_enc_lin_h_ex(ctx, encB, ly.mlpUp,   ctx.bFfUp,   0, ctx.bNormH, 0, T, 0u, ff_gpu, 0u);
+                gl_enc_barrier(encB);
+                uint32_t n_ff_gpu = T * ff_gpu;
+                [encB setComputePipelineState:ctx.pSwiGluH];
+                [encB setBuffer:ctx.bFfGateH offset:0 atIndex:0];
+                [encB setBuffer:ctx.bFfGate offset:0 atIndex:1];
+                [encB setBuffer:ctx.bFfUp offset:0 atIndex:2];
+                [encB setBytes:&n_ff_gpu length:sizeof(n_ff_gpu) atIndex:3];
+                [encB dispatchThreads:MTLSizeMake(n_ff_gpu, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                gl_enc_barrier(encB);
+                gl_enc_lin_h_ex(ctx, encB, ly.mlpDown, ctx.bSub, 0, ctx.bFfGateH, 0, T, 0u, 0u, ff_gpu);
+                if (li + 1u < ctx->desc.n_layers) {
+                    gl_enc_prep_ane_layer(ctx, encB, ctx.layers[li + 1u], (li + 1u) & 1u);
+                }
+                [encB endEncoding];
+                [cbB commit];
+                [cbB waitUntilCompleted];
+                double t_mid = gl_now_sec();
+                dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+                double t_end = gl_now_sec();
+                t_cbB_w += (t_mid - t_st);
+                t_ane_w += (t_end - t_st);
+                if (cbB.status != MTLCommandBufferStatusCompleted || !ane_ok) {
+                    if (!ane_ok) fprintf(stderr, "glimmer_ane: eval failed at layer %u T=%u\n", li, T);
+                    return -1;
+                }
+                {
+                    double dt = cbB.GPUEndTime - cbB.GPUStartTime;
+                    if (dt > 0.0) { if (gpu_sec) *gpu_sec += dt; t_cbB += dt; }
+                }
+
+                cb = [ctx.queue commandBuffer];
+                enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            } else {
+                gl_enc_barrier(enc);
+                /* Fused MLP gate + up + SwiGLU to half -> MLP down */
+                (void)FF;
+                gl_enc_swiglu_fused_h(ctx, enc, ly.mlpGate, ly.mlpUp,
+                                      ctx.bFfGateH, ctx.bFfGate, ctx.bFfUp, ctx.bNormH, T);
+                gl_enc_barrier(enc);
+                if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_sw += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+
+                gl_enc_lin_h(ctx, enc, ly.mlpDown, ctx.bSub, 0, ctx.bFfGateH, 0, T, 0u);
+                gl_enc_barrier(enc);
+                if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_dn += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+            }
+
+            int32_t cap_slot = (capture_draft_h && ctx->hasDraft && ly.draftTapSlot >= 0) ? ly.draftTapSlot : -1;
+            if (li + 1u < ctx->desc.n_layers) {
+                GlimmerLayer *nextLy = ctx.layers[li + 1u];
+                gl_enc_norm_add_norm_h(ctx, enc, ctx.bX, ctx.bSub, ctx.bNormH,
+                                       ly.postFfnNorm, 2u, ctx->desc.post_norm_eps,
+                                       nextLy.inputNorm, 2u, ctx->desc.rms_norm_eps,
+                                       1u, cap_slot, T, H, aneYBuf);
+            } else if (need_logits == 2) {
+                gl_enc_norm_add_norm_h(ctx, enc, ctx.bX, ctx.bSub, ctx.bNormH,
+                                       ly.postFfnNorm, 2u, ctx->desc.post_norm_eps,
+                                       ctx.finalNorm, 1u, ctx->desc.rms_norm_eps,
+                                       1u, cap_slot, T, H, aneYBuf);
+            } else {
+                gl_enc_norm_add_norm_h(ctx, enc, ctx.bX, ctx.bSub, nil,
+                                       ly.postFfnNorm, 2u, ctx->desc.post_norm_eps,
+                                       nil, 0u, ctx->desc.rms_norm_eps,
+                                       0u, cap_slot, T, H, aneYBuf);
+            }
+            gl_enc_barrier(enc);
+            if (do_prof_dec) { [enc endEncoding]; [cb commit]; [cb waitUntilCompleted]; t_n2 += (cb.GPUEndTime - cb.GPUStartTime); cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
         }
 
         if (need_logits > 0) {
             uint32_t l_rows = (need_logits == 2) ? T : 1u;
-            uint64_t x_off = (need_logits == 2) ? 0ULL : (uint64_t)(T - 1u) * H * sizeof(float);
-            gl_enc_rmsnorm(ctx, enc, ctx.bNorm, 0, ctx.bX, x_off, ctx.finalNorm, l_rows, H, 1u, 0u, ctx->desc.rms_norm_eps);
-            gl_enc_lin(ctx, enc, ctx.lmHead, ctx.bLogits, 0, ctx.bNorm, 0, l_rows, 0u);
+            if (need_logits == 1) {
+                uint64_t x_off = (uint64_t)(T - 1u) * H * sizeof(float);
+                gl_enc_rmsnorm_h(ctx, enc, ctx.bNormH, 0, ctx.bX, x_off, ctx.finalNorm, 1u, H, 1u, ctx->desc.rms_norm_eps);
+                gl_enc_barrier(enc);
+            }
+            gl_enc_lin_h(ctx, enc, ctx.lmHead, ctx.bLogits, 0, ctx.bNormH, 0, l_rows, 0u);
+            gl_enc_barrier(enc);
 
             gl_softcap_p_t scp = { l_rows * ctx->desc.vocab_size, (float)ctx->desc.output_multiplier, ctx->desc.logit_softcap, 0u };
             [enc setComputePipelineState:ctx.pSoftcap];
             [enc setBuffer:ctx.bLogits offset:0 atIndex:0];
             [enc setBytes:&scp length:sizeof(scp) atIndex:1];
             [enc dispatchThreads:MTLSizeMake(scp.n, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            gl_enc_barrier(enc);
 
-            gl_topk_p_t akp = { l_rows, ctx->desc.vocab_size, {0, 0} };
-            [enc setComputePipelineState:ctx.pArgmax];
-            [enc setBuffer:ctx.bArgmax offset:0 atIndex:0];
-            [enc setBuffer:ctx.bLogits offset:0 atIndex:1];
-            [enc setBytes:&akp length:sizeof(akp) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(l_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            gl_enc_argmax(ctx, enc, ctx.bArgmax, ctx.bLogits, l_rows, ctx->desc.vocab_size);
         }
 
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
-        if (gpu_sec) {
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gl_forward_tokens: cb failed T=%u pos=%u err=%s\n", T, start_pos, cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+            return -1;
+        }
+        {
             double dt = cb.GPUEndTime - cb.GPUStartTime;
-            if (dt > 0.0) *gpu_sec += dt;
+            if (dt > 0.0) { if (gpu_sec) *gpu_sec += dt; t_head = dt; }
+        }
+        if (do_prof_ane) {
+            fprintf(stderr, "[prof2-ane T=%u FF_gpu=%u FF_ane=%u] cbA=%.1fms (%.2f/L) cbB_gpu=%.1fms (%.2f/L) cbB_wall=%.1fms (%.2f/L) ane_wall=%.1fms (%.2f/L) head=%.1fms\n",
+                    T, ctx.ane->FF_gpu, ctx.ane->FF_ane, t_cbA*1e3, t_cbA*1e3/ctx->desc.n_layers,
+                    t_cbB*1e3, t_cbB*1e3/ctx->desc.n_layers, t_cbB_w*1e3, t_cbB_w*1e3/ctx->desc.n_layers,
+                    t_ane_w*1e3, t_ane_w*1e3/ctx->desc.n_layers, t_head*1e3);
+        }
+        if (do_prof_dec) {
+            double tot = t_qkv + t_qkn + t_att + t_op + t_n1 + t_sw + t_dn + t_n2 + t_head;
+            fprintf(stderr, "[prof2-dec T=%u pos=%u] total=%.1fms | qkv=%.1f qkn=%.1f att=%.1f o=%.1f n1=%.1f sw=%.1f dn=%.1f n2=%.1f head=%.1f\n",
+                    T, start_pos, tot*1e3, t_qkv*1e3, t_qkn*1e3, t_att*1e3, t_op*1e3, t_n1*1e3, t_sw*1e3, t_dn*1e3, t_n2*1e3, t_head*1e3);
         }
         return 0;
     }
@@ -1615,8 +2664,8 @@ static int gl_run_head_on_bx(GlimmerCtx *ctx, double *gpu_sec)
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        gl_enc_rmsnorm(ctx, enc, ctx.bNorm, 0, ctx.bX, 0, ctx.finalNorm, 1u, H, 1u, 0u, ctx->desc.rms_norm_eps);
-        gl_enc_lin(ctx, enc, ctx.lmHead, ctx.bLogits, 0, ctx.bNorm, 0, 1u, 0u);
+        gl_enc_rmsnorm_h(ctx, enc, ctx.bNormH, 0, ctx.bX, 0, ctx.finalNorm, 1u, H, 1u, ctx->desc.rms_norm_eps);
+        gl_enc_lin_h(ctx, enc, ctx.lmHead, ctx.bLogits, 0, ctx.bNormH, 0, 1u, 0u);
 
         gl_softcap_p_t scp = { ctx->desc.vocab_size, (float)ctx->desc.output_multiplier, ctx->desc.logit_softcap, 0u };
         [enc setComputePipelineState:ctx.pSoftcap];
@@ -1643,59 +2692,298 @@ static int gl_run_head_on_bx(GlimmerCtx *ctx, double *gpu_sec)
     }
 }
 
+static void gl_enc_draft_commit(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                                uint32_t T_commit, uint32_t start_pos)
+{
+    uint32_t H = ctx->ddesc.hidden_size;
+    uint32_t KVw = ctx->ddesc.n_kv_heads * ctx->ddesc.head_dim;
+
+    /* fc(captured_h) -> hidden_norm (half) */
+    gl_enc_lin_h(ctx, enc, ctx.draftFc, ctx.bDraftX, 0, ctx.bCapturedHH, 0, T_commit, 0u);
+    gl_enc_barrier(enc);
+    gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, 0, ctx.draftHiddenNorm,
+                     T_commit, H, 1u, ctx->ddesc.rms_norm_eps);
+    gl_enc_barrier(enc);
+
+    for (uint32_t dl = 0; dl < ctx->ddesc.n_layers; dl++) {
+        GlimmerDraftLayer *dly = ctx.draftLayers[dl];
+        gl_enc_lin_h(ctx, enc, dly.kProj, ctx.bDraftK, 0, ctx.bDraftNormH, 0, T_commit, 0u);
+        gl_enc_lin_h(ctx, enc, dly.vProj, ctx.bDraftV, 0, ctx.bDraftNormH, 0, T_commit, 0u);
+        gl_enc_barrier(enc);
+
+        gl_qk_norm_p_t qkp = { T_commit, 0u, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
+                               ctx->ddesc.rms_norm_eps, 1.0f, 1u, 0u };
+        [enc setComputePipelineState:ctx.pQkNorm];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
+        [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:2];
+        [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:3];
+        [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(T_commit * ctx->ddesc.n_kv_heads, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gl_enc_barrier(enc);
+
+        gl_rope_p_t rpk = { T_commit, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim, start_pos, ctx->ddesc.rope_theta, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pRope];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:0];
+        [enc setBytes:&rpk length:sizeof(rpk) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_kv_heads, T_commit)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        gl_enc_barrier(enc);
+
+        gl_kv_store_p_t ksp = { T_commit, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
+                                start_pos, ctx->maxCtx, dl, ctx->ddesc.n_layers, 0 };
+        [enc setComputePipelineState:ctx.pDraftKvStore];
+        [enc setBuffer:ctx.draftKv offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
+        [enc setBuffer:ctx.bDraftV offset:0 atIndex:2];
+        [enc setBytes:&ksp length:sizeof(ksp) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(KVw, T_commit, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        gl_enc_barrier(enc);
+    }
+}
+
+static void gl_enc_draft_attn(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                              uint32_t dl, uint32_t rows, uint32_t ctx_len)
+{
+    uint32_t d_gqa = ctx->ddesc.n_kv_heads ? (ctx->ddesc.n_heads / ctx->ddesc.n_kv_heads) : 0u;
+    if (ctx_len >= 64u && ctx->ddesc.head_dim == 128u && d_gqa >= 1u && d_gqa <= 16u &&
+        ctx.bAttnPart && rows <= 16u) {
+        uint32_t eff_len = (ctx->ddesc.sliding_window > 0u && ctx_len > ctx->ddesc.sliding_window)
+                               ? ctx->ddesc.sliding_window : ctx_len;
+        uint32_t n_splits = (eff_len >= 1024u) ? 16u : 8u;
+        uint32_t p_stride = (2u + ctx->ddesc.head_dim + 3u) & ~3u;
+        gl_dattn_p_t dap = { rows, ctx_len, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
+                             ctx->ddesc.sliding_window, (uint32_t)ctx->ddesc.is_causal, dl, ctx->ddesc.n_layers,
+                             { n_splits, p_stride, 0u } };
+        [enc setComputePipelineState:ctx.pDraftFaSk];
+        [enc setBuffer:ctx.bAttnPart offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftQ offset:0 atIndex:1];
+        [enc setBuffer:ctx.draftKv offset:0 atIndex:2];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:3];
+        [enc setBuffer:ctx.bDraftV offset:0 atIndex:4];
+        [enc setBytes:&dap length:sizeof(dap) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(ctx->ddesc.n_kv_heads, (rows + 1u) >> 1, n_splits)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gl_enc_barrier(enc);
+
+        gl_attn_sk_p_t skp = { rows, ctx_len, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
+                               ctx->ddesc.sliding_window, n_splits, p_stride };
+        [enc setComputePipelineState:ctx.pDraftAttnCombineH];
+        [enc setBuffer:ctx.bDraftAttnH offset:0 atIndex:0];
+        [enc setBuffer:ctx.bAttnPart offset:0 atIndex:1];
+        [enc setBytes:&skp length:sizeof(skp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(ctx->ddesc.n_heads, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+    gl_dattn_p_t dap = { rows, ctx_len, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
+                         ctx->ddesc.sliding_window, (uint32_t)ctx->ddesc.is_causal, dl, ctx->ddesc.n_layers, {0, 0, 0} };
+    [enc setComputePipelineState:ctx.pDraftAttnH];
+    [enc setBuffer:ctx.bDraftAttnH offset:0 atIndex:0];
+    [enc setBuffer:ctx.bDraftQ offset:0 atIndex:1];
+    [enc setBuffer:ctx.draftKv offset:0 atIndex:2];
+    [enc setBuffer:ctx.bDraftK offset:0 atIndex:3];
+    [enc setBuffer:ctx.bDraftV offset:0 atIndex:4];
+    [enc setBytes:&dap length:sizeof(dap) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(ctx->ddesc.n_heads, rows, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gl_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
+                                 int32_t anchor_tok, uint32_t ctx_len, int n_draft)
+{
+    uint32_t rows = (uint32_t)(1 + n_draft);
+    uint32_t H = ctx->ddesc.hidden_size;
+    uint32_t FF = ctx->ddesc.intermediate_size;
+    uint32_t cgs = ctx->ddesc.conv_group_size ? ctx->ddesc.conv_group_size : 16u;
+
+    int32_t *dt = (int32_t *)ctx.bDraftToks.contents;
+    dt[0] = anchor_tok;
+    for (int i = 1; i <= n_draft; i++) dt[i] = ctx->ddesc.mask_token_id;
+
+    /* Draft reads target embed_tokens as stored (no tokenNorm) */
+    gl_enc_embed(ctx, enc, ctx.bDraftX, ctx.bDraftToks, rows);
+    gl_enc_barrier(enc);
+
+    for (uint32_t dl = 0; dl < ctx->ddesc.n_layers; dl++) {
+        GlimmerDraftLayer *dly = ctx.draftLayers[dl];
+
+        /* Attention block with dynamic conv */
+        gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, 0, dly.inputNorm,
+                         rows, H, 1u, ctx->ddesc.rms_norm_eps);
+        gl_enc_barrier(enc);
+        gl_enc_lin_h(ctx, enc, dly.attnConvKp, ctx.bDraftDyn, 0, ctx.bDraftNormH, 0, rows, 0u);
+        gl_enc_barrier(enc);
+
+        gl_dconv_p_t cp0 = { rows, H, cgs, 0u, dly.attnConvBase.dtype, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pDraftConvPrepH];
+        [enc setBuffer:ctx.bDraftConvH offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftNormH offset:0 atIndex:1];
+        [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
+        [enc setBuffer:dly.attnConvBase.buf offset:(NSUInteger)dly.attnConvBase.off atIndex:3];
+        [enc setBytes:&cp0 length:sizeof(cp0) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gl_enc_barrier(enc);
+
+        gl_enc_lin_h(ctx, enc, dly.qProj, ctx.bDraftQ, 0, ctx.bDraftConvH, 0, rows, 0u);
+        gl_enc_lin_h(ctx, enc, dly.kProj, ctx.bDraftK, 0, ctx.bDraftConvH, 0, rows, 0u);
+        gl_enc_lin_h(ctx, enc, dly.vProj, ctx.bDraftV, 0, ctx.bDraftConvH, 0, rows, 0u);
+        gl_enc_barrier(enc);
+
+        gl_qk_norm_p_t qkp = { rows, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
+                               ctx->ddesc.rms_norm_eps, 1.0f, 1u, 0u };
+        [enc setComputePipelineState:ctx.pQkNorm];
+        [enc setBuffer:ctx.bDraftQ offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
+        [enc setBuffer:dly.qNorm.buf offset:(NSUInteger)dly.qNorm.off atIndex:2];
+        [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:3];
+        [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(rows * (ctx->ddesc.n_heads + ctx->ddesc.n_kv_heads), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gl_enc_barrier(enc);
+
+        gl_rope_p_t rpq = { rows, ctx->ddesc.n_heads, ctx->ddesc.head_dim, ctx_len, ctx->ddesc.rope_theta, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pRope];
+        [enc setBuffer:ctx.bDraftQ offset:0 atIndex:0];
+        [enc setBytes:&rpq length:sizeof(rpq) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_heads, rows)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        gl_rope_p_t rpk = { rows, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim, ctx_len, ctx->ddesc.rope_theta, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pRope];
+        [enc setBuffer:ctx.bDraftK offset:0 atIndex:0];
+        [enc setBytes:&rpk length:sizeof(rpk) atIndex:1];
+        [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_kv_heads, rows)
+            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        gl_enc_barrier(enc);
+
+        gl_enc_draft_attn(ctx, enc, dl, rows, ctx_len);
+        gl_enc_barrier(enc);
+
+        gl_enc_lin_h(ctx, enc, dly.oProj, ctx.bDraftProj, 0, ctx.bDraftAttnH, 0, rows, 0u);
+        gl_enc_barrier(enc);
+
+        gl_dconv_p_t cp1 = { rows, H, cgs, 1u, dly.attnConvBase.dtype, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pDraftConv];
+        [enc setBuffer:ctx.bDraftX offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftProj offset:0 atIndex:1];
+        [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
+        [enc setBuffer:dly.attnConvBase.buf offset:(NSUInteger)dly.attnConvBase.off atIndex:3];
+        [enc setBuffer:ctx.bDraftX offset:0 atIndex:4];
+        [enc setBytes:&cp1 length:sizeof(cp1) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gl_enc_barrier(enc);
+
+        /* MLP block with dynamic conv */
+        gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, 0, dly.postAttnNorm,
+                         rows, H, 1u, ctx->ddesc.rms_norm_eps);
+        gl_enc_barrier(enc);
+        gl_enc_lin_h(ctx, enc, dly.mlpConvKp, ctx.bDraftDyn, 0, ctx.bDraftNormH, 0, rows, 0u);
+        gl_enc_barrier(enc);
+
+        gl_dconv_p_t mp0 = { rows, H, cgs, 0u, dly.mlpConvBase.dtype, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pDraftConvPrepH];
+        [enc setBuffer:ctx.bDraftConvH offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftNormH offset:0 atIndex:1];
+        [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
+        [enc setBuffer:dly.mlpConvBase.buf offset:(NSUInteger)dly.mlpConvBase.off atIndex:3];
+        [enc setBytes:&mp0 length:sizeof(mp0) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gl_enc_barrier(enc);
+
+        (void)FF;
+        gl_enc_swiglu_fused_h(ctx, enc, dly.mlpGate, dly.mlpUp,
+                              ctx.bDraftFfGateH, ctx.bDraftFfGate, ctx.bDraftFfUp, ctx.bDraftConvH, rows);
+        gl_enc_barrier(enc);
+
+        gl_enc_lin_h(ctx, enc, dly.mlpDown, ctx.bDraftProj, 0, ctx.bDraftFfGateH, 0, rows, 0u);
+        gl_enc_barrier(enc);
+
+        gl_dconv_p_t mp1 = { rows, H, cgs, 1u, dly.mlpConvBase.dtype, {0, 0, 0} };
+        [enc setComputePipelineState:ctx.pDraftConv];
+        [enc setBuffer:ctx.bDraftX offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftProj offset:0 atIndex:1];
+        [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
+        [enc setBuffer:dly.mlpConvBase.buf offset:(NSUInteger)dly.mlpConvBase.off atIndex:3];
+        [enc setBuffer:ctx.bDraftX offset:0 atIndex:4];
+        [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+        [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        gl_enc_barrier(enc);
+    }
+
+    /* Final norm + shared target lm_head (NO softcap, NO output_multiplier) on proposal rows 1..n_draft */
+    uint32_t prop_rows = (uint32_t)n_draft;
+    uint64_t prop_off = (uint64_t)H * sizeof(float);
+    gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, prop_off, ctx.draftFinalNorm,
+                     prop_rows, H, 1u, ctx->ddesc.rms_norm_eps);
+    gl_enc_barrier(enc);
+    gl_enc_lin_h(ctx, enc, ctx.lmHead, ctx.bDraftLogits, 0, ctx.bDraftNormH, 0, prop_rows, 0u);
+
+    if (ctx.draftSelProj && ctx.draftPredCb && ctx.draftSuccCb &&
+        ctx.draftPredCb.dtype == 0u && ctx.draftSuccCb.dtype == 0u) {
+        gl_enc_lin_h(ctx, enc, ctx.draftSelProj, ctx.bDraftSelH, 0, ctx.bDraftNormH, 0, prop_rows, 0u);
+        gl_enc_barrier(enc);
+
+        gl_topk_p_t tkp = { prop_rows, ctx->ddesc.vocab_size, {0, 0} };
+        if (ctx->ddesc.vocab_size >= 4096u && ctx.bDraftTopkPartI && ctx.bDraftTopkPartV) {
+            [enc setComputePipelineState:ctx.pDraftTopk16S1];
+            [enc setBuffer:ctx.bDraftTopkPartI offset:0 atIndex:0];
+            [enc setBuffer:ctx.bDraftTopkPartV offset:0 atIndex:1];
+            [enc setBuffer:ctx.bDraftLogits offset:0 atIndex:2];
+            [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(32u, prop_rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            gl_enc_barrier(enc);
+
+            [enc setComputePipelineState:ctx.pDraftTopk16S2];
+            [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:0];
+            [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:1];
+            [enc setBuffer:ctx.bDraftTopkPartI offset:0 atIndex:2];
+            [enc setBuffer:ctx.bDraftTopkPartV offset:0 atIndex:3];
+            [enc setBytes:&tkp length:sizeof(tkp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(prop_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            gl_enc_barrier(enc);
+        } else {
+            [enc setComputePipelineState:ctx.pDraftTopk16];
+            [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:0];
+            [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:1];
+            [enc setBuffer:ctx.bDraftLogits offset:0 atIndex:2];
+            [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(prop_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            gl_enc_barrier(enc);
+        }
+
+        gl_sel_p_t sp = { prop_rows, ctx->ddesc.vocab_size, ctx->ddesc.selector_rank, anchor_tok };
+        [enc setComputePipelineState:ctx.pDraftSelChain];
+        [enc setBuffer:ctx.bDraftOutIds offset:0 atIndex:0];
+        [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:1];
+        [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:2];
+        [enc setBuffer:ctx.bDraftSelH offset:0 atIndex:3];
+        [enc setBuffer:ctx.draftPredCb.buf offset:(NSUInteger)ctx.draftPredCb.off atIndex:4];
+        [enc setBuffer:ctx.draftSuccCb.buf offset:(NSUInteger)ctx.draftSuccCb.off atIndex:5];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        gl_enc_barrier(enc);
+        gl_enc_argmax(ctx, enc, ctx.bDraftOutIds, ctx.bDraftLogits, prop_rows, ctx->ddesc.vocab_size);
+    }
+}
+
 static int gl_draft_commit_ctx(GlimmerCtx *ctx, uint32_t T_commit, uint32_t start_pos, double *gpu_sec)
 {
     if (!ctx->hasDraft || T_commit == 0) return 0;
     if (start_pos + T_commit > ctx->maxCtx) return -1;
     @autoreleasepool {
-        uint32_t H = ctx->ddesc.hidden_size;
-        uint32_t KVw = ctx->ddesc.n_kv_heads * ctx->ddesc.head_dim;
-
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        /* fc(captured_h) -> hidden_norm */
-        gl_enc_lin(ctx, enc, ctx.draftFc, ctx.bDraftX, 0, ctx.bCapturedH, 0, T_commit, 0u);
-        gl_enc_rmsnorm(ctx, enc, ctx.bDraftX, 0, ctx.bDraftX, 0, ctx.draftHiddenNorm,
-                       T_commit, H, 1u, 0u, ctx->ddesc.rms_norm_eps);
-
-        for (uint32_t dl = 0; dl < ctx->ddesc.n_layers; dl++) {
-            GlimmerDraftLayer *dly = ctx.draftLayers[dl];
-            gl_enc_lin(ctx, enc, dly.kProj, ctx.bDraftK, 0, ctx.bDraftX, 0, T_commit, 0u);
-            gl_enc_lin(ctx, enc, dly.vProj, ctx.bDraftV, 0, ctx.bDraftX, 0, T_commit, 0u);
-
-            gl_qk_norm_p_t qkp = { T_commit, 0u, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
-                                   ctx->ddesc.rms_norm_eps, 1.0f, 1u, 0u };
-            [enc setComputePipelineState:ctx.pQkNorm];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
-            [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:2];
-            [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:3];
-            [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(T_commit * ctx->ddesc.n_kv_heads, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            gl_rope_p_t rpk = { T_commit, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim, start_pos, ctx->ddesc.rope_theta, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pRope];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:0];
-            [enc setBytes:&rpk length:sizeof(rpk) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_kv_heads, T_commit)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-            gl_kv_store_p_t ksp = { T_commit, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
-                                    start_pos, ctx->maxCtx, dl, ctx->ddesc.n_layers, 0 };
-            [enc setComputePipelineState:ctx.pDraftKvStore];
-            [enc setBuffer:ctx.draftKv offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftV offset:0 atIndex:2];
-            [enc setBytes:&ksp length:sizeof(ksp) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(KVw, T_commit, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        }
-
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        gl_enc_draft_commit(ctx, enc, T_commit, start_pos);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gl_draft_commit_ctx: cb failed T=%u pos=%u err=%s\n", T_commit, start_pos, cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+            return -1;
+        }
         if (gpu_sec) {
             double dt = cb.GPUEndTime - cb.GPUStartTime;
             if (dt > 0.0) *gpu_sec += dt;
@@ -1708,179 +2996,174 @@ static int gl_draft_propose(GlimmerCtx *ctx, int32_t anchor_tok, uint32_t ctx_le
                             int n_draft, int32_t *out_draft_toks, double *gpu_sec)
 {
     if (!ctx->hasDraft || n_draft <= 0) return -1;
-    uint32_t rows = (uint32_t)(1 + n_draft);
-    uint32_t H = ctx->ddesc.hidden_size;
-    uint32_t FF = ctx->ddesc.intermediate_size;
-    uint32_t cgs = ctx->ddesc.conv_group_size ? ctx->ddesc.conv_group_size : 16u;
-
     @autoreleasepool {
-        int32_t *dt = (int32_t *)ctx.bDraftToks.contents;
-        dt[0] = anchor_tok;
-        for (int i = 1; i <= n_draft; i++) dt[i] = ctx->ddesc.mask_token_id;
+        static int s_prof2_dp = 0;
+        if (ctx->profile >= 2 && !s_prof2_dp) {
+            s_prof2_dp = 1;
+            uint32_t rows = (uint32_t)(1 + n_draft), H = ctx->ddesc.hidden_size;
+            uint32_t cgs = ctx->ddesc.conv_group_size ? ctx->ddesc.conv_group_size : 16u;
+            uint32_t prop_rows = (uint32_t)n_draft;
+            int32_t *dt = (int32_t *)ctx.bDraftToks.contents;
+            dt[0] = anchor_tok;
+            for (int i = 1; i <= n_draft; i++) dt[i] = ctx->ddesc.mask_token_id;
+            double dt_emb = 0, dt_att = 0, dt_mlp = 0, dt_lm = 0, dt_sel = 0;
+            id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            gl_enc_embed(ctx, enc, ctx.bDraftX, ctx.bDraftToks, rows);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            dt_emb = cb.GPUEndTime - cb.GPUStartTime;
+            for (uint32_t dl = 0; dl < ctx->ddesc.n_layers; dl++) {
+                GlimmerDraftLayer *dly = ctx.draftLayers[dl];
+                cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, 0, dly.inputNorm, rows, H, 1u, ctx->ddesc.rms_norm_eps);
+                gl_enc_barrier(enc);
+                gl_enc_lin_h(ctx, enc, dly.attnConvKp, ctx.bDraftDyn, 0, ctx.bDraftNormH, 0, rows, 0u);
+                gl_enc_barrier(enc);
+                gl_dconv_p_t cp0 = { rows, H, cgs, 0u, dly.attnConvBase.dtype, {0, 0, 0} };
+                [enc setComputePipelineState:ctx.pDraftConvPrepH];
+                [enc setBuffer:ctx.bDraftConvH offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftNormH offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2]; [enc setBuffer:dly.attnConvBase.buf offset:(NSUInteger)dly.attnConvBase.off atIndex:3];
+                [enc setBytes:&cp0 length:sizeof(cp0) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                gl_enc_barrier(enc);
+                gl_enc_lin_h(ctx, enc, dly.qProj, ctx.bDraftQ, 0, ctx.bDraftConvH, 0, rows, 0u);
+                gl_enc_lin_h(ctx, enc, dly.kProj, ctx.bDraftK, 0, ctx.bDraftConvH, 0, rows, 0u);
+                gl_enc_lin_h(ctx, enc, dly.vProj, ctx.bDraftV, 0, ctx.bDraftConvH, 0, rows, 0u);
+                gl_enc_barrier(enc);
+                gl_qk_norm_p_t qkp = { rows, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim, ctx->ddesc.rms_norm_eps, 1.0f, 1u, 0u };
+                [enc setComputePipelineState:ctx.pQkNorm];
+                [enc setBuffer:ctx.bDraftQ offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
+                [enc setBuffer:dly.qNorm.buf offset:(NSUInteger)dly.qNorm.off atIndex:2]; [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:3];
+                [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(rows * (ctx->ddesc.n_heads + ctx->ddesc.n_kv_heads), 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                gl_enc_barrier(enc);
+                gl_rope_p_t rpq = { rows, ctx->ddesc.n_heads, ctx->ddesc.head_dim, ctx_len, ctx->ddesc.rope_theta, {0, 0, 0} };
+                [enc setComputePipelineState:ctx.pRope]; [enc setBuffer:ctx.bDraftQ offset:0 atIndex:0]; [enc setBytes:&rpq length:sizeof(rpq) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_heads, rows) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                gl_rope_p_t rpk = { rows, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim, ctx_len, ctx->ddesc.rope_theta, {0, 0, 0} };
+                [enc setComputePipelineState:ctx.pRope]; [enc setBuffer:ctx.bDraftK offset:0 atIndex:0]; [enc setBytes:&rpk length:sizeof(rpk) atIndex:1];
+                [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_kv_heads, rows) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                gl_enc_barrier(enc);
+                gl_enc_draft_attn(ctx, enc, dl, rows, ctx_len);
+                gl_enc_barrier(enc);
+                gl_enc_lin_h(ctx, enc, dly.oProj, ctx.bDraftProj, 0, ctx.bDraftAttnH, 0, rows, 0u);
+                gl_enc_barrier(enc);
+                gl_dconv_p_t cp1 = { rows, H, cgs, 1u, dly.attnConvBase.dtype, {0, 0, 0} };
+                [enc setComputePipelineState:ctx.pDraftConv];
+                [enc setBuffer:ctx.bDraftX offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftProj offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2]; [enc setBuffer:dly.attnConvBase.buf offset:(NSUInteger)dly.attnConvBase.off atIndex:3];
+                [enc setBuffer:ctx.bDraftX offset:0 atIndex:4]; [enc setBytes:&cp1 length:sizeof(cp1) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                dt_att += cb.GPUEndTime - cb.GPUStartTime;
 
+                cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, 0, dly.postAttnNorm, rows, H, 1u, ctx->ddesc.rms_norm_eps);
+                gl_enc_barrier(enc);
+                gl_enc_lin_h(ctx, enc, dly.mlpConvKp, ctx.bDraftDyn, 0, ctx.bDraftNormH, 0, rows, 0u);
+                gl_enc_barrier(enc);
+                gl_dconv_p_t mp0 = { rows, H, cgs, 0u, dly.mlpConvBase.dtype, {0, 0, 0} };
+                [enc setComputePipelineState:ctx.pDraftConvPrepH];
+                [enc setBuffer:ctx.bDraftConvH offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftNormH offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2]; [enc setBuffer:dly.mlpConvBase.buf offset:(NSUInteger)dly.mlpConvBase.off atIndex:3];
+                [enc setBytes:&mp0 length:sizeof(mp0) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                gl_enc_barrier(enc);
+                gl_enc_swiglu_fused_h(ctx, enc, dly.mlpGate, dly.mlpUp, ctx.bDraftFfGateH, ctx.bDraftFfGate, ctx.bDraftFfUp, ctx.bDraftConvH, rows);
+                gl_enc_barrier(enc);
+                gl_enc_lin_h(ctx, enc, dly.mlpDown, ctx.bDraftProj, 0, ctx.bDraftFfGateH, 0, rows, 0u);
+                gl_enc_barrier(enc);
+                gl_dconv_p_t mp1 = { rows, H, cgs, 1u, dly.mlpConvBase.dtype, {0, 0, 0} };
+                [enc setComputePipelineState:ctx.pDraftConv];
+                [enc setBuffer:ctx.bDraftX offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftProj offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2]; [enc setBuffer:dly.mlpConvBase.buf offset:(NSUInteger)dly.mlpConvBase.off atIndex:3];
+                [enc setBuffer:ctx.bDraftX offset:0 atIndex:4]; [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                dt_mlp += cb.GPUEndTime - cb.GPUStartTime;
+            }
+            cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            gl_enc_rmsnorm_h(ctx, enc, ctx.bDraftNormH, 0, ctx.bDraftX, (uint64_t)H * sizeof(float), ctx.draftFinalNorm, prop_rows, H, 1u, ctx->ddesc.rms_norm_eps);
+            gl_enc_barrier(enc);
+            gl_enc_lin_h(ctx, enc, ctx.lmHead, ctx.bDraftLogits, 0, ctx.bDraftNormH, 0, prop_rows, 0u);
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            dt_lm = cb.GPUEndTime - cb.GPUStartTime;
+
+            cb = [ctx.queue commandBuffer]; enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            if (ctx.draftSelProj && ctx.draftPredCb && ctx.draftSuccCb && ctx.draftPredCb.dtype == 0u && ctx.draftSuccCb.dtype == 0u) {
+                gl_enc_lin_h(ctx, enc, ctx.draftSelProj, ctx.bDraftSelH, 0, ctx.bDraftNormH, 0, prop_rows, 0u);
+                gl_enc_barrier(enc);
+                gl_topk_p_t tkp = { prop_rows, ctx->ddesc.vocab_size, {0, 0} };
+                [enc setComputePipelineState:ctx.pDraftTopk16S1];
+                [enc setBuffer:ctx.bDraftTopkPartI offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftTopkPartV offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftLogits offset:0 atIndex:2]; [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(32u, prop_rows, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                gl_enc_barrier(enc);
+                [enc setComputePipelineState:ctx.pDraftTopk16S2];
+                [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftTopkPartI offset:0 atIndex:2]; [enc setBuffer:ctx.bDraftTopkPartV offset:0 atIndex:3];
+                [enc setBytes:&tkp length:sizeof(tkp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(prop_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                gl_enc_barrier(enc);
+                gl_sel_p_t sp = { prop_rows, ctx->ddesc.vocab_size, ctx->ddesc.selector_rank, anchor_tok };
+                [enc setComputePipelineState:ctx.pDraftSelChain];
+                [enc setBuffer:ctx.bDraftOutIds offset:0 atIndex:0]; [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:1];
+                [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:2]; [enc setBuffer:ctx.bDraftSelH offset:0 atIndex:3];
+                [enc setBuffer:ctx.draftPredCb.buf offset:(NSUInteger)ctx.draftPredCb.off atIndex:4];
+                [enc setBuffer:ctx.draftSuccCb.buf offset:(NSUInteger)ctx.draftSuccCb.off atIndex:5];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                gl_enc_argmax(ctx, enc, ctx.bDraftOutIds, ctx.bDraftLogits, prop_rows, ctx->ddesc.vocab_size);
+            }
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            dt_sel = cb.GPUEndTime - cb.GPUStartTime;
+            double dt_tot = dt_emb + dt_att + dt_mlp + dt_lm + dt_sel;
+            fprintf(stderr, "[prof2-draft rows=%u pos=%u] total=%.2fms | emb=%.2f att=%.2f mlp=%.2f lm=%.2f sel=%.2f\n",
+                    rows, ctx_len, dt_tot*1e3, dt_emb*1e3, dt_att*1e3, dt_mlp*1e3, dt_lm*1e3, dt_sel*1e3);
+            if (gpu_sec) *gpu_sec += dt_tot;
+            memcpy(out_draft_toks, ctx.bDraftOutIds.contents, (size_t)n_draft * sizeof(int32_t));
+            return 0;
+        }
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        /* Draft reads target embed_tokens as stored (no tokenNorm) */
-        gl_enc_embed(ctx, enc, ctx.bDraftX, ctx.bDraftToks, rows);
-
-        /* Optional mask_embedding override for rows 1..n_draft */
-        if (ctx.draftMaskEmb) {
-            /* Copy on host after embed or skip if none; 30B assistant uses embed_tokens[201818] */
-        }
-
-        for (uint32_t dl = 0; dl < ctx->ddesc.n_layers; dl++) {
-            GlimmerDraftLayer *dly = ctx.draftLayers[dl];
-
-            /* Attention block with dynamic conv */
-            gl_enc_rmsnorm(ctx, enc, ctx.bDraftNorm, 0, ctx.bDraftX, 0, dly.inputNorm,
-                           rows, H, 1u, 0u, ctx->ddesc.rms_norm_eps);
-            gl_enc_lin(ctx, enc, dly.attnConvKp, ctx.bDraftDyn, 0, ctx.bDraftNorm, 0, rows, 0u);
-
-            gl_dconv_p_t cp0 = { rows, H, cgs, 0u, dly.attnConvBase.dtype, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pDraftConv];
-            [enc setBuffer:ctx.bDraftConv offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftNorm offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
-            [enc setBuffer:dly.attnConvBase.buf offset:(NSUInteger)dly.attnConvBase.off atIndex:3];
-            [enc setBuffer:ctx.bDraftX offset:0 atIndex:4];
-            [enc setBytes:&cp0 length:sizeof(cp0) atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            gl_enc_lin(ctx, enc, dly.qProj, ctx.bDraftQ, 0, ctx.bDraftConv, 0, rows, 0u);
-            gl_enc_lin(ctx, enc, dly.kProj, ctx.bDraftK, 0, ctx.bDraftConv, 0, rows, 0u);
-            gl_enc_lin(ctx, enc, dly.vProj, ctx.bDraftV, 0, ctx.bDraftConv, 0, rows, 0u);
-
-            gl_qk_norm_p_t qkp = { rows, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
-                                   ctx->ddesc.rms_norm_eps, 1.0f, 1u, 0u };
-            [enc setComputePipelineState:ctx.pQkNorm];
-            [enc setBuffer:ctx.bDraftQ offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:1];
-            [enc setBuffer:dly.qNorm.buf offset:(NSUInteger)dly.qNorm.off atIndex:2];
-            [enc setBuffer:dly.kNorm.buf offset:(NSUInteger)dly.kNorm.off atIndex:3];
-            [enc setBytes:&qkp length:sizeof(qkp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(rows * (ctx->ddesc.n_heads + ctx->ddesc.n_kv_heads), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            gl_rope_p_t rpq = { rows, ctx->ddesc.n_heads, ctx->ddesc.head_dim, ctx_len, ctx->ddesc.rope_theta, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pRope];
-            [enc setBuffer:ctx.bDraftQ offset:0 atIndex:0];
-            [enc setBytes:&rpq length:sizeof(rpq) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_heads, rows)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-            gl_rope_p_t rpk = { rows, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim, ctx_len, ctx->ddesc.rope_theta, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pRope];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:0];
-            [enc setBytes:&rpk length:sizeof(rpk) atIndex:1];
-            [enc dispatchThreads:MTLSizeMake(ctx->ddesc.head_dim >> 1, ctx->ddesc.n_kv_heads, rows)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-
-            gl_dattn_p_t dap = { rows, ctx_len, ctx->ddesc.n_heads, ctx->ddesc.n_kv_heads, ctx->ddesc.head_dim,
-                                 ctx->ddesc.sliding_window, (uint32_t)ctx->ddesc.is_causal, dl, ctx->ddesc.n_layers, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pDraftAttn];
-            [enc setBuffer:ctx.bDraftAttn offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftQ offset:0 atIndex:1];
-            [enc setBuffer:ctx.draftKv offset:0 atIndex:2];
-            [enc setBuffer:ctx.bDraftK offset:0 atIndex:3];
-            [enc setBuffer:ctx.bDraftV offset:0 atIndex:4];
-            [enc setBytes:&dap length:sizeof(dap) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(ctx->ddesc.n_heads, rows, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-            gl_enc_lin(ctx, enc, dly.oProj, ctx.bDraftProj, 0, ctx.bDraftAttn, 0, rows, 0u);
-
-            gl_dconv_p_t cp1 = { rows, H, cgs, 1u, dly.attnConvBase.dtype, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pDraftConv];
-            [enc setBuffer:ctx.bDraftX offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftProj offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
-            [enc setBuffer:dly.attnConvBase.buf offset:(NSUInteger)dly.attnConvBase.off atIndex:3];
-            [enc setBuffer:ctx.bDraftX offset:0 atIndex:4];
-            [enc setBytes:&cp1 length:sizeof(cp1) atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            /* MLP block with dynamic conv */
-            gl_enc_rmsnorm(ctx, enc, ctx.bDraftNorm, 0, ctx.bDraftX, 0, dly.postAttnNorm,
-                           rows, H, 1u, 0u, ctx->ddesc.rms_norm_eps);
-            gl_enc_lin(ctx, enc, dly.mlpConvKp, ctx.bDraftDyn, 0, ctx.bDraftNorm, 0, rows, 0u);
-
-            gl_dconv_p_t mp0 = { rows, H, cgs, 0u, dly.mlpConvBase.dtype, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pDraftConv];
-            [enc setBuffer:ctx.bDraftConv offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftNorm offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
-            [enc setBuffer:dly.mlpConvBase.buf offset:(NSUInteger)dly.mlpConvBase.off atIndex:3];
-            [enc setBuffer:ctx.bDraftX offset:0 atIndex:4];
-            [enc setBytes:&mp0 length:sizeof(mp0) atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            gl_enc_lin(ctx, enc, dly.mlpGate, ctx.bDraftFfGate, 0, ctx.bDraftConv, 0, rows, 0u);
-            gl_enc_lin(ctx, enc, dly.mlpUp, ctx.bDraftFfUp, 0, ctx.bDraftConv, 0, rows, 0u);
-
-            uint32_t n_ff = rows * FF;
-            [enc setComputePipelineState:ctx.pSwiGlu];
-            [enc setBuffer:ctx.bDraftFfGate offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftFfGate offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftFfUp offset:0 atIndex:2];
-            [enc setBytes:&n_ff length:sizeof(n_ff) atIndex:3];
-            [enc dispatchThreads:MTLSizeMake(n_ff, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            gl_enc_lin(ctx, enc, dly.mlpDown, ctx.bDraftProj, 0, ctx.bDraftFfGate, 0, rows, 0u);
-
-            gl_dconv_p_t mp1 = { rows, H, cgs, 1u, dly.mlpConvBase.dtype, {0, 0, 0} };
-            [enc setComputePipelineState:ctx.pDraftConv];
-            [enc setBuffer:ctx.bDraftX offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftProj offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftDyn offset:0 atIndex:2];
-            [enc setBuffer:dly.mlpConvBase.buf offset:(NSUInteger)dly.mlpConvBase.off atIndex:3];
-            [enc setBuffer:ctx.bDraftX offset:0 atIndex:4];
-            [enc setBytes:&mp1 length:sizeof(mp1) atIndex:5];
-            [enc dispatchThreads:MTLSizeMake(rows * H, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-
-        /* Final norm + shared target lm_head (NO softcap, NO output_multiplier) on proposal rows 1..n_draft */
-        uint32_t prop_rows = (uint32_t)n_draft;
-        uint64_t prop_off = (uint64_t)H * sizeof(float);
-        gl_enc_rmsnorm(ctx, enc, ctx.bDraftNorm, 0, ctx.bDraftX, prop_off, ctx.draftFinalNorm,
-                       prop_rows, H, 1u, 0u, ctx->ddesc.rms_norm_eps);
-        gl_enc_lin(ctx, enc, ctx.lmHead, ctx.bDraftLogits, 0, ctx.bDraftNorm, 0, prop_rows, 0u);
-
-        if (ctx.draftSelProj && ctx.draftPredCb && ctx.draftSuccCb &&
-            ctx.draftPredCb.dtype == 0u && ctx.draftSuccCb.dtype == 0u) {
-            gl_enc_lin(ctx, enc, ctx.draftSelProj, ctx.bDraftSelH, 0, ctx.bDraftNorm, 0, prop_rows, 0u);
-
-            gl_topk_p_t tkp = { prop_rows, ctx->ddesc.vocab_size, {0, 0} };
-            [enc setComputePipelineState:ctx.pDraftTopk16];
-            [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftLogits offset:0 atIndex:2];
-            [enc setBytes:&tkp length:sizeof(tkp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(prop_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-            gl_sel_p_t sp = { prop_rows, ctx->ddesc.vocab_size, ctx->ddesc.selector_rank, anchor_tok };
-            [enc setComputePipelineState:ctx.pDraftSelChain];
-            [enc setBuffer:ctx.bDraftOutIds offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftCandIds offset:0 atIndex:1];
-            [enc setBuffer:ctx.bDraftCandVals offset:0 atIndex:2];
-            [enc setBuffer:ctx.bDraftSelH offset:0 atIndex:3];
-            [enc setBuffer:ctx.draftPredCb.buf offset:(NSUInteger)ctx.draftPredCb.off atIndex:4];
-            [enc setBuffer:ctx.draftSuccCb.buf offset:(NSUInteger)ctx.draftSuccCb.off atIndex:5];
-            [enc setBytes:&sp length:sizeof(sp) atIndex:6];
-            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else {
-            gl_topk_p_t akp = { prop_rows, ctx->ddesc.vocab_size, {0, 0} };
-            [enc setComputePipelineState:ctx.pArgmax];
-            [enc setBuffer:ctx.bDraftOutIds offset:0 atIndex:0];
-            [enc setBuffer:ctx.bDraftLogits offset:0 atIndex:1];
-            [enc setBytes:&akp length:sizeof(akp) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(prop_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        gl_enc_draft_propose(ctx, enc, anchor_tok, ctx_len, n_draft);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gl_draft_propose: cb failed err=%s\n", cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+            return -1;
+        }
+        if (gpu_sec) {
+            double dt_s = cb.GPUEndTime - cb.GPUStartTime;
+            if (dt_s > 0.0) *gpu_sec += dt_s;
+        }
+        memcpy(out_draft_toks, ctx.bDraftOutIds.contents, (size_t)n_draft * sizeof(int32_t));
+        return 0;
+    }
+}
+
+static int gl_draft_commit_and_propose(GlimmerCtx *ctx, uint32_t T_commit, uint32_t commit_pos,
+                                       int32_t anchor_tok, uint32_t ctx_len, int n_draft,
+                                       int32_t *out_draft_toks, double *gpu_sec)
+{
+    if (!ctx->hasDraft || n_draft <= 0) return -1;
+    if (T_commit > 0u && commit_pos + T_commit > ctx->maxCtx) return -1;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (T_commit > 0u) {
+            gl_enc_draft_commit(ctx, enc, T_commit, commit_pos);
+        }
+        gl_enc_draft_propose(ctx, enc, anchor_tok, ctx_len, n_draft);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "gl_draft_commit_and_propose: cb failed err=%s\n", cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+            return -1;
+        }
         if (gpu_sec) {
             double dt_s = cb.GPUEndTime - cb.GPUStartTime;
             if (dt_s > 0.0) *gpu_sec += dt_s;
@@ -2011,6 +3294,8 @@ glimmer_engine_t *glimmer_engine_create(const char *model_dir, const char *shade
         ctx.queue = [ctx.dev newCommandQueue];
         if (!ctx.queue) return NULL;
         ctx.ownedBufs = [NSMutableArray array];
+        ctx.targetShardBufs = [NSMutableArray array];
+        ctx.draftShardBufs = [NSMutableArray array];
         ctx->pageSize = (NSUInteger)sysconf(_SC_PAGESIZE);
         if (ctx->pageSize == 0) ctx->pageSize = 16384;
         snprintf(ctx->devName, sizeof(ctx->devName), "%s",
@@ -2101,7 +3386,14 @@ glimmer_engine_t *glimmer_engine_create(const char *model_dir, const char *shade
         ctx.layers = [NSMutableArray arrayWithCapacity:ctx->desc.n_layers];
         uint32_t Qw = ctx->desc.n_heads * ctx->desc.head_dim;
         uint32_t KVw = ctx->desc.n_kv_heads * ctx->desc.head_dim;
-        size_t kv_bytes = (size_t)ctx->maxCtx * 2u * KVw * sizeof(uint16_t);
+        const char *kv_bf16_env = getenv("MLXASM_KV_BF16");
+        uint32_t gqa_ratio = ctx->desc.n_kv_heads ? (ctx->desc.n_heads / ctx->desc.n_kv_heads) : 0u;
+        ctx->kvInt8 = ((!kv_bf16_env || atoi(kv_bf16_env) == 0) &&
+                       ctx->desc.head_dim == 128u && gqa_ratio >= 1u && gqa_ratio <= 16u) ? 1 : 0;
+        ctx->kvStrideBytes = ctx->kvInt8
+            ? ((2u * KVw + 4u * ctx->desc.n_kv_heads + 15u) & ~15u)
+            : (2u * KVw * (uint32_t)sizeof(uint16_t));
+        size_t kv_bytes = (size_t)ctx->maxCtx * ctx->kvStrideBytes;
 
         for (uint32_t li = 0; li < ctx->desc.n_layers; li++) {
             GlimmerLayer *ly = [GlimmerLayer new];
@@ -2240,6 +3532,14 @@ glimmer_engine_t *glimmer_engine_create(const char *model_dir, const char *shade
         }
 
         if (gl_ensure_scratch(ctx, 32u) != 0) return NULL;
+        const char *prof_env = getenv("MLXASM_PROFILE");
+        ctx->profile = (prof_env && atoi(prof_env) > 0) ? atoi(prof_env) : 0;
+        if (ctx->desc.n_layers >= 16u) {
+            ctx.ane = [GlimmerAneCtx createWithDevice:ctx.dev
+                                                   H:ctx->desc.hidden_size
+                                                  FF:ctx->desc.intermediate_size];
+        }
+        gl_residency_init(ctx);
 
         glimmer_engine_t *eng = calloc(1, sizeof(glimmer_engine_t));
         if (!eng) return NULL;
@@ -2259,7 +3559,7 @@ glimmer_engine_t *glimmer_engine_create(const char *model_dir, const char *shade
         for (uint32_t li = 0; li < ctx->desc.n_layers && rhw.n_kv_bufs < NC_RADIX_MAX_KV_BUFS; li++) {
             GlimmerLayer *ly = ctx.layers[li];
             rhw.kv_bufs[rhw.n_kv_bufs].ptr = ly.kvCache.contents;
-            rhw.kv_bufs[rhw.n_kv_bufs].stride = 2u * (size_t)KVw * sizeof(uint16_t);
+            rhw.kv_bufs[rhw.n_kv_bufs].stride = ctx->kvStrideBytes;
             rhw.kv_bufs[rhw.n_kv_bufs].is_mtp = 0;
             rhw.n_kv_bufs++;
         }
@@ -2418,8 +3718,18 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
         nc_radix_restore_stats_t rstats = {0};
         if (rmatch.best_node) nc_radix_pin_path(rmatch.best_node);
 
+        struct rusage ru0 = {0}, ru1 = {0};
+        if (ctx->profile) getrusage(RUSAGE_SELF, &ru0);
         double t_pf0 = gl_now_sec();
         double gpu_pf = 0.0;
+        ctx->profPfTarget = 0.0;
+        ctx->profPfDraft = 0.0;
+        ctx->profDecTarget = 0.0;
+        ctx->profDecDraftProp = 0.0;
+        ctx->profDecDraftComm = 0.0;
+        ctx->profVerifySteps = 0u;
+        ctx->profTotalDrafted = 0u;
+        ctx->profTotalAccepted = 0u;
         int32_t next = -1;
         uint32_t H = ctx->desc.hidden_size;
 
@@ -2455,18 +3765,24 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
                 int is_last = (end == n_prompt);
 
                 if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, chunk);
+                double dt_pt = 0.0;
                 if (gl_forward_tokens(ctx, prompt_ids + pos, chunk, pos, is_last ? 1 : 0,
-                                      ctx->hasDraft, &gpu_pf) != 0) {
+                                      ctx->hasDraft, &dt_pt) != 0) {
                     if (rmatch.best_node) nc_radix_unpin_path(rmatch.best_node);
                     pthread_mutex_unlock(&eng->mu);
                     return -1;
                 }
+                gpu_pf += dt_pt;
+                ctx->profPfTarget += dt_pt;
                 if (ctx->hasDraft) {
-                    if (gl_draft_commit_ctx(ctx, chunk, pos, &gpu_pf) != 0) {
+                    double dt_pd = 0.0;
+                    if (gl_draft_commit_ctx(ctx, chunk, pos, &dt_pd) != 0) {
                         if (rmatch.best_node) nc_radix_unpin_path(rmatch.best_node);
                         pthread_mutex_unlock(&eng->mu);
                         return -1;
                     }
+                    gpu_pf += dt_pd;
+                    ctx->profPfDraft += dt_pd;
                 }
                 pos += chunk;
                 if (eng->radix) {
@@ -2498,6 +3814,8 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
         char piece[256];
         int32_t draft_toks[32];
         int32_t verify_toks[32];
+        uint32_t pending_draft_commit = 0u;
+        uint32_t pending_draft_pos = 0u;
 
         while (n_gen < max_new && pos < ctx->maxCtx) {
             if (hf_tokenizer_is_eos(&ctx->tok, next)) {
@@ -2518,10 +3836,22 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
             }
 
             if (ctx->hasDraft && d > 0) {
-                if (gl_draft_propose(ctx, next, pos, d, draft_toks, &gpu_dec) != 0) {
-                    pthread_mutex_unlock(&eng->mu);
-                    return -1;
+                double dt_dp = 0.0;
+                if (pending_draft_commit > 0u) {
+                    if (gl_draft_commit_and_propose(ctx, pending_draft_commit, pending_draft_pos,
+                                                    next, pos, d, draft_toks, &dt_dp) != 0) {
+                        pthread_mutex_unlock(&eng->mu);
+                        return -1;
+                    }
+                    pending_draft_commit = 0u;
+                } else {
+                    if (gl_draft_propose(ctx, next, pos, d, draft_toks, &dt_dp) != 0) {
+                        pthread_mutex_unlock(&eng->mu);
+                        return -1;
+                    }
                 }
+                gpu_dec += dt_dp;
+                ctx->profDecDraftProp += dt_dp;
                 /* Truncate draft block if draft hit EOS */
                 int d_eff = 0;
                 for (int i = 0; i < d; i++) {
@@ -2534,10 +3864,14 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
 
                 uint32_t v_len = (uint32_t)(1 + d);
                 if (eng->radix) nc_radix_mark_dirty_main(eng->radix, pos, v_len);
-                if (gl_forward_tokens(ctx, verify_toks, v_len, pos, 2, 1, &gpu_dec) != 0) {
+                double dt_vt = 0.0;
+                if (gl_forward_tokens(ctx, verify_toks, v_len, pos, 2, 1, &dt_vt) != 0) {
                     pthread_mutex_unlock(&eng->mu);
                     return -1;
                 }
+                gpu_dec += dt_vt;
+                ctx->profDecTarget += dt_vt;
+                ctx->profVerifySteps++;
                 const int32_t *preds = (const int32_t *)ctx.bArgmax.contents;
 
                 /* Emit anchor `next` */
@@ -2547,6 +3881,8 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
                     size_t pl = hf_tokenizer_decode_piece(&ctx->tok, next, piece, sizeof(piece));
                     if (cb(next, piece, pl, n_gen, gl_now_sec() - t_dec0, user_ctx) != 0) {
                         stop_reason = 2;
+                        pending_draft_commit = 1u;
+                        pending_draft_pos = pos;
                         pos += 1u;
                         last_h_row = 0;
                         break;
@@ -2582,12 +3918,12 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
                 }
                 total_drafted += d;
                 total_accepted += n_acc;
+                ctx->profTotalDrafted += (uint32_t)d;
+                ctx->profTotalAccepted += (uint32_t)n_acc;
 
                 uint32_t kept = (uint32_t)(1 + n_acc);
-                if (gl_draft_commit_ctx(ctx, kept, pos, &gpu_dec) != 0) {
-                    pthread_mutex_unlock(&eng->mu);
-                    return -1;
-                }
+                pending_draft_commit = kept;
+                pending_draft_pos = pos;
                 pos += kept;
                 last_h_row = n_acc;
                 if (abort_cb || stop_reason != 0 || n_gen >= max_new) break;
@@ -2659,6 +3995,16 @@ int glimmer_engine_generate(glimmer_engine_t *eng, const int32_t *prompt_ids, si
                 goto single_step;
             } else {
 single_step:
+                if (pending_draft_commit > 0u) {
+                    double dt_dc = 0.0;
+                    if (gl_draft_commit_ctx(ctx, pending_draft_commit, pending_draft_pos, &dt_dc) != 0) {
+                        pthread_mutex_unlock(&eng->mu);
+                        return -1;
+                    }
+                    gpu_dec += dt_dc;
+                    ctx->profDecDraftComm += dt_dc;
+                    pending_draft_commit = 0u;
+                }
                 if (eng->live_ids && pos < eng->live_cap) eng->live_ids[pos] = next;
                 n_gen++;
                 if (cb) {
@@ -2675,10 +4021,13 @@ single_step:
                     return -1;
                 }
                 if (ctx->hasDraft) {
-                    if (gl_draft_commit_ctx(ctx, 1u, pos, &gpu_dec) != 0) {
+                    double dt_dc = 0.0;
+                    if (gl_draft_commit_ctx(ctx, 1u, pos, &dt_dc) != 0) {
                         pthread_mutex_unlock(&eng->mu);
                         return -1;
                     }
+                    gpu_dec += dt_dc;
+                    ctx->profDecDraftComm += dt_dc;
                 }
                 pos += 1u;
                 last_h_row = 0;
@@ -2688,12 +4037,52 @@ single_step:
             }
         }
 
+        if (pending_draft_commit > 0u) {
+            double dt_dc = 0.0;
+            if (gl_draft_commit_ctx(ctx, pending_draft_commit, pending_draft_pos, &dt_dc) != 0) {
+                pthread_mutex_unlock(&eng->mu);
+                return -1;
+            }
+            gpu_dec += dt_dc;
+            ctx->profDecDraftComm += dt_dc;
+            pending_draft_commit = 0u;
+        }
+
+        double t_ins0 = gl_now_sec();
         if (eng->radix && pos > n_prompt && pos <= eng->live_cap && last_h_row >= 0) {
             nc_radix_insert(eng->radix, eng->live_ids, pos,
                             (const float *)ctx.bX.contents + (size_t)last_h_row * H, NC_RADIX_PRIO_DECODE);
         }
+        double t_ins = gl_now_sec() - t_ins0;
 
         double t_dec = gl_now_sec() - t_dec0;
+        if (ctx->profile) {
+            getrusage(RUSAGE_SELF, &ru1);
+            struct mach_task_basic_info mbi;
+            mach_msg_type_number_t mcnt = MACH_TASK_BASIC_INFO_COUNT;
+            double rss_gb = 0.0;
+            if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&mbi, &mcnt) == KERN_SUCCESS) {
+                rss_gb = (double)mbi.resident_size / (1024.0 * 1024.0 * 1024.0);
+            }
+            double nvs = ctx->profVerifySteps ? (double)ctx->profVerifySteps : 1.0;
+            double mean_cyc = ctx->profVerifySteps ? ((double)n_gen / nvs) : 1.0;
+            double gpu_tot_dec = ctx->profDecTarget + ctx->profDecDraftProp + ctx->profDecDraftComm;
+            double acc_pct = (total_drafted > 0) ? (100.0 * (double)total_accepted / (double)total_drafted) : 0.0;
+            fprintf(stderr,
+                    "[prof-req] prompt=%zu cached=%zu (rest=%.1fms cp=%zu skip=%zu) gen=%d | "
+                    "pf_wall=%.1fms (pf_t=%.1fms pf_d=%.1fms) | "
+                    "dec_wall=%.1fms (dec_gpu=%.1fms: tgt=%.1fms prop=%.1fms comm=%.1fms ins=%.1fms) | "
+                    "steps=%u accept=%.1f%% (%.2f tok/cyc, %.1fms/step gpu / %.1fms/step wall) | "
+                    "majflt=%+ld minflt=%+ld rss=%.2fGB\n",
+                    n_prompt, cached_prefix, rstats.restore_sec * 1e3, rstats.copied_kv_tokens, rstats.skipped_kv_tokens, n_gen,
+                    t_pf * 1e3, ctx->profPfTarget * 1e3, ctx->profPfDraft * 1e3,
+                    t_dec * 1e3, gpu_tot_dec * 1e3,
+                    ctx->profDecTarget * 1e3, ctx->profDecDraftProp * 1e3, ctx->profDecDraftComm * 1e3, t_ins * 1e3,
+                    ctx->profVerifySteps, acc_pct, mean_cyc,
+                    gpu_tot_dec * 1e3 / nvs, t_dec * 1e3 / nvs,
+                    ru1.ru_majflt - ru0.ru_majflt, ru1.ru_minflt - ru0.ru_minflt, rss_gb);
+            fflush(stderr);
+        }
         if (out_stats) {
             out_stats->prompt_tokens = n_prompt;
             out_stats->cached_tokens = cached_prefix;
@@ -2775,6 +4164,16 @@ int mlxasm_run_glimmer(const char *model_dir, const char *shader_path, const cha
     fprintf(stderr,
             "[perf] prefill: %.1f tok/s (cached=%zu) | decode: %.1f tok/s | GPU: %.1f tok/s | gen=%d | accept=%.1f%%\n",
             gs.prefill_tps, gs.cached_tokens, gs.decode_tps, gs.gpu_decode_tps, gs.gen_tokens, gs.accept_rate);
+    if (ctx->profile) {
+        double nvs = ctx->profVerifySteps ? (double)ctx->profVerifySteps : 1.0;
+        double mean_cyc = ctx->profVerifySteps ? ((double)gs.gen_tokens / nvs) : 1.0;
+        fprintf(stderr,
+                "[prof] pf_target=%.1fms pf_draft=%.1fms | dec_target=%.1fms dec_draft_prop=%.1fms dec_draft_comm=%.1fms | steps=%u (%.2f tok/cyc, %.1fms/step)\n",
+                ctx->profPfTarget * 1e3, ctx->profPfDraft * 1e3,
+                ctx->profDecTarget * 1e3, ctx->profDecDraftProp * 1e3, ctx->profDecDraftComm * 1e3,
+                ctx->profVerifySteps, mean_cyc,
+                (ctx->profDecTarget + ctx->profDecDraftProp + ctx->profDecDraftComm) * 1e3 / nvs);
+    }
 
     free(pids);
     glimmer_engine_destroy(eng);
@@ -2798,6 +4197,8 @@ glimmer_test_ctx_t *glimmer_test_ctx_create(const char *shader_path)
         ctx.queue = [ctx.dev newCommandQueue];
         if (!ctx.queue) return NULL;
         ctx.ownedBufs = [NSMutableArray array];
+        ctx.targetShardBufs = [NSMutableArray array];
+        ctx.draftShardBufs = [NSMutableArray array];
         ctx->pageSize = (NSUInteger)sysconf(_SC_PAGESIZE);
         if (gl_compile_shaders(ctx, shader_path) != 0) return NULL;
         glimmer_test_ctx_t *tc = calloc(1, sizeof(glimmer_test_ctx_t));
@@ -2828,36 +4229,54 @@ int glimmer_test_affine_matvec(glimmer_test_ctx_t *tc, int bits, int group_size,
                                const uint32_t *w_packed, const void *scales, const void *biases,
                                const float *x, float *y, uint32_t N, uint32_t K)
 {
-    if (!tc || !tc->box) return -1;
+    return glimmer_test_affine_op_off(tc, bits, group_size, scale_dtype, w_packed, scales, biases,
+                                      x, y, N, K, 1u, 0u, 0u);
+}
+
+int glimmer_test_affine_op_off(glimmer_test_ctx_t *tc, int bits, int group_size, int scale_dtype,
+                               const uint32_t *w_packed, const void *scales, const void *biases,
+                               const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                               uint32_t w_byte_off, uint32_t s_byte_off)
+{
+    if (!tc || !tc->box || T == 0u) return -1;
     @autoreleasepool {
         GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
         MTLResourceOptions opts = MTLResourceStorageModeShared;
         size_t pcols = K / (uint32_t)(32 / bits);
         size_t ngrp = K / (uint32_t)group_size;
         size_t ssz = gl_dtype_sz(scale_dtype);
+        size_t w_bytes = (size_t)N * pcols * sizeof(uint32_t);
+        size_t s_bytes = (size_t)N * ngrp * ssz;
 
-        id<MTLBuffer> bY = [ctx.dev newBufferWithLength:N * sizeof(float) options:opts];
-        id<MTLBuffer> bW = [ctx.dev newBufferWithBytes:w_packed length:N * pcols * sizeof(uint32_t) options:opts];
-        id<MTLBuffer> bS = [ctx.dev newBufferWithBytes:scales length:N * ngrp * ssz options:opts];
-        id<MTLBuffer> bB = [ctx.dev newBufferWithBytes:biases length:N * ngrp * ssz options:opts];
-        id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x length:K * sizeof(float) options:opts];
+        id<MTLBuffer> bY = [ctx.dev newBufferWithLength:(size_t)T * N * sizeof(float) options:opts];
+        id<MTLBuffer> bW = [ctx.dev newBufferWithLength:w_bytes + w_byte_off + 32u options:opts];
+        id<MTLBuffer> bS = [ctx.dev newBufferWithLength:s_bytes + s_byte_off + 8u options:opts];
+        id<MTLBuffer> bB = [ctx.dev newBufferWithLength:s_bytes + s_byte_off + 8u options:opts];
+        id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x length:(size_t)T * K * sizeof(float) options:opts];
+        memset(bW.contents, 0xAA, bW.length);
+        memset(bS.contents, 0x55, bS.length);
+        memset(bB.contents, 0x55, bB.length);
+        memcpy((uint8_t *)bW.contents + w_byte_off, w_packed, w_bytes);
+        memcpy((uint8_t *)bS.contents + s_byte_off, scales, s_bytes);
+        memcpy((uint8_t *)bB.contents + s_byte_off, biases, s_bytes);
 
-        gl_affine_p_t p = { N, K, 1u, (uint32_t)group_size, (uint32_t)bits, (uint32_t)scale_dtype, 0u, 0u };
+        GlimmerLin *lin = [GlimmerLin new];
+        lin.kind = (bits == 8) ? GL_LIN_AFFINE8 : GL_LIN_AFFINE4;
+        lin.wBuf = bW; lin.wOff = w_byte_off;
+        lin.sBuf = bS; lin.sOff = s_byte_off;
+        lin.bBuf = bB; lin.bOff = s_byte_off;
+        lin.N = N; lin.K = K;
+        lin.groupSize = (uint32_t)group_size;
+        lin.dtype = (uint32_t)scale_dtype;
+
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:(bits == 8) ? ctx.pAffine8Mv : ctx.pAffine4Mv];
-        [enc setBuffer:bY offset:0 atIndex:0];
-        [enc setBuffer:bW offset:0 atIndex:1];
-        [enc setBuffer:bS offset:0 atIndex:2];
-        [enc setBuffer:bB offset:0 atIndex:3];
-        [enc setBuffer:bX offset:0 atIndex:4];
-        [enc setBytes:&p length:sizeof(p) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) >> 2, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gl_enc_lin(ctx, enc, lin, bY, 0, bX, 0, T, 0u);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return -1;
-        memcpy(y, bY.contents, N * sizeof(float));
+        memcpy(y, bY.contents, (size_t)T * N * sizeof(float));
         return 0;
     }
 }
@@ -2880,7 +4299,7 @@ int glimmer_test_affine_embed(glimmer_test_ctx_t *tc, int bits, int group_size, 
         id<MTLBuffer> bS = [ctx.dev newBufferWithBytes:scales length:(size_t)vocab * ngrp * ssz options:opts];
         id<MTLBuffer> bB = [ctx.dev newBufferWithBytes:biases length:(size_t)vocab * ngrp * ssz options:opts];
 
-        gl_embed_p_t p = { T, vocab, hidden, (uint32_t)group_size, (uint32_t)bits, (uint32_t)scale_dtype, {0, 0} };
+        gl_embed_p_t p = { T, vocab, hidden, (uint32_t)group_size, (uint32_t)bits, (uint32_t)scale_dtype, 0u, 0u };
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx.pEmbed];
@@ -2916,7 +4335,7 @@ int glimmer_test_fq4_matvec(glimmer_test_ctx_t *tc, int group_size,
         id<MTLBuffer> bO = [ctx.dev newBufferWithBytes:offsets_f16 length:(size_t)N * ngrp * sizeof(uint16_t) options:opts];
         id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x length:K * sizeof(float) options:opts];
 
-        gl_fq4_p_t p = { N, K, 1u, (uint32_t)group_size, 0u, {0, 0, 0} };
+        gl_fq4_p_t p = { N, K, 1u, (uint32_t)group_size, 0u, 0u, {0, 0} };
         id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx.pFq4Mv];
@@ -2932,6 +4351,112 @@ int glimmer_test_fq4_matvec(glimmer_test_ctx_t *tc, int group_size,
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return -1;
         memcpy(y, bY.contents, N * sizeof(float));
+        return 0;
+    }
+}
+
+int glimmer_test_fq4_op_off(glimmer_test_ctx_t *tc, int group_size,
+                            const uint8_t *w_packed, const uint16_t *scales_f16, const uint16_t *offsets_f16,
+                            const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                            uint32_t w_byte_off)
+{
+    if (!tc || !tc->box || T == 0u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        size_t ngrp = K / (uint32_t)group_size;
+        size_t w_bytes = (size_t)N * (K / 2u);
+        size_t s_bytes = (size_t)N * ngrp * sizeof(uint16_t);
+
+        id<MTLBuffer> bY = [ctx.dev newBufferWithLength:(size_t)T * N * sizeof(float) options:opts];
+        id<MTLBuffer> bW = [ctx.dev newBufferWithLength:w_bytes + w_byte_off + 32u options:opts];
+        id<MTLBuffer> bS = [ctx.dev newBufferWithLength:s_bytes + w_byte_off + 8u options:opts];
+        id<MTLBuffer> bO = [ctx.dev newBufferWithLength:s_bytes + w_byte_off + 8u options:opts];
+        id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x length:(size_t)T * K * sizeof(float) options:opts];
+        memset(bW.contents, 0xAA, bW.length);
+        memset(bS.contents, 0x55, bS.length);
+        memset(bO.contents, 0x55, bO.length);
+        memcpy((uint8_t *)bW.contents + w_byte_off, w_packed, w_bytes);
+        memcpy((uint8_t *)bS.contents + w_byte_off, scales_f16, s_bytes);
+        memcpy((uint8_t *)bO.contents + w_byte_off, offsets_f16, s_bytes);
+
+        GlimmerLin *lin = [GlimmerLin new];
+        lin.kind = GL_LIN_FQ4;
+        lin.wBuf = bW; lin.wOff = w_byte_off;
+        lin.sBuf = bS; lin.sOff = w_byte_off;
+        lin.bBuf = bO; lin.bOff = w_byte_off;
+        lin.N = N; lin.K = K;
+        lin.groupSize = (uint32_t)group_size;
+        lin.dtype = 1u;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        gl_enc_lin(ctx, enc, lin, bY, 0, bX, 0, T, 0u);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(y, bY.contents, (size_t)T * N * sizeof(float));
+        return 0;
+    }
+}
+
+static uint16_t gl_f32_to_bf16_local(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+int glimmer_test_gated_attn_sk(glimmer_test_ctx_t *tc,
+                               const float *q, const float *k_cache, const float *v_cache, const float *gate,
+                               float *out, uint32_t q_pos, uint32_t n_heads, uint32_t n_kv_heads,
+                               uint32_t head_dim, uint32_t sliding_window, uint32_t n_splits)
+{
+    if (!tc || !tc->box || n_splits == 0u || n_splits > 16u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        uint32_t n_ctx = q_pos + 1u;
+        uint32_t kv_dim = n_kv_heads * head_dim;
+        id<MTLBuffer> bKV = [ctx.dev newBufferWithLength:(size_t)n_ctx * 2u * kv_dim * sizeof(uint16_t) options:opts];
+        uint16_t *kvp = (uint16_t *)bKV.contents;
+        for (uint32_t p = 0; p < n_ctx; p++) {
+            uint16_t *dst = kvp + (size_t)p * 2u * kv_dim;
+            for (uint32_t i = 0; i < kv_dim; i++) {
+                dst[i] = gl_f32_to_bf16_local(k_cache[(size_t)p * kv_dim + i]);
+                dst[kv_dim + i] = gl_f32_to_bf16_local(v_cache[(size_t)p * kv_dim + i]);
+            }
+        }
+        size_t qsz = (size_t)n_heads * head_dim * sizeof(float);
+        uint32_t p_stride = (2u + head_dim + 3u) & ~3u;
+        id<MTLBuffer> bOut = [ctx.dev newBufferWithLength:qsz options:opts];
+        id<MTLBuffer> bQ = [ctx.dev newBufferWithBytes:q length:qsz options:opts];
+        id<MTLBuffer> bG = [ctx.dev newBufferWithBytes:gate length:qsz options:opts];
+        id<MTLBuffer> bParts = [ctx.dev newBufferWithLength:(size_t)n_heads * n_splits * p_stride * sizeof(float) options:opts];
+
+        gl_attn_sk_p_t skp = { 1u, q_pos, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, p_stride };
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:ctx.pAttnSplitK];
+        [enc setBuffer:bParts offset:0 atIndex:0];
+        [enc setBuffer:bQ offset:0 atIndex:1];
+        [enc setBuffer:bKV offset:0 atIndex:2];
+        [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, n_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gl_enc_barrier(enc);
+        [enc setComputePipelineState:ctx.pAttnCombine];
+        [enc setBuffer:bOut offset:0 atIndex:0];
+        [enc setBuffer:bParts offset:0 atIndex:1];
+        [enc setBuffer:bG offset:0 atIndex:2];
+        [enc setBytes:&skp length:sizeof(skp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(out, bOut.contents, qsz);
         return 0;
     }
 }
@@ -3113,6 +4638,146 @@ int glimmer_test_softcap(glimmer_test_ctx_t *tc, float *logits, uint32_t n,
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) return -1;
         memcpy(logits, bL.contents, (size_t)n * sizeof(float));
+        return 0;
+    }
+}
+
+int glimmer_test_affine4_n16_sb_h(glimmer_test_ctx_t *tc,
+                                  const uint32_t *w_packed, const uint16_t *scales_bf16, const uint16_t *biases_bf16,
+                                  const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                                  uint32_t w_byte_off, uint32_t s_byte_off)
+{
+    if (!tc || !tc->box || T < 2u || T > 8u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        size_t w_bytes = (size_t)N * (K / 8u) * sizeof(uint32_t);
+        size_t s_bytes = (size_t)N * (K / 64u) * sizeof(uint16_t);
+        id<MTLBuffer> bY = [ctx.dev newBufferWithLength:(size_t)T * N * sizeof(float) options:opts];
+        id<MTLBuffer> bW = [ctx.dev newBufferWithLength:w_bytes + w_byte_off + 32u options:opts];
+        id<MTLBuffer> bS = [ctx.dev newBufferWithLength:s_bytes + s_byte_off + 8u options:opts];
+        id<MTLBuffer> bB = [ctx.dev newBufferWithLength:s_bytes + s_byte_off + 8u options:opts];
+        id<MTLBuffer> bXh = [ctx.dev newBufferWithLength:(size_t)T * K * sizeof(uint16_t) options:opts];
+        memcpy((uint8_t *)bW.contents + w_byte_off, w_packed, w_bytes);
+        memcpy((uint8_t *)bS.contents + s_byte_off, scales_bf16, s_bytes);
+        memcpy((uint8_t *)bB.contents + s_byte_off, biases_bf16, s_bytes);
+        __fp16 *xh = (__fp16 *)bXh.contents;
+        for (size_t i = 0; i < (size_t)T * K; i++) xh[i] = (__fp16)x[i];
+
+        uint32_t w_al_off = w_byte_off & ~3u;
+        uint32_t w_shift = (w_byte_off & 3u) * 8u;
+        int is_al = (w_shift == 0u && (s_byte_off & 1u) == 0u);
+        gl_affine_p_t p = { N, K, T, 64u, 4u, 0u, 0u, w_shift, 0u, {0u, 0u, 0u} };
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:(is_al ? ctx.pAffine4N16SbHAl : ctx.pAffine4N16SbH)];
+        [enc setBuffer:bY offset:0 atIndex:0];
+        [enc setBuffer:bW offset:w_al_off atIndex:1];
+        [enc setBuffer:bS offset:s_byte_off atIndex:2];
+        [enc setBuffer:bB offset:s_byte_off atIndex:3];
+        [enc setBuffer:bXh offset:0 atIndex:4];
+        [enc setBytes:&p length:sizeof(p) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 15u) >> 4, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(y, bY.contents, (size_t)T * N * sizeof(float));
+        return 0;
+    }
+}
+
+int glimmer_test_fq4_ks4_h(glimmer_test_ctx_t *tc, int group_size,
+                           const uint8_t *w_packed, const uint16_t *scales_f16, const uint16_t *offsets_f16,
+                           const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                           uint32_t w_byte_off)
+{
+    if (!tc || !tc->box || T == 0u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        size_t ngrp = K / (uint32_t)group_size;
+        size_t w_bytes = (size_t)N * (K / 2u);
+        size_t s_bytes = (size_t)N * ngrp * sizeof(uint16_t);
+        id<MTLBuffer> bY = [ctx.dev newBufferWithLength:(size_t)T * N * sizeof(float) options:opts];
+        id<MTLBuffer> bW = [ctx.dev newBufferWithLength:w_bytes + w_byte_off + 32u options:opts];
+        id<MTLBuffer> bS = [ctx.dev newBufferWithLength:s_bytes + w_byte_off + 8u options:opts];
+        id<MTLBuffer> bO = [ctx.dev newBufferWithLength:s_bytes + w_byte_off + 8u options:opts];
+        id<MTLBuffer> bXh = [ctx.dev newBufferWithLength:(size_t)T * K * sizeof(uint16_t) options:opts];
+        memcpy((uint8_t *)bW.contents + w_byte_off, w_packed, w_bytes);
+        memcpy((uint8_t *)bS.contents + w_byte_off, scales_f16, s_bytes);
+        memcpy((uint8_t *)bO.contents + w_byte_off, offsets_f16, s_bytes);
+        __fp16 *xh = (__fp16 *)bXh.contents;
+        for (size_t i = 0; i < (size_t)T * K; i++) xh[i] = (__fp16)x[i];
+
+        GlimmerLin *lin = [GlimmerLin new];
+        lin.kind = GL_LIN_FQ4;
+        lin.wBuf = bW; lin.wOff = w_byte_off;
+        lin.sBuf = bS; lin.sOff = w_byte_off;
+        lin.bBuf = bO; lin.bOff = w_byte_off;
+        lin.N = N; lin.K = K;
+        lin.groupSize = (uint32_t)group_size;
+        lin.dtype = 1u;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        gl_enc_lin_h(ctx, enc, lin, bY, 0, bXh, 0, T, 0u);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(y, bY.contents, (size_t)T * N * sizeof(float));
+        return 0;
+    }
+}
+
+int glimmer_test_draft_attn_sk(glimmer_test_ctx_t *tc,
+                               const float *q, const uint16_t *kv_bf16, const float *blk_k, const float *blk_v,
+                               float *out, uint32_t rows, uint32_t ctx_len, uint32_t n_heads, uint32_t n_kv_heads,
+                               uint32_t head_dim, uint32_t sliding_window, int is_causal, uint32_t n_splits)
+{
+    if (!tc || !tc->box || rows == 0u || rows > 16u || n_splits == 0u || n_splits > 16u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        uint32_t kv_dim = n_kv_heads * head_dim;
+        uint32_t p_stride = (2u + head_dim + 3u) & ~3u;
+        size_t qsz = (size_t)rows * n_heads * head_dim * sizeof(float);
+        size_t bsz = (size_t)rows * kv_dim * sizeof(float);
+        size_t kvsz = (size_t)ctx_len * 2u * kv_dim * sizeof(uint16_t);
+        if (kvsz == 0) kvsz = 64u;
+        id<MTLBuffer> bOutH  = [ctx.dev newBufferWithLength:(size_t)rows * n_heads * head_dim * sizeof(uint16_t) options:opts];
+        id<MTLBuffer> bQ     = [ctx.dev newBufferWithBytes:q length:qsz options:opts];
+        id<MTLBuffer> bKV    = [ctx.dev newBufferWithBytes:(kv_bf16 ? kv_bf16 : (const uint16_t *)&p_stride) length:kvsz options:opts];
+        id<MTLBuffer> bBlkK  = [ctx.dev newBufferWithBytes:blk_k length:bsz options:opts];
+        id<MTLBuffer> bBlkV  = [ctx.dev newBufferWithBytes:blk_v length:bsz options:opts];
+        id<MTLBuffer> bParts = [ctx.dev newBufferWithLength:(size_t)rows * n_heads * n_splits * p_stride * sizeof(float) options:opts];
+
+        gl_dattn_p_t dap = { rows, ctx_len, n_heads, n_kv_heads, head_dim, sliding_window, (uint32_t)is_causal, 0u, 1u, { n_splits, p_stride, 0u } };
+        gl_attn_sk_p_t skp = { rows, ctx_len, n_heads, n_kv_heads, head_dim, sliding_window, n_splits, p_stride };
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        [enc setComputePipelineState:ctx.pDraftFaSk];
+        [enc setBuffer:bParts offset:0 atIndex:0];
+        [enc setBuffer:bQ offset:0 atIndex:1];
+        [enc setBuffer:bKV offset:0 atIndex:2];
+        [enc setBuffer:bBlkK offset:0 atIndex:3];
+        [enc setBuffer:bBlkV offset:0 atIndex:4];
+        [enc setBytes:&dap length:sizeof(dap) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(n_kv_heads, (rows + 1u) >> 1, n_splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        gl_enc_barrier(enc);
+        [enc setComputePipelineState:ctx.pDraftAttnCombineH];
+        [enc setBuffer:bOutH offset:0 atIndex:0];
+        [enc setBuffer:bParts offset:0 atIndex:1];
+        [enc setBytes:&skp length:sizeof(skp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(n_heads, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        const __fp16 *oh = (const __fp16 *)bOutH.contents;
+        for (size_t i = 0; i < (size_t)rows * n_heads * head_dim; i++) out[i] = (float)oh[i];
         return 0;
     }
 }
