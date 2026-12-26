@@ -41,13 +41,14 @@ def main():
     a = parse()
     prompt = Path(a.prompt).read_text().strip() if a.prompt.endswith(".txt") else a.prompt
     text = cached_prompt(prompt, a.prompt_cache, a.text_encoder)
-    structure = read_video(a.structure, a.max_frames, crop=a.crop)
+    renderer = PixRenderer.from_pretrained(a.weights, a.ops, a.bits)
+    size = renderer.frame_shape[:2]
+    structure = read_video(a.structure, a.max_frames, size, a.crop)
     options = {"text": text, "strength": a.strength, "seed": a.seed, "fast": a.fast, "kv_bits": a.kv_bits}
     if a.first_frame:
-        options["first_frame"] = read_image(a.first_frame, crop=a.crop)
+        options["first_frame"] = read_image(a.first_frame, size, a.crop)
     if a.reference_image:
-        options["reference_image"] = read_image(a.reference_image, crop=a.crop)
-    renderer = PixRenderer.from_pretrained(a.weights, a.ops, a.bits)
+        options["reference_image"] = read_image(a.reference_image, size, a.crop)
     done, first, start = 0, 0, 0.0
     with VideoWriter(a.out) as video:
         for frames in renderer.render(structure, **options):

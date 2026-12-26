@@ -25,6 +25,10 @@ def project(x, weight):
     return to_mlx(to_torch(x) @ to_torch(weight).T, x.dtype)
 
 
+def gelu(x):
+    return to_mlx(F.gelu(to_torch(x), approximate="tanh"), x.dtype)
+
+
 def conv2d(x, weight, stride=1, padding=0, dilation=1, groups=1, **_):
     out = F.conv2d(
         to_torch(x).permute(0, 3, 1, 2), to_torch(weight).permute(0, 3, 1, 2), None, stride, padding, dilation, groups
@@ -45,6 +49,7 @@ class HostOps(MlxOps):
 def install(threads=12):
     torch.set_num_threads(threads)
     nn.Linear.__call__ = linear
+    nn.gelu_approx = gelu
     mx.conv2d = conv2d
     text_encoder.project = project
     return HostOps()

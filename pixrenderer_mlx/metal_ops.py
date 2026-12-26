@@ -5,6 +5,7 @@ from . import kernels as k
 from .ops import MlxOps, TransposedLinear
 
 MIN_ROWS = 256
+MIN_RANGE_VALUES = 8
 
 
 def has_neural_accelerators():
@@ -119,7 +120,8 @@ class MetalOps(MlxOps):
         if not self.fused_attention:
             return super().attention(query, keys, values, ranges)
         _, heads, rows, _ = query.shape
-        flat = self._uints(*[v for pair in ranges for v in pair])
+        flat = [v for pair in ranges for v in pair]
+        flat = self._uints(*flat, *[0] * (MIN_RANGE_VALUES - len(flat)))
         cfg = self._uints(rows, keys[0].shape[2], len(ranges), heads)
         kernel, scales = (k.ATTENTION, []) if keys[1] is None else (k.ATTENTION_INT8, [keys[1], values[1]])
         return kernel(
