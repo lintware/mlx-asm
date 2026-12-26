@@ -249,35 +249,31 @@ static const char *parse_i64_val(const char *p, const char *end, int64_t *out)
     int neg = 0;
     if (*p == '-') { neg = 1; p++; }
     if (p >= end || !isdigit((unsigned char)*p)) return NULL;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
     uint64_t v = 0;
     while (p < end && isdigit((unsigned char)*p)) {
         uint64_t d = (uint64_t)(*p - '0');
-        if (v > (UINT64_MAX - d) / 10ULL) return NULL;
+        if (v > (limit - d) / 10ULL) return NULL;
         v = v * 10ULL + d;
         p++;
     }
-    *out = neg ? -(int64_t)v : (int64_t)v;
+    if (neg) {
+        *out = (v == (uint64_t)INT64_MAX + 1ULL) ? INT64_MIN : -(int64_t)v;
+    } else {
+        *out = (int64_t)v;
+    }
     return p;
 }
-
-/* ============================================================================
- * Arena & Hash Tables
- * ============================================================================ */
 
 static int ensure_tok_capacity(hf_tokenizer_t *tok, uint32_t id)
 {
     if (id < tok->vocab_size) return 0;
     if (id > 2000000U) return -1;
-    uint32_t old_sz = tok->vocab_size;
     uint32_t new_sz = id + 1;
-    static uint32_t cap = 0;
-    (void)cap;
-    uint32_t alloc_sz = new_sz;
-    if (alloc_sz < 4096U) alloc_sz = 4096U;
-    /* Grow geometrically via realloc using exact current size check */
-    uint32_t prev_pow = old_sz ? next_pow2_u32(old_sz) : 0;
-    uint32_t next_pow = next_pow2_u32(alloc_sz);
-    if (next_pow > prev_pow || old_sz == 0) {
+    if (new_sz > tok->tok_cap) {
+        uint32_t alloc_sz = (new_sz < 4096U) ? 4096U : new_sz;
+        uint32_t next_pow = next_pow2_u32(alloc_sz);
+        uint32_t old_cap = tok->tok_cap;
         uint32_t *no = realloc(tok->tok_off, (size_t)next_pow * sizeof(uint32_t));
         uint16_t *nl = realloc(tok->tok_len, (size_t)next_pow * sizeof(uint16_t));
         uint8_t  *nv = realloc(tok->tok_valid, (size_t)next_pow);
@@ -293,10 +289,11 @@ static int ensure_tok_capacity(hf_tokenizer_t *tok, uint32_t id)
         tok->tok_len = nl;
         tok->tok_valid = nv;
         tok->tok_special = ns;
-        memset(tok->tok_off + prev_pow, 0, (size_t)(next_pow - prev_pow) * sizeof(uint32_t));
-        memset(tok->tok_len + prev_pow, 0, (size_t)(next_pow - prev_pow) * sizeof(uint16_t));
-        memset(tok->tok_valid + prev_pow, 0, (size_t)(next_pow - prev_pow));
-        memset(tok->tok_special + prev_pow, 0, (size_t)(next_pow - prev_pow));
+        memset(tok->tok_off + old_cap, 0, (size_t)(next_pow - old_cap) * sizeof(uint32_t));
+        memset(tok->tok_len + old_cap, 0, (size_t)(next_pow - old_cap) * sizeof(uint16_t));
+        memset(tok->tok_valid + old_cap, 0, (size_t)(next_pow - old_cap));
+        memset(tok->tok_special + old_cap, 0, (size_t)(next_pow - old_cap));
+        tok->tok_cap = next_pow;
     }
     tok->vocab_size = new_sz;
     return 0;
@@ -304,6 +301,7 @@ static int ensure_tok_capacity(hf_tokenizer_t *tok, uint32_t id)
 
 static int blob_append(hf_tokenizer_t *tok, const char *s, size_t len, uint32_t *out_off)
 {
+    if (len >= (size_t)UINT32_MAX || tok->blob_len > (size_t)UINT32_MAX - len - 1) return -1;
     if (tok->blob_len + len + 1 > tok->blob_cap) {
         size_t ncap = tok->blob_cap ? tok->blob_cap * 2 : (4ULL * 1024ULL * 1024ULL);
         while (ncap < tok->blob_len + len + 1) ncap *= 2;
@@ -375,7 +373,8 @@ static int build_vocab_and_specials(hf_tokenizer_t *tok)
         int32_t found = -1;
         while (tok->vocab_tab[slot] >= 0) {
             int32_t id = tok->vocab_tab[slot];
-            if (tok->tok_len[id] == ul && memcmp(tok->blob + tok->tok_off[id], u, ul) == 0) {
+            if (!tok->tok_special[id] && tok->tok_len[id] == ul &&
+                memcmp(tok->blob + tok->tok_off[id], u, ul) == 0) {
                 found = id;
                 break;
             }
@@ -465,6 +464,7 @@ static int parse_added_tokens(hf_tokenizer_t *tok, const char *p, const char *en
         const char *cs = NULL;
         size_t clen = 0;
         int cesc = 0;
+        uint8_t is_spec = 1;
         while (p < end) {
             p = skip_ws(p, end);
             if (p >= end) { free(tmp); return -1; }
@@ -483,6 +483,17 @@ static int parse_added_tokens(hf_tokenizer_t *tok, const char *p, const char *en
             } else if (fklen == 7 && memcmp(fk, "content", 7) == 0) {
                 p = scan_json_str(p, end, &cs, &clen, &cesc);
                 if (!p) { free(tmp); return -1; }
+            } else if (fklen == 7 && memcmp(fk, "special", 7) == 0) {
+                if (end - p >= 4 && memcmp(p, "true", 4) == 0) {
+                    is_spec = 1;
+                    p += 4;
+                } else if (end - p >= 5 && memcmp(p, "false", 5) == 0) {
+                    is_spec = 0;
+                    p += 5;
+                } else {
+                    p = skip_json_val(p, end);
+                    if (!p) { free(tmp); return -1; }
+                }
             } else {
                 p = skip_json_val(p, end);
                 if (!p) { free(tmp); return -1; }
@@ -490,6 +501,7 @@ static int parse_added_tokens(hf_tokenizer_t *tok, const char *p, const char *en
             p = skip_ws(p, end);
             if (p < end && *p == ',') p++;
         }
+        if (tid > 2000000LL) { free(tmp); return -1; }
         if (tid >= 0 && cs && clen > 0) {
             if (clen + 8 > tmp_cap) {
                 tmp_cap = clen + 8;
@@ -498,7 +510,7 @@ static int parse_added_tokens(hf_tokenizer_t *tok, const char *p, const char *en
                 tmp = nt;
             }
             size_t dlen = unescape_json_str(cs, clen, cesc, tmp);
-            if (set_token_entry(tok, (uint32_t)tid, tmp, dlen, 1) != 0) {
+            if (set_token_entry(tok, (uint32_t)tid, tmp, dlen, is_spec) != 0) {
                 free(tmp);
                 return -1;
             }
@@ -534,7 +546,7 @@ static int parse_vocab_obj(hf_tokenizer_t *tok, const char *p, const char *end, 
         p++;
         int64_t tid = -1;
         p = parse_i64_val(p, end, &tid);
-        if (!p || tid < 0) { free(tmp); return -1; }
+        if (!p || tid < 0 || tid > 2000000LL) { free(tmp); return -1; }
 
         if (klen + 8 > tmp_cap) {
             tmp_cap = klen + 8;
@@ -555,10 +567,9 @@ static int parse_vocab_obj(hf_tokenizer_t *tok, const char *p, const char *end, 
     return 0;
 }
 
-static int count_merges_est(const char *p, const char *end)
+static size_t count_merges_est(const char *p, const char *end)
 {
-    /* Count commas outside strings as a fast upper bound on merge count */
-    int cnt = 1;
+    size_t cnt = 1;
     int in_str = 0;
     while (p < end) {
         char c = *p++;
@@ -569,14 +580,58 @@ static int count_merges_est(const char *p, const char *end)
     return cnt;
 }
 
+static int hf_merge_insert(hf_tokenizer_t *tok, uint32_t *n_merges,
+                           int32_t id_a, int32_t id_b, int32_t id_ab, int32_t rank)
+{
+    if ((*n_merges + 1U) * 2U >= tok->merge_cap) {
+        if (tok->merge_cap > (1U << 25)) return -1;
+        uint32_t new_cap = tok->merge_cap * 2U;
+        uint64_t *nk = malloc((size_t)new_cap * sizeof(uint64_t));
+        int32_t  *nr = malloc((size_t)new_cap * sizeof(int32_t));
+        int32_t  *nm = malloc((size_t)new_cap * sizeof(int32_t));
+        if (!nk || !nr || !nm) { free(nk); free(nr); free(nm); return -1; }
+        for (uint32_t i = 0; i < new_cap; i++) nr[i] = -1;
+        uint32_t nmask = new_cap - 1U;
+        for (uint32_t i = 0; i < tok->merge_cap; i++) {
+            if (tok->merge_rank[i] < 0) continue;
+            uint64_t k = tok->merge_keys[i];
+            uint32_t s = (uint32_t)hash_pair((uint32_t)(k >> 32), (uint32_t)k) & nmask;
+            while (nr[s] >= 0) s = (s + 1U) & nmask;
+            nk[s] = k;
+            nr[s] = tok->merge_rank[i];
+            nm[s] = tok->merge_merged[i];
+        }
+        free(tok->merge_keys);
+        free(tok->merge_rank);
+        free(tok->merge_merged);
+        tok->merge_keys = nk;
+        tok->merge_rank = nr;
+        tok->merge_merged = nm;
+        tok->merge_cap = new_cap;
+    }
+    uint32_t mmask = tok->merge_cap - 1U;
+    uint64_t key = ((uint64_t)(uint32_t)id_a << 32) | (uint32_t)id_b;
+    uint32_t slot = (uint32_t)hash_pair((uint32_t)id_a, (uint32_t)id_b) & mmask;
+    while (tok->merge_rank[slot] >= 0 && tok->merge_keys[slot] != key) {
+        slot = (slot + 1U) & mmask;
+    }
+    if (tok->merge_rank[slot] < 0) {
+        tok->merge_keys[slot] = key;
+        tok->merge_rank[slot] = rank;
+        tok->merge_merged[slot] = id_ab;
+        (*n_merges)++;
+    }
+    return 0;
+}
+
 static int parse_merges_arr(hf_tokenizer_t *tok, const char *p, const char *end)
 {
     p = skip_ws(p, end);
     if (p >= end || *p != '[') return -1;
     p++;
 
-    int est = count_merges_est(p, end);
-    /* In array-of-pairs [["a","b"],...], there are ~2 commas per entry; in string list ["a b",...], ~1 */
+    size_t est = count_merges_est(p, end);
+    if (est > (1U << 24)) est = (1U << 24);
     uint32_t mcap = next_pow2_u32((uint32_t)est * 2U + 32U);
     tok->merge_cap = mcap;
     tok->merge_keys = malloc((size_t)mcap * sizeof(uint64_t));
@@ -584,29 +639,29 @@ static int parse_merges_arr(hf_tokenizer_t *tok, const char *p, const char *end)
     tok->merge_merged = malloc((size_t)mcap * sizeof(int32_t));
     if (!tok->merge_keys || !tok->merge_rank || !tok->merge_merged) return -1;
     for (uint32_t i = 0; i < mcap; i++) tok->merge_rank[i] = -1;
-    uint32_t mmask = mcap - 1U;
 
     size_t buf_cap = 4096;
     char *abuf = malloc(buf_cap);
     if (!abuf) return -1;
 
     int32_t rank = 0;
+    uint32_t n_merges = 0;
     while (p < end) {
         p = skip_ws(p, end);
-        if (p >= end || *p == ']') break;
+        if (p >= end) { free(abuf); return -1; }
+        if (*p == ']') break;
 
         const char *a_raw = NULL, *b_raw = NULL;
         size_t a_rlen = 0, b_rlen = 0;
         int a_esc = 0, b_esc = 0;
-        int is_pair_arr = 0;
 
         if (*p == '[') {
-            is_pair_arr = 1;
             p++;
             p = scan_json_str(p, end, &a_raw, &a_rlen, &a_esc);
             if (!p) { free(abuf); return -1; }
             p = skip_ws(p, end);
-            if (p < end && *p == ',') p++;
+            if (p >= end || *p != ',') { free(abuf); return -1; }
+            p++;
             p = scan_json_str(p, end, &b_raw, &b_rlen, &b_esc);
             if (!p) { free(abuf); return -1; }
             p = skip_ws(p, end);
@@ -638,36 +693,33 @@ static int parse_merges_arr(hf_tokenizer_t *tok, const char *p, const char *end)
                 if (sp) {
                     size_t al = (size_t)(sp - abuf);
                     size_t bl = dlen - al - 1;
-                    int32_t id_a = vocab_lookup_all(tok, abuf, al);
-                    int32_t id_b = vocab_lookup_all(tok, sp + 1, bl);
+                    int32_t id_a = vocab_lookup_normal(tok, abuf, al);
+                    int32_t id_b = vocab_lookup_normal(tok, sp + 1, bl);
                     memmove(sp, sp + 1, bl);
-                    int32_t id_ab = (id_a >= 0 && id_b >= 0) ? vocab_lookup_all(tok, abuf, al + bl) : -1;
+                    int32_t id_ab = (id_a >= 0 && id_b >= 0) ? vocab_lookup_normal(tok, abuf, al + bl) : -1;
                     if (id_a >= 0 && id_b >= 0 && id_ab >= 0) {
-                        uint64_t key = ((uint64_t)(uint32_t)id_a << 32) | (uint32_t)id_b;
-                        uint32_t slot = (uint32_t)hash_pair((uint32_t)id_a, (uint32_t)id_b) & mmask;
-                        while (tok->merge_rank[slot] >= 0 && tok->merge_keys[slot] != key) {
-                            slot = (slot + 1U) & mmask;
-                        }
-                        if (tok->merge_rank[slot] < 0) {
-                            tok->merge_keys[slot] = key;
-                            tok->merge_rank[slot] = rank;
-                            tok->merge_merged[slot] = id_ab;
+                        if (hf_merge_insert(tok, &n_merges, id_a, id_b, id_ab, rank) != 0) {
+                            free(abuf);
+                            return -1;
                         }
                     }
                 }
                 rank++;
                 p = skip_ws(p, end);
-                if (p < end && *p == ',') p++;
-                continue;
+                if (p < end && *p == ',') { p++; continue; }
+                if (p < end && *p == ']') break;
+                free(abuf);
+                return -1;
             }
-            (void)is_pair_arr;
         } else {
             p = skip_json_val(p, end);
             if (!p) { free(abuf); return -1; }
             rank++;
             p = skip_ws(p, end);
-            if (p < end && *p == ',') p++;
-            continue;
+            if (p < end && *p == ',') { p++; continue; }
+            if (p < end && *p == ']') break;
+            free(abuf);
+            return -1;
         }
 
         if (a_raw && b_raw) {
@@ -680,26 +732,23 @@ static int parse_merges_arr(hf_tokenizer_t *tok, const char *p, const char *end)
             }
             size_t al = unescape_json_str(a_raw, a_rlen, a_esc, abuf);
             size_t bl = unescape_json_str(b_raw, b_rlen, b_esc, abuf + al);
-            int32_t id_a = vocab_lookup_all(tok, abuf, al);
-            int32_t id_b = vocab_lookup_all(tok, abuf + al, bl);
-            int32_t id_ab = (id_a >= 0 && id_b >= 0) ? vocab_lookup_all(tok, abuf, al + bl) : -1;
+            int32_t id_a = vocab_lookup_normal(tok, abuf, al);
+            int32_t id_b = vocab_lookup_normal(tok, abuf + al, bl);
+            int32_t id_ab = (id_a >= 0 && id_b >= 0) ? vocab_lookup_normal(tok, abuf, al + bl) : -1;
             if (id_a >= 0 && id_b >= 0 && id_ab >= 0) {
-                uint64_t key = ((uint64_t)(uint32_t)id_a << 32) | (uint32_t)id_b;
-                uint32_t slot = (uint32_t)hash_pair((uint32_t)id_a, (uint32_t)id_b) & mmask;
-                while (tok->merge_rank[slot] >= 0 && tok->merge_keys[slot] != key) {
-                    slot = (slot + 1U) & mmask;
-                }
-                if (tok->merge_rank[slot] < 0) {
-                    tok->merge_keys[slot] = key;
-                    tok->merge_rank[slot] = rank;
-                    tok->merge_merged[slot] = id_ab;
+                if (hf_merge_insert(tok, &n_merges, id_a, id_b, id_ab, rank) != 0) {
+                    free(abuf);
+                    return -1;
                 }
             }
         }
 
         rank++;
         p = skip_ws(p, end);
-        if (p < end && *p == ',') p++;
+        if (p < end && *p == ',') { p++; continue; }
+        if (p < end && *p == ']') break;
+        free(abuf);
+        return -1;
     }
     free(abuf);
     return 0;
@@ -725,17 +774,28 @@ static void parse_tok_config_json(hf_tokenizer_t *tok, const char *buf, size_t l
         if (p >= end || *p != ':') break;
         p++;
         p = skip_ws(p, end);
+        if (p >= end) break;
 
         if (klen == 12 && memcmp(k, "bos_token_id", 12) == 0) {
             int64_t v = -1;
             const char *np = parse_i64_val(p, end, &v);
-            if (np && v >= 0) { tok->bos_id = (int32_t)v; p = np; }
-            else { p = skip_json_val(p, end); }
+            if (np) {
+                if (v >= 0 && v <= INT32_MAX) tok->bos_id = (int32_t)v;
+                p = np;
+            } else {
+                p = skip_json_val(p, end);
+                if (!p) break;
+            }
         } else if (klen == 12 && memcmp(k, "pad_token_id", 12) == 0) {
             int64_t v = -1;
             const char *np = parse_i64_val(p, end, &v);
-            if (np && v >= 0) { tok->pad_id = (int32_t)v; p = np; }
-            else { p = skip_json_val(p, end); }
+            if (np) {
+                if (v >= 0 && v <= INT32_MAX) tok->pad_id = (int32_t)v;
+                p = np;
+            } else {
+                p = skip_json_val(p, end);
+                if (!p) break;
+            }
         } else if (klen == 12 && memcmp(k, "eos_token_id", 12) == 0) {
             if (*p == '[') {
                 p++;
@@ -745,7 +805,7 @@ static void parse_tok_config_json(hf_tokenizer_t *tok, const char *buf, size_t l
                     int64_t v = -1;
                     const char *np = parse_i64_val(p, end, &v);
                     if (np) {
-                        if (v >= 0) hf_tokenizer_add_eos(tok, (int32_t)v);
+                        if (v >= 0 && v <= INT32_MAX) hf_tokenizer_add_eos(tok, (int32_t)v);
                         p = np;
                     } else {
                         p = skip_json_val(p, end);
@@ -754,11 +814,17 @@ static void parse_tok_config_json(hf_tokenizer_t *tok, const char *buf, size_t l
                     p = skip_ws(p, end);
                     if (p < end && *p == ',') p++;
                 }
+                if (!p) break;
             } else {
                 int64_t v = -1;
                 const char *np = parse_i64_val(p, end, &v);
-                if (np && v >= 0) { hf_tokenizer_add_eos(tok, (int32_t)v); p = np; }
-                else { p = skip_json_val(p, end); }
+                if (np) {
+                    if (v >= 0 && v <= INT32_MAX) hf_tokenizer_add_eos(tok, (int32_t)v);
+                    p = np;
+                } else {
+                    p = skip_json_val(p, end);
+                    if (!p) break;
+                }
             }
         } else if ((klen == 9 && (memcmp(k, "bos_token", 9) == 0 ||
                                   memcmp(k, "eos_token", 9) == 0 ||
@@ -767,7 +833,8 @@ static void parse_tok_config_json(hf_tokenizer_t *tok, const char *buf, size_t l
             size_t vlen;
             int vesc = 0;
             p = scan_json_str(p, end, &vs, &vlen, &vesc);
-            if (p && vlen > 0 && vlen < sizeof(tmp)) {
+            if (!p) break;
+            if (vlen > 0 && vlen < sizeof(tmp)) {
                 size_t dl = unescape_json_str(vs, vlen, vesc, tmp);
                 int32_t id = hf_tokenizer_find_token(tok, tmp, dl);
                 if (id >= 0) {
@@ -783,6 +850,7 @@ static void parse_tok_config_json(hf_tokenizer_t *tok, const char *buf, size_t l
             p = sub_end;
         } else {
             p = skip_json_val(p, end);
+            if (!p) break;
             if (!p) break;
         }
         p = skip_ws(p, end);
@@ -1405,7 +1473,7 @@ static int32_t match_special_at(const hf_tokenizer_t *tok, const char *s, size_t
 size_t hf_tokenizer_encode(const hf_tokenizer_t *tok, const char *text, size_t len,
                            int32_t *out_ids, size_t max_out, int allow_special)
 {
-    if (!tok || !text || len == 0 || max_out == 0) return 0;
+    if (!tok || !text || !out_ids || len == 0 || max_out == 0) return 0;
     if (!allow_special || tok->n_specials == 0) {
         return encode_plain_span(tok, text, len, out_ids, max_out);
     }
@@ -1453,12 +1521,13 @@ size_t hf_tokenizer_decode_piece(const hf_tokenizer_t *tok, int32_t id,
     while (i < len && out < cap) {
         unsigned char c = (unsigned char)s[i];
         int cp = -1;
+        uint32_t step = 1;
         if (c < 0x80u) {
             cp = c;
-            i += 1;
+            step = 1;
         } else if ((c & 0xE0u) == 0xC0u && i + 1 < len) {
             cp = ((c & 0x1Fu) << 6) | ((unsigned char)s[i + 1] & 0x3Fu);
-            i += 2;
+            step = 2;
         } else {
             buf[out++] = (char)c;
             i += 1;
@@ -1468,7 +1537,10 @@ size_t hf_tokenizer_decode_piece(const hf_tokenizer_t *tok, int32_t id,
             buf[out++] = (char)tok->cp_to_byte[cp];
         } else if (cp < 0x80) {
             buf[out++] = (char)cp;
+        } else {
+            for (uint32_t k = 0; k < step && out < cap; k++) buf[out++] = s[i + k];
         }
+        i += step;
     }
     return out;
 }

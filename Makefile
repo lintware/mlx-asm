@@ -105,9 +105,6 @@ $(BUILD)/glimmer_metal.o: src/metal/glimmer_metal.m src/glimmer.h src/safetensor
 $(BUILD)/hf_tokenizer.o: src/hf_tokenizer.c src/hf_tokenizer.h src/unicode_tables.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
-$(BUILD)/ngram_sam.o: src/ngram_sam.c src/ngram_sam.h | $(BUILD)
-	$(CC) $(CFLAGS) -Isrc -c $< -o $@
-
 $(BUILD)/safetensors.o: src/safetensors.c src/safetensors.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 

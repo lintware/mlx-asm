@@ -4159,17 +4159,20 @@ static void gl_tb_special(gl_tok_buf_t *tb, const char *tag)
     gl_tb_append(tb, tag, strlen(tag), 1);
 }
 
-static void gl_sb_append_esc(sbuf_t *b, const char *s)
+static void gl_sbuf_reset(sbuf_t *b)
 {
-    if (!s) return;
-    for (const char *p = s; *p; p++) {
-        if (p[0] == '<' && p[1] == '|') {
-            sb_append(b, "< |");
-            p++;
-        } else {
-            sb_append_n(b, p, 1);
-        }
+    b->len = 0;
+    if (b->data) b->data[0] = '\0';
+}
+
+static size_t gl_atem_tail_prefix_len(const char *s, size_t len)
+{
+    static const char tag[] = "<atem:";
+    size_t max_k = (len < 5) ? len : 5;
+    for (size_t k = max_k; k > 0; k--) {
+        if (memcmp(s + len - k, tag, k) == 0) return k;
     }
+    return 0;
 }
 
 static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_req_t *r,
@@ -4196,13 +4199,13 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
 
     sbuf_t sys; sb_init(&sys, 1024);
     if (r->top_system && r->top_system[0]) {
-        gl_sb_append_esc(&sys, r->top_system);
+        sb_append(&sys, r->top_system);
     }
     for (size_t i = 0; i < r->n_msgs; i++) {
         if (strcmp(r->msgs[i].role, "system") == 0 || strcmp(r->msgs[i].role, "developer") == 0) {
             if (r->msgs[i].content && r->msgs[i].content[0]) {
                 if (sys.len > 0) sb_append(&sys, "\n\n");
-                gl_sb_append_esc(&sys, r->msgs[i].content);
+                sb_append(&sys, r->msgs[i].content);
             }
         }
     }
@@ -4220,7 +4223,7 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
             sb_append(&sys, "\n");
         }
     }
-    char eff_line[96];
+    char eff_line[384];
     snprintf(eff_line, sizeof(eff_line), "%sReasoning strength: %d.\n\n"
              "Use the appropriate recipient for each message:\n"
              "- \"self\": private reasoning and tool planning.\n"
@@ -4240,10 +4243,7 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
             gl_tb_append(&tb, "user", 4, 0);
             gl_tb_special(&tb, "<|message|>");
             if (m->content && m->content[0]) {
-                sbuf_t clean; sb_init(&clean, strlen(m->content) + 16);
-                gl_sb_append_esc(&clean, m->content);
-                gl_tb_append(&tb, clean.data, clean.len, 0);
-                sb_free(&clean);
+                gl_tb_append(&tb, m->content, strlen(m->content), 0);
             }
             gl_tb_special(&tb, "<|eot|>");
         } else if (strcmp(m->role, "tool") == 0) {
@@ -4264,15 +4264,15 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
             gl_tb_special(&tb, "<|start|>");
             sbuf_t hdr; sb_init(&hdr, 128);
             sb_append(&hdr, "tool ");
-            gl_sb_append_esc(&hdr, tname);
+            sb_append(&hdr, tname);
             gl_tb_append(&tb, hdr.data, hdr.len, 0);
             sb_free(&hdr);
             gl_tb_special(&tb, "<|message|>");
             sbuf_t tbdy; sb_init(&tbdy, 256);
             sb_append(&tbdy, "<tool_output name=\"");
-            gl_sb_append_esc(&tbdy, tname);
+            sb_append(&tbdy, tname);
             sb_append(&tbdy, "\">\n");
-            if (m->content) gl_sb_append_esc(&tbdy, m->content);
+            if (m->content) sb_append(&tbdy, m->content);
             sb_append(&tbdy, "\n</tool_output>");
             gl_tb_append(&tb, tbdy.data, tbdy.len, 0);
             sb_free(&tbdy);
@@ -4282,10 +4282,7 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
                 gl_tb_special(&tb, "<|start|>");
                 gl_tb_append(&tb, "assistant to=self", 17, 0);
                 gl_tb_special(&tb, "<|message|>");
-                sbuf_t clean; sb_init(&clean, strlen(m->reasoning) + 16);
-                gl_sb_append_esc(&clean, m->reasoning);
-                gl_tb_append(&tb, clean.data, clean.len, 0);
-                sb_free(&clean);
+                gl_tb_append(&tb, m->reasoning, strlen(m->reasoning), 0);
                 gl_tb_special(&tb, "<|eom|>");
             }
             if (m->n_tool_calls > 0) {
@@ -4293,10 +4290,7 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
                     gl_tb_special(&tb, "<|start|>");
                     gl_tb_append(&tb, "assistant to=commentary", 23, 0);
                     gl_tb_special(&tb, "<|message|>");
-                    sbuf_t clean; sb_init(&clean, strlen(m->content) + 16);
-                    gl_sb_append_esc(&clean, m->content);
-                    gl_tb_append(&tb, clean.data, clean.len, 0);
-                    sb_free(&clean);
+                    gl_tb_append(&tb, m->content, strlen(m->content), 0);
                     gl_tb_special(&tb, "<|eom|>");
                 }
                 for (size_t c = 0; c < m->n_tool_calls; c++) {
@@ -4305,13 +4299,13 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
                     gl_tb_special(&tb, "<|start|>");
                     sbuf_t hdr; sb_init(&hdr, 128);
                     sb_append(&hdr, "assistant to=");
-                    gl_sb_append_esc(&hdr, fn);
+                    sb_append(&hdr, fn);
                     gl_tb_append(&tb, hdr.data, hdr.len, 0);
                     sb_free(&hdr);
                     gl_tb_special(&tb, "<|message|>");
                     sbuf_t atem; sb_init(&atem, 256);
                     sb_append(&atem, "<atem:function_calls>\n<atem:invoke name=\"");
-                    gl_sb_append_esc(&atem, fn);
+                    sb_append(&atem, fn);
                     sb_append(&atem, "\">\n");
                     if (tc->arguments_json && tc->arguments_json[0]) {
                         const char *p = js_skip_ws(tc->arguments_json);
@@ -4327,12 +4321,12 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
                                 if (*p == ':') p++;
                                 p = js_skip_ws(p);
                                 sb_append(&atem, "<atem:parameter name=\"");
-                                gl_sb_append_esc(&atem, ak.data);
+                                sb_append(&atem, ak.data);
                                 sb_append(&atem, "\">");
                                 if (*p == '"') {
                                     sbuf_t av; sb_init(&av, 64);
                                     p = js_parse_str(p, &av);
-                                    gl_sb_append_esc(&atem, av.data);
+                                    if (p) sb_append(&atem, av.data);
                                     sb_free(&av);
                                 } else {
                                     const char *ve = js_skip_val(p);
@@ -4357,10 +4351,7 @@ static size_t tokenize_glimmer_prompt(const glimmer_engine_t *eng, const chat_re
                 gl_tb_special(&tb, "<|start|>");
                 gl_tb_append(&tb, "assistant to=user", 17, 0);
                 gl_tb_special(&tb, "<|message|>");
-                sbuf_t clean; sb_init(&clean, strlen(m->content) + 16);
-                gl_sb_append_esc(&clean, m->content);
-                gl_tb_append(&tb, clean.data, clean.len, 0);
-                sb_free(&clean);
+                gl_tb_append(&tb, m->content, strlen(m->content), 0);
                 gl_tb_special(&tb, "<|eot|>");
             }
         }
@@ -4387,26 +4378,27 @@ typedef struct {
     int                 in_atem;
 } gl_stream_t;
 
-static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
+static int gl_is_atem_wrapper_only(const char *body, size_t len)
 {
-    /* Parse <atem:invoke name="..."> ... <atem:parameter name="...">val</atem:parameter> */
-    const char *inv = strstr(body, "<atem:invoke");
-    if (!inv) {
-        emit_chunk(&gs->st, 0, body, len);
-        return;
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) i++;
+        if (i >= len) return 1;
+        if (len - i >= 21 && memcmp(body + i, "<atem:function_calls>", 21) == 0) { i += 21; continue; }
+        if (len - i >= 22 && memcmp(body + i, "</atem:function_calls>", 22) == 0) { i += 22; continue; }
+        return 0;
     }
+    return 1;
+}
+
+static void gl_emit_one_atem_invoke(gl_stream_t *gs, const char *inv, const char *inv_end)
+{
     const char *np = strstr(inv, "name=\"");
     const char *gt = strchr(inv, '>');
-    if (!np || !gt || np > gt) {
-        emit_chunk(&gs->st, 0, body, len);
-        return;
-    }
+    if (!np || !gt || np > gt || gt >= inv_end) return;
     np += 6;
     const char *ne = strchr(np, '"');
-    if (!ne || ne > gt) {
-        emit_chunk(&gs->st, 0, body, len);
-        return;
-    }
+    if (!ne || ne > gt) return;
     sbuf_t fname; sb_init(&fname, 64);
     sb_append_n(&fname, np, (size_t)(ne - np));
     sbuf_t args; sb_init(&args, 256);
@@ -4414,13 +4406,12 @@ static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
 
     int n_params = 0;
     const char *cur = gt + 1;
-    const char *end = body + len;
-    while (cur < end) {
+    while (cur < inv_end) {
         const char *pt = strstr(cur, "<atem:parameter");
-        if (!pt || pt >= end) break;
+        if (!pt || pt >= inv_end) break;
         const char *pk = strstr(pt, "name=\"");
         const char *pgt = strchr(pt, '>');
-        if (!pk || !pgt || pk > pgt || pgt >= end) break;
+        if (!pk || !pgt || pk > pgt || pgt >= inv_end) break;
         pk += 6;
         const char *pke = strchr(pk, '"');
         if (!pke || pke > pgt) break;
@@ -4429,7 +4420,7 @@ static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
 
         const char *vs = pgt + 1;
         const char *ve = strstr(vs, "</atem:parameter>");
-        if (!ve || ve > end) ve = end;
+        if (!ve || ve > inv_end) ve = inv_end;
         if (n_params > 0) sb_append(&args, ",");
         sb_append_json_str(&args, pkey.data, pkey.len);
         sb_append(&args, ":");
@@ -4445,11 +4436,10 @@ static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
         }
         sb_free(&pkey);
         n_params++;
-        cur = (ve < end) ? (ve + 17) : end;
+        cur = (ve < inv_end) ? (ve + 17) : inv_end;
     }
     sb_append(&args, "}");
 
-    /* Reuse Qwen4 XML tool emission path via temporary <function=NAME>... or direct JSON emit */
     int idx = gs->st.n_tool_calls++;
     char call_id[64];
     snprintf(call_id, sizeof(call_id), "call_%lx_%d",
@@ -4473,15 +4463,20 @@ static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
         sb_append(&gs->st.acc_tool_calls_json, "}");
     }
     if (gs->st.stream) {
-        sbuf_t ev; sb_init(&ev, fname.len + args.len + 320);
+        sbuf_t ev; sb_init(&ev, fname.len + args.len + 384);
         if (!gs->st.is_anthropic) {
-            char hd[256];
-            snprintf(hd, sizeof(hd),
-                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-                "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"%s\","
+            char pfx[160];
+            snprintf(pfx, sizeof(pfx),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":",
+                gs->st.req_id, gs->st.created);
+            sb_append(&ev, pfx);
+            sb_append_json_str(&ev, gs->st.model, strlen(gs->st.model));
+            char mid[160];
+            snprintf(mid, sizeof(mid),
+                ",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":%d,\"id\":\"%s\","
                 "\"type\":\"function\",\"function\":{\"name\":",
-                gs->st.req_id, gs->st.created, gs->st.model, idx, call_id);
-            sb_append(&ev, hd);
+                idx, call_id);
+            sb_append(&ev, mid);
             sb_append_json_str(&ev, fname.data, fname.len);
             sb_append(&ev, ",\"arguments\":");
             sb_append_json_str(&ev, args.data, args.len);
@@ -4526,6 +4521,26 @@ static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
     sb_free(&args);
 }
 
+static void gl_emit_atem_block(gl_stream_t *gs, const char *body, size_t len)
+{
+    if (gl_is_atem_wrapper_only(body, len)) return;
+    const char *end = body + len;
+    const char *cur = body;
+    int emitted = 0;
+    while (cur < end) {
+        const char *inv = strstr(cur, "<atem:invoke");
+        if (!inv || inv >= end) break;
+        const char *inv_close = strstr(inv, "</atem:invoke>");
+        const char *inv_end = (inv_close && inv_close < end) ? inv_close : end;
+        gl_emit_one_atem_invoke(gs, inv, inv_end);
+        emitted++;
+        cur = (inv_close && inv_close < end) ? (inv_close + 14) : end;
+    }
+    if (emitted == 0) {
+        emit_chunk(&gs->st, 0, body, len);
+    }
+}
+
 static int gl_stream_token_cb(int32_t token_id, const char *piece, size_t piece_len,
                               int n_gen, double elapsed_sec, void *user_ctx)
 {
@@ -4539,12 +4554,16 @@ static int gl_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
     }
 
     if (token_id == gs->srv->tok_start || token_id == gs->srv->tok_eom || token_id == gs->srv->tok_eot) {
-        if (gs->in_atem && gs->atem_buf.len > 0) {
-            gl_emit_atem_block(gs, gs->atem_buf.data, gs->atem_buf.len);
-            gs->atem_buf.len = 0;
+        if (gs->atem_buf.len > 0) {
+            if (gs->in_atem || gs->ch == GL_CH_TOOL) {
+                gl_emit_atem_block(gs, gs->atem_buf.data, gs->atem_buf.len);
+            } else {
+                emit_chunk(&gs->st, 0, gs->atem_buf.data, gs->atem_buf.len);
+            }
+            gl_sbuf_reset(&gs->atem_buf);
             gs->in_atem = 0;
         }
-        gs->hdr.len = 0;
+        gl_sbuf_reset(&gs->hdr);
         gs->ch = GL_CH_WAIT_MSG;
         return gs->st.write_err ? 1 : 0;
     }
@@ -4552,22 +4571,23 @@ static int gl_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
     if (token_id == gs->srv->tok_msg) {
         if (gs->hdr.len > 0 && strstr(gs->hdr.data, "to=self") != NULL) {
             gs->ch = GL_CH_THINK;
-        } else if (gs->hdr.len > 0 && (strstr(gs->hdr.data, "to=user") != NULL ||
-                                       strstr(gs->hdr.data, "to=commentary") != NULL)) {
+        } else if (gs->hdr.len == 0 ||
+                   strstr(gs->hdr.data, "to=") == NULL ||
+                   strstr(gs->hdr.data, "to=user") != NULL ||
+                   strstr(gs->hdr.data, "to=commentary") != NULL) {
             gs->ch = GL_CH_TEXT;
         } else {
             gs->ch = GL_CH_TOOL;
         }
-        gs->hdr.len = 0;
+        gl_sbuf_reset(&gs->hdr);
         return 0;
     }
 
     if (gs->ch == GL_CH_WAIT_MSG) {
         sb_append_n(&gs->hdr, piece, piece_len);
-        /* Fallback if non-Harmony text streams without <|message|> */
         if (gs->hdr.len > 64 && strstr(gs->hdr.data, "to=") == NULL) {
             emit_chunk(&gs->st, 0, gs->hdr.data, gs->hdr.len);
-            gs->hdr.len = 0;
+            gl_sbuf_reset(&gs->hdr);
             gs->ch = GL_CH_TEXT;
         }
         return gs->st.write_err ? 1 : 0;
@@ -4578,25 +4598,90 @@ static int gl_stream_token_cb(int32_t token_id, const char *piece, size_t piece_
     }
 
     if (gs->ch == GL_CH_TOOL || gs->in_atem) {
-        sb_append_n(&gs->atem_buf, piece, piece_len);
+        if (piece_len > 0) sb_append_n(&gs->atem_buf, piece, piece_len);
         gs->in_atem = 1;
-        if (strstr(gs->atem_buf.data, "</atem:invoke>") != NULL) {
-            gl_emit_atem_block(gs, gs->atem_buf.data, gs->atem_buf.len);
-            gs->atem_buf.len = 0;
-            gs->in_atem = 0;
+        if (gs->atem_buf.len > 0 && gs->atem_buf.data) {
+            const char *close_fc = strstr(gs->atem_buf.data, "</atem:function_calls>");
+            if (close_fc != NULL) {
+                size_t blk_len = (size_t)(close_fc + 22 - gs->atem_buf.data);
+                size_t rem_len = gs->atem_buf.len - blk_len;
+                gl_emit_atem_block(gs, gs->atem_buf.data, blk_len);
+                if (rem_len > 0) {
+                    memmove(gs->atem_buf.data, gs->atem_buf.data + blk_len, rem_len);
+                    gs->atem_buf.len = rem_len;
+                    gs->atem_buf.data[rem_len] = '\0';
+                    if (gs->ch != GL_CH_TOOL && strstr(gs->atem_buf.data, "<atem:") == NULL) {
+                        size_t keep = gl_atem_tail_prefix_len(gs->atem_buf.data, gs->atem_buf.len);
+                        if (gs->atem_buf.len > keep) {
+                            emit_chunk(&gs->st, 0, gs->atem_buf.data, gs->atem_buf.len - keep);
+                        }
+                        if (keep > 0) {
+                            memmove(gs->atem_buf.data, gs->atem_buf.data + gs->atem_buf.len - keep, keep);
+                            gs->atem_buf.len = keep;
+                            gs->atem_buf.data[keep] = '\0';
+                        } else {
+                            gl_sbuf_reset(&gs->atem_buf);
+                        }
+                        gs->in_atem = 0;
+                    }
+                } else {
+                    gl_sbuf_reset(&gs->atem_buf);
+                    if (gs->ch != GL_CH_TOOL) gs->in_atem = 0;
+                }
+            } else {
+                const char *close_inv = strstr(gs->atem_buf.data, "</atem:invoke>");
+                if (close_inv != NULL && strstr(gs->atem_buf.data, "<atem:function_calls>") == NULL) {
+                    size_t blk_len = (size_t)(close_inv + 14 - gs->atem_buf.data);
+                    size_t rem_len = gs->atem_buf.len - blk_len;
+                    gl_emit_atem_block(gs, gs->atem_buf.data, blk_len);
+                    if (rem_len > 0) {
+                        memmove(gs->atem_buf.data, gs->atem_buf.data + blk_len, rem_len);
+                        gs->atem_buf.len = rem_len;
+                        gs->atem_buf.data[rem_len] = '\0';
+                    } else {
+                        gl_sbuf_reset(&gs->atem_buf);
+                    }
+                    if (gs->ch != GL_CH_TOOL) gs->in_atem = 0;
+                }
+            }
         }
         return gs->st.write_err ? 1 : 0;
     }
 
-    /* GL_CH_TEXT: check for inline <atem:function_calls> or <atem:invoke */
-    if (memchr(piece, '<', piece_len) != NULL) {
-        sb_append_n(&gs->atem_buf, piece, piece_len);
-        if (strstr(gs->atem_buf.data, "<atem:") != NULL) {
+    if (gs->atem_buf.len > 0 || memchr(piece, '<', piece_len) != NULL) {
+        if (piece_len > 0) sb_append_n(&gs->atem_buf, piece, piece_len);
+        const char *hit = gs->atem_buf.data ? strstr(gs->atem_buf.data, "<atem:") : NULL;
+        if (hit != NULL) {
+            size_t pre = (size_t)(hit - gs->atem_buf.data);
+            if (pre > 0) emit_chunk(&gs->st, 0, gs->atem_buf.data, pre);
+            size_t rem = gs->atem_buf.len - pre;
+            memmove(gs->atem_buf.data, hit, rem);
+            gs->atem_buf.len = rem;
+            gs->atem_buf.data[rem] = '\0';
             gs->in_atem = 1;
-            return 0;
+            const char *close_fc = strstr(gs->atem_buf.data, "</atem:function_calls>");
+            if (close_fc != NULL) {
+                size_t blk_len = (size_t)(close_fc + 22 - gs->atem_buf.data);
+                size_t tail_len = gs->atem_buf.len - blk_len;
+                gl_emit_atem_block(gs, gs->atem_buf.data, blk_len);
+                if (tail_len > 0) emit_chunk(&gs->st, 0, gs->atem_buf.data + blk_len, tail_len);
+                gl_sbuf_reset(&gs->atem_buf);
+                gs->in_atem = 0;
+            }
+            return gs->st.write_err ? 1 : 0;
         }
-        int rc = emit_chunk(&gs->st, 0, gs->atem_buf.data, gs->atem_buf.len);
-        gs->atem_buf.len = 0;
+        size_t keep = gl_atem_tail_prefix_len(gs->atem_buf.data, gs->atem_buf.len);
+        int rc = 0;
+        if (gs->atem_buf.len > keep) {
+            rc = emit_chunk(&gs->st, 0, gs->atem_buf.data, gs->atem_buf.len - keep);
+        }
+        if (keep > 0) {
+            memmove(gs->atem_buf.data, gs->atem_buf.data + gs->atem_buf.len - keep, keep);
+            gs->atem_buf.len = keep;
+            gs->atem_buf.data[keep] = '\0';
+        } else {
+            gl_sbuf_reset(&gs->atem_buf);
+        }
         return rc;
     }
     return emit_chunk(&gs->st, 0, piece, piece_len);
@@ -4625,6 +4710,12 @@ static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, in
 
     uint32_t max_ctx = glimmer_engine_max_ctx(srv->eng);
     int32_t *prompt_ids = malloc((size_t)max_ctx * sizeof(int32_t));
+    if (!prompt_ids) {
+        const char *err = "{\"error\":{\"message\":\"Out of memory\"}}";
+        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+        chat_req_free(&req);
+        return;
+    }
     size_t n_prompt = tokenize_glimmer_prompt(srv->eng, &req, enable_think, prompt_ids, max_ctx);
     if (n_prompt == 0 || n_prompt + 4 >= max_ctx) {
         free(prompt_ids);
@@ -4663,38 +4754,52 @@ static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, in
             "X-Accel-Buffering: no\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
-        send_all(fd, sse_hdr, strlen(sse_hdr));
-        if (is_anthropic) {
-            char ms[320];
-            snprintf(ms, sizeof(ms),
+        if (send_all(fd, sse_hdr, strlen(sse_hdr)) != 0) st->write_err = 1;
+        if (!st->write_err && is_anthropic) {
+            sbuf_t ms; sb_init(&ms, 384);
+            char pfx[192];
+            snprintf(pfx, sizeof(pfx),
                 "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"%s\","
-                "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"%s\","
-                "\"usage\":{\"input_tokens\":%zu,\"output_tokens\":0}}}\n\n",
-                st->req_id, st->model, n_prompt);
-            send_all(fd, ms, strlen(ms));
+                "\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":",
+                st->req_id);
+            sb_append(&ms, pfx);
+            sb_append_json_str(&ms, st->model, strlen(st->model));
+            char sfx[96];
+            snprintf(sfx, sizeof(sfx),
+                ",\"usage\":{\"input_tokens\":%zu,\"output_tokens\":0}}}\n\n", n_prompt);
+            sb_append(&ms, sfx);
+            if (send_all(fd, ms.data, ms.len) != 0) st->write_err = 1;
+            sb_free(&ms);
         }
     }
 
     glimmer_gen_stats_t gs = {0};
-    int rc = glimmer_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, gl_stream_token_cb, &gs_ctx, &gs);
+    int rc = st->write_err
+        ? -1
+        : glimmer_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, gl_stream_token_cb, &gs_ctx, &gs);
     free(prompt_ids);
 
-    if (!st->write_err) {
+    if (rc == 0 && !st->write_err) {
         if (gs_ctx.hdr.len > 0) emit_chunk(st, 0, gs_ctx.hdr.data, gs_ctx.hdr.len);
         if (gs_ctx.atem_buf.len > 0) {
-            if (gs_ctx.in_atem) gl_emit_atem_block(&gs_ctx, gs_ctx.atem_buf.data, gs_ctx.atem_buf.len);
-            else emit_chunk(st, 0, gs_ctx.atem_buf.data, gs_ctx.atem_buf.len);
+            if (gs_ctx.in_atem || gs_ctx.ch == GL_CH_TOOL) {
+                gl_emit_atem_block(&gs_ctx, gs_ctx.atem_buf.data, gs_ctx.atem_buf.len);
+            } else {
+                emit_chunk(st, 0, gs_ctx.atem_buf.data, gs_ctx.atem_buf.len);
+            }
         }
     }
 
-    pthread_mutex_lock(&srv->stats_mu);
-    srv->req_count++;
-    srv->total_prompt_toks += gs.prompt_tokens;
-    srv->total_cached_toks += gs.cached_tokens;
-    srv->total_gen_toks += (uint64_t)gs.gen_tokens;
-    srv->last_prefill_tps = gs.prefill_tps;
-    srv->last_decode_tps = gs.decode_tps;
-    pthread_mutex_unlock(&srv->stats_mu);
+    if (rc == 0) {
+        pthread_mutex_lock(&srv->stats_mu);
+        srv->req_count++;
+        srv->total_prompt_toks += gs.prompt_tokens;
+        srv->total_cached_toks += gs.cached_tokens;
+        srv->total_gen_toks += (uint64_t)gs.gen_tokens;
+        srv->last_prefill_tps = gs.prefill_tps;
+        srv->last_decode_tps = gs.decode_tps;
+        pthread_mutex_unlock(&srv->stats_mu);
+    }
 
     const char *fin = (st->n_tool_calls > 0 && gs.stop_reason == 1)
         ? (is_anthropic ? "tool_use" : "tool_calls")
@@ -4704,22 +4809,34 @@ static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, in
     if (rc != 0 && !req.stream) {
         const char *err = "{\"error\":{\"message\":\"Inference engine error\"}}";
         send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+    } else if (rc != 0 && req.stream && !st->write_err) {
+        const char *ev = is_anthropic
+            ? "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Inference engine error\"}}\n\n"
+            : "data: {\"error\":{\"message\":\"Inference engine error\"}}\n\ndata: [DONE]\n\n";
+        send_all(fd, ev, strlen(ev));
     } else if (req.stream && !st->write_err) {
         if (!is_anthropic) {
-            char tail[640];
-            snprintf(tail, sizeof(tail),
-                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":\"%s\","
-                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+            sbuf_t tl; sb_init(&tl, 768);
+            char pfx[160];
+            snprintf(pfx, sizeof(pfx),
+                "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%ld,\"model\":",
+                st->req_id, st->created);
+            sb_append(&tl, pfx);
+            sb_append_json_str(&tl, st->model, strlen(st->model));
+            char sfx[512];
+            snprintf(sfx, sizeof(sfx),
+                ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
                 "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu,"
                 "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
                 "\"mlx_asm_stats\":{\"prompt_tokens\":%zu,\"cached_tokens\":%zu,\"gen_tokens\":%d,"
                 "\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}\n\n"
                 "data: [DONE]\n\n",
-                st->req_id, st->created, st->model, fin,
-                gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+                fin, gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
                 gs.cached_tokens, gs.prompt_tokens, gs.cached_tokens, gs.gen_tokens,
                 gs.prefill_tps, gs.decode_tps, gs.accept_rate);
-            send_all(fd, tail, strlen(tail));
+            sb_append(&tl, sfx);
+            send_all(fd, tl.data, tl.len);
+            sb_free(&tl);
         } else {
             char tail[512];
             sbuf_t at; sb_init(&at, 512);
@@ -4739,14 +4856,15 @@ static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, in
             sb_free(&at);
         }
     } else if (!req.stream) {
-        sbuf_t resp; sb_init(&resp, st->acc_content.len + st->acc_think.len + st->acc_tool_calls_json.len + 640);
+        sbuf_t resp; sb_init(&resp, st->acc_content.len + st->acc_think.len + st->acc_tool_calls_json.len + 768);
         if (!is_anthropic) {
-            char h[256];
-            snprintf(h, sizeof(h),
-                "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":\"%s\","
-                "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":",
-                st->req_id, st->created, st->model);
-            sb_append(&resp, h);
+            char pfx[160];
+            snprintf(pfx, sizeof(pfx),
+                "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":",
+                st->req_id, st->created);
+            sb_append(&resp, pfx);
+            sb_append_json_str(&resp, st->model, strlen(st->model));
+            sb_append(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
             if (st->acc_content.len > 0 || st->n_tool_calls == 0) {
                 sb_append_json_str(&resp, st->acc_content.data, st->acc_content.len);
             } else {
@@ -4773,11 +4891,13 @@ static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, in
                 gs.prefill_tps, gs.decode_tps, gs.accept_rate);
             sb_append(&resp, t);
         } else {
-            char h[256];
-            snprintf(h, sizeof(h),
-                "{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"%s\",\"content\":[",
-                st->req_id, st->model);
-            sb_append(&resp, h);
+            char pfx[160];
+            snprintf(pfx, sizeof(pfx),
+                "{\"id\":\"%s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":",
+                st->req_id);
+            sb_append(&resp, pfx);
+            sb_append_json_str(&resp, st->model, strlen(st->model));
+            sb_append(&resp, ",\"content\":[");
             int need_comma = 0;
             if (st->acc_think.len > 0) {
                 sb_append(&resp, "{\"type\":\"thinking\",\"thinking\":");
@@ -4829,6 +4949,8 @@ static void *gl_conn_thread(void *arg)
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval rtv = { 30, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
 
     size_t cap = 65536, len = 0;
     char *buf = malloc(cap);
@@ -4844,6 +4966,7 @@ static void *gl_conn_thread(void *arg)
             buf = nb;
         }
         ssize_t n = recv(fd, buf + len, cap - len - 1, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         len += (size_t)n;
         buf[len] = '\0';
@@ -4880,10 +5003,16 @@ static void *gl_conn_thread(void *arg)
     }
     while (len < total_need) {
         ssize_t n = recv(fd, buf + len, total_need - len, 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         len += (size_t)n;
     }
-    buf[len] = '\0';
+    if (len < total_need) {
+        const char *e = "{\"error\":\"Truncated request body\"}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", e, strlen(e));
+        free(buf); close(fd); return NULL;
+    }
+    buf[total_need] = '\0';
 
     char method[16] = {0}, path[256] = {0};
     sscanf(buf, "%15s %255s", method, path);
@@ -5014,6 +5143,7 @@ int mlxasm_serve_glimmer(const char *model_dir, const char *shader_path, const c
             break;
         }
         gl_conn_arg_t *ca = malloc(sizeof(gl_conn_arg_t));
+        if (!ca) { close(cfd); continue; }
         ca->srv = &srv;
         ca->fd = cfd;
         pthread_t th;

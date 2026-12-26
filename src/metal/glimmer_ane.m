@@ -7,15 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-
-/* ============================================================================
- * Minimal Protobuf Encoder for CoreML Model + MILSpec.Program
- * ============================================================================ */
+#include <unistd.h>
 
 typedef struct {
     uint8_t *data;
     size_t   len;
     size_t   cap;
+    int      oom;
 } ane_pb_t;
 
 static void ane_pb_init(ane_pb_t *b, size_t cap)
@@ -23,6 +21,7 @@ static void ane_pb_init(ane_pb_t *b, size_t cap)
     b->cap = cap ? cap : 1024;
     b->data = (uint8_t *)malloc(b->cap);
     b->len = 0;
+    b->oom = (b->data == NULL);
 }
 
 static void ane_pb_free(ane_pb_t *b)
@@ -30,18 +29,24 @@ static void ane_pb_free(ane_pb_t *b)
     free(b->data);
     b->data = NULL;
     b->len = b->cap = 0;
+    b->oom = 0;
 }
 
 static void ane_pb_ensure(ane_pb_t *b, size_t extra)
 {
-    if (b->len + extra <= b->cap) return;
-    while (b->cap < b->len + extra) b->cap *= 2;
-    b->data = (uint8_t *)realloc(b->data, b->cap);
+    if (b->oom || b->len + extra <= b->cap) return;
+    size_t ncap = b->cap ? b->cap : 1024;
+    while (ncap < b->len + extra) ncap *= 2;
+    uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
+    if (!nd) { b->oom = 1; return; }
+    b->data = nd;
+    b->cap = ncap;
 }
 
 static void ane_pb_raw(ane_pb_t *b, const void *p, size_t n)
 {
     ane_pb_ensure(b, n);
+    if (b->oom) return;
     memcpy(b->data + b->len, p, n);
     b->len += n;
 }
@@ -49,6 +54,7 @@ static void ane_pb_raw(ane_pb_t *b, const void *p, size_t n)
 static void ane_pb_varint(ane_pb_t *b, uint64_t v)
 {
     ane_pb_ensure(b, 10);
+    if (b->oom) return;
     while (v >= 0x80) {
         b->data[b->len++] = (uint8_t)((v & 0x7F) | 0x80);
         v >>= 7;
@@ -453,7 +459,9 @@ static NSData *ane_build_tiled_ffn_spec(uint32_t T, uint32_t H, uint32_t FF_tile
     ane_pb_msg(&model, 2, &desc);
     ane_pb_msg(&model, 502, &prog);
 
-    NSData *res = [NSData dataWithBytes:model.data length:model.len];
+    NSData *res = (blk.oom || fn.oom || prog.oom || desc.oom || model.oom)
+        ? nil
+        : [NSData dataWithBytes:model.data length:model.len];
     ane_pb_free(&blk);
     ane_pb_free(&fn);
     ane_pb_free(&prog);
@@ -461,10 +469,6 @@ static NSData *ane_build_tiled_ffn_spec(uint32_t T, uint32_t H, uint32_t FF_tile
     ane_pb_free(&model);
     return res;
 }
-
-/* ============================================================================
- * Zero-Copy IOSurface <-> MLMultiArray <-> MTLBuffer Wrapper
- * ============================================================================ */
 
 @interface GlimmerAneBuf : NSObject
 @property (nonatomic, strong) MLMultiArray *arr;
@@ -495,16 +499,25 @@ static GlimmerAneBuf *ane_make_buf(id<MTLDevice> dev, NSArray<NSNumber *> *shape
     size_t exp_bpr = (size_t)w * (is_int8 ? 1u : 2u);
     void *base = IOSurfaceGetBaseAddress(surf);
     size_t alloc_sz = IOSurfaceGetAllocSize(surf);
-    if (!base || bpr != exp_bpr || alloc_sz < bpr * (size_t)h) {
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    if (pg == 0) pg = 16384;
+    if (!base || bpr != exp_bpr || alloc_sz < bpr * (size_t)h ||
+        ((uintptr_t)base & (pg - 1u)) != 0u || (alloc_sz & (pg - 1u)) != 0u) {
         CVPixelBufferRelease(pb);
         return nil;
     }
 
+    CVPixelBufferRetain(pb);
     id<MTLBuffer> mtl = [dev newBufferWithBytesNoCopy:base
                                                length:(NSUInteger)alloc_sz
                                               options:MTLResourceStorageModeShared
-                                          deallocator:nil];
+                                          deallocator:^(void *ptr, NSUInteger len) {
+                                              (void)ptr;
+                                              (void)len;
+                                              CVPixelBufferRelease(pb);
+                                          }];
     if (!mtl) {
+        CVPixelBufferRelease(pb);
         CVPixelBufferRelease(pb);
         return nil;
     }
@@ -521,7 +534,7 @@ static GlimmerAneBuf *ane_make_buf(id<MTLDevice> dev, NSArray<NSNumber *> *shape
 
 static MLModel *ane_compile_or_load(uint32_t T, uint32_t H, uint32_t FF_tile, uint32_t n_tiles)
 {
-    NSString *cacheDir = @"/tmp/mlx-asm-ane-cache";
+    NSString *cacheDir = [NSString stringWithFormat:@"/tmp/mlx-asm-ane-cache-%u", (unsigned)getuid()];
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
 
@@ -538,12 +551,15 @@ static MLModel *ane_compile_or_load(uint32_t T, uint32_t H, uint32_t FF_tile, ui
         [fm removeItemAtPath:compiledPath error:nil];
     }
 
-    NSString *specPath = [NSString stringWithFormat:@"%@/ffn_i8_v1_H%u_FF%ux%u_T%u.mlmodel",
-                          cacheDir, H, FF_tile, n_tiles, T];
+    NSString *specPath = [NSString stringWithFormat:@"%@/ffn_i8_v1_H%u_FF%ux%u_T%u_%d.mlmodel",
+                          cacheDir, H, FF_tile, n_tiles, T, (int)getpid()];
     NSData *spec = ane_build_tiled_ffn_spec(T, H, FF_tile, n_tiles);
-    if (![spec writeToFile:specPath atomically:YES]) return nil;
+    if (!spec || ![spec writeToFile:specPath atomically:YES]) return nil;
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     NSURL *tmpCompiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:specPath] error:&err];
+#pragma clang diagnostic pop
     [fm removeItemAtPath:specPath error:nil];
     if (!tmpCompiled) {
         fprintf(stderr, "glimmer_ane: compile T=%u failed: %s\n", T,
@@ -585,8 +601,14 @@ static MLModel *ane_compile_or_load(uint32_t T, uint32_t H, uint32_t FF_tile, ui
 
 + (nullable instancetype)createWithDevice:(id<MTLDevice>)dev H:(uint32_t)H FF:(uint32_t)FF
 {
+    const char *en = getenv("MLXASM_ENABLE_ANE");
+    if (!en || atoi(en) <= 0) return nil;
     const char *dis = getenv("MLXASM_DISABLE_ANE");
     if (dis && atoi(dis) > 0) return nil;
+    if (@available(macOS 26.0, *)) {
+    } else {
+        return nil;
+    }
     if (!dev || H < 256u || (H & 63u) != 0u || FF < 2048u || (FF & 63u) != 0u) return nil;
 
     double share = 0.385;
@@ -679,10 +701,20 @@ static MLModel *ane_compile_or_load(uint32_t T, uint32_t H, uint32_t FF_tile, ui
     ac->_opts512 = [MLPredictionOptions new];
     ac->_opts512.outputBackings = @{ @"y": ac->_y512.arr };
 
-    /* Warmup once so CoreML/ANE runtime pipelines are hot before first request */
     NSError *werr = nil;
-    [ac->_m512 predictionFromFeatures:ac->_fp512[0] options:ac->_opts512 error:&werr];
-    [ac->_m256 predictionFromFeatures:ac->_fp256[0] options:ac->_opts256 error:&werr];
+    id<MLFeatureProvider> w512 = [ac->_m512 predictionFromFeatures:ac->_fp512[0] options:ac->_opts512 error:&werr];
+    if (!w512 || werr) {
+        fprintf(stderr, "glimmer_ane: warmup T=512 failed: %s\n",
+                werr ? werr.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
+    werr = nil;
+    id<MLFeatureProvider> w256 = [ac->_m256 predictionFromFeatures:ac->_fp256[0] options:ac->_opts256 error:&werr];
+    if (!w256 || werr) {
+        fprintf(stderr, "glimmer_ane: warmup T=256 failed: %s\n",
+                werr ? werr.localizedDescription.UTF8String : "unknown");
+        return nil;
+    }
     return ac;
 }
 
@@ -699,12 +731,12 @@ static MLModel *ane_compile_or_load(uint32_t T, uint32_t H, uint32_t FF_tile, ui
 - (id<MTLBuffer>)xBufForT:(uint32_t)T { return (T <= 256u) ? _x256.mtl : _x512.mtl; }
 - (id<MTLBuffer>)yBufForT:(uint32_t)T { return (T <= 256u) ? _y256.mtl : _y512.mtl; }
 
-- (id<MTLBuffer>)wgBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return _wg[slot & 1u][tile].mtl; }
-- (id<MTLBuffer>)wuBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return _wu[slot & 1u][tile].mtl; }
-- (id<MTLBuffer>)wdBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return _wd[slot & 1u][tile].mtl; }
-- (id<MTLBuffer>)sgBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return _sg[slot & 1u][tile].mtl; }
-- (id<MTLBuffer>)suBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return _su[slot & 1u][tile].mtl; }
-- (id<MTLBuffer>)sdBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return _sd[slot & 1u][tile].mtl; }
+- (id<MTLBuffer>)wgBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return (tile < n_tiles) ? _wg[slot & 1u][tile].mtl : nil; }
+- (id<MTLBuffer>)wuBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return (tile < n_tiles) ? _wu[slot & 1u][tile].mtl : nil; }
+- (id<MTLBuffer>)wdBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return (tile < n_tiles) ? _wd[slot & 1u][tile].mtl : nil; }
+- (id<MTLBuffer>)sgBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return (tile < n_tiles) ? _sg[slot & 1u][tile].mtl : nil; }
+- (id<MTLBuffer>)suBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return (tile < n_tiles) ? _su[slot & 1u][tile].mtl : nil; }
+- (id<MTLBuffer>)sdBufForSlot:(uint32_t)slot tile:(uint32_t)tile { return (tile < n_tiles) ? _sd[slot & 1u][tile].mtl : nil; }
 
 - (void)evalAsyncForT:(uint32_t)T slot:(uint32_t)slot group:(dispatch_group_t)grp ok:(int *)outOk
 {

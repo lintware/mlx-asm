@@ -147,6 +147,10 @@ int glimmer_test_affine_op_off(glimmer_test_ctx_t *ctx, int bits, int group_size
                                const uint32_t *w_packed, const void *scales, const void *biases,
                                const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
                                uint32_t w_byte_off, uint32_t s_byte_off);
+int glimmer_test_affine_h_op_off(glimmer_test_ctx_t *ctx, int bits, int group_size, int scale_dtype,
+                                 const uint32_t *w_packed, const void *scales, const void *biases,
+                                 const float *x, float *y, uint32_t N, uint32_t K, uint32_t T,
+                                 uint32_t w_byte_off, uint32_t s_byte_off);
 int glimmer_test_affine_embed(glimmer_test_ctx_t *ctx, int bits, int group_size, int scale_dtype,
                               const uint32_t *w_packed, const void *scales, const void *biases,
                               const int32_t *tokens, float *out, uint32_t T, uint32_t vocab, uint32_t hidden);

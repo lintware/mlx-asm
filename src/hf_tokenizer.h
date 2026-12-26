@@ -14,6 +14,7 @@ typedef struct {
 
 typedef struct {
     uint32_t          vocab_size;
+    uint32_t          tok_cap;
     int32_t           bos_id;
     int32_t           eos_id;
     int32_t           pad_id;

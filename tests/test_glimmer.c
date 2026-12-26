@@ -109,26 +109,40 @@ typedef struct {
 
 static int write_safetensors_file_mod(const char *path, const st_write_entry_t *entries, size_t n, uint64_t target_mod4)
 {
-    char *hdr = malloc(262144);
+    const size_t cap = 262144;
+    char *hdr = malloc(cap);
     if (!hdr) return -1;
     size_t pos = 0;
-    pos += (size_t)snprintf(hdr + pos, 262144 - pos, "{");
+    int wr = snprintf(hdr + pos, cap - pos, "{");
+    if (wr < 0 || (size_t)wr >= cap - pos) { free(hdr); return -1; }
+    pos += (size_t)wr;
     uint64_t off = 0;
     for (size_t i = 0; i < n; i++) {
         const st_write_entry_t *e = &entries[i];
-        pos += (size_t)snprintf(hdr + pos, 262144 - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
-                                i ? "," : "", e->name, e->dtype);
+        wr = snprintf(hdr + pos, cap - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                      i ? "," : "", e->name, e->dtype);
+        if (wr < 0 || (size_t)wr >= cap - pos) { free(hdr); return -1; }
+        pos += (size_t)wr;
         for (uint32_t d = 0; d < e->ndim; d++) {
-            pos += (size_t)snprintf(hdr + pos, 262144 - pos, "%s%llu",
-                                    d ? "," : "", (unsigned long long)e->shape[d]);
+            wr = snprintf(hdr + pos, cap - pos, "%s%llu",
+                          d ? "," : "", (unsigned long long)e->shape[d]);
+            if (wr < 0 || (size_t)wr >= cap - pos) { free(hdr); return -1; }
+            pos += (size_t)wr;
         }
         uint64_t end_off = off + (uint64_t)e->nbytes;
-        pos += (size_t)snprintf(hdr + pos, 262144 - pos, "],\"data_offsets\":[%llu,%llu]}",
-                                (unsigned long long)off, (unsigned long long)end_off);
+        wr = snprintf(hdr + pos, cap - pos, "],\"data_offsets\":[%llu,%llu]}",
+                      (unsigned long long)off, (unsigned long long)end_off);
+        if (wr < 0 || (size_t)wr >= cap - pos) { free(hdr); return -1; }
+        pos += (size_t)wr;
         off = end_off;
     }
-    pos += (size_t)snprintf(hdr + pos, 262144 - pos, "}");
-    while (((8ULL + pos) & 3ULL) != (target_mod4 & 3ULL)) hdr[pos++] = ' ';
+    wr = snprintf(hdr + pos, cap - pos, "}");
+    if (wr < 0 || (size_t)wr >= cap - pos) { free(hdr); return -1; }
+    pos += (size_t)wr;
+    while (((8ULL + pos) & 3ULL) != (target_mod4 & 3ULL)) {
+        if (pos >= cap) { free(hdr); return -1; }
+        hdr[pos++] = ' ';
+    }
 
     FILE *f = fopen(path, "wb");
     if (!f) { free(hdr); return -1; }
@@ -234,8 +248,39 @@ static void test_safetensors_extended(void)
     }
     CHECK(st_model_open(&m, pbad) != 0);
 
+    {
+        char bdir[] = "/tmp/test_glimmer_st_bad_XXXXXX";
+        if (mkdtemp(bdir)) {
+            char bidx[512];
+            snprintf(bidx, sizeof(bidx), "%s/model.safetensors.index.json", bdir);
+            FILE *bf = fopen(bidx, "wb");
+            if (bf) {
+                fprintf(bf, "{\"weight_map\":{\"x\":\".\"}}");
+                fclose(bf);
+            }
+            CHECK(st_model_open(&m, bdir) != 0);
+
+            bf = fopen(bidx, "wb");
+            if (bf) {
+                fprintf(bf, "{\"weight_map\":{\"x\":\"../escape.safetensors\"}}");
+                fclose(bf);
+            }
+            CHECK(st_model_open(&m, bdir) != 0);
+
+            bf = fopen(bidx, "wb");
+            if (bf) {
+                fprintf(bf, "{\"weight_map\":{\"x\":");
+                fclose(bf);
+            }
+            CHECK(st_model_open(&m, bdir) != 0);
+            rm_rf_tmp(bdir);
+        } else {
+            CHECK(0);
+        }
+    }
+
     rm_rf_tmp(dir);
-    printf("[test] safetensors U32/U16/I64/BOOL + index + overflow check: ok\n");
+    printf("[test] safetensors U32/U16/I64/BOOL + index + overflow/bad-index check: ok\n");
 }
 
 static void test_hf_tokenizer_synthetic_and_real(void)
@@ -247,17 +292,15 @@ static void test_hf_tokenizer_synthetic_and_real(void)
     snprintf(tpath, sizeof(tpath), "%s/tokenizer.json", dir);
     snprintf(cpath, sizeof(cpath), "%s/tokenizer_config.json", dir);
 
-    /* Build a ByteLevel BPE vocab covering all 256 byte tokens + merged tokens + special tokens */
-    hf_tokenizer_t dummy;
-    memset(&dummy, 0, sizeof(dummy));
-    /* Use GPT-2 byte->utf8 mapping via a quick helper */
     FILE *ft = fopen(tpath, "wb");
     CHECK(ft != NULL);
     if (ft) {
         fprintf(ft, "{\"version\":\"1.0\",\"added_tokens\":["
                     "{\"id\":260,\"content\":\"<|bos|>\",\"special\":true},"
                     "{\"id\":261,\"content\":\"<|eos|>\",\"special\":true},"
-                    "{\"id\":262,\"content\":\"<|eot|>\",\"special\":true}"
+                    "{\"id\":262,\"content\":\"<|eot|>\",\"special\":true},"
+                    "{\"id\":263,\"content\":\"<|normal|>\",\"special\":false},"
+                    "{\"id\":264,\"content\":\"ab\",\"special\":true}"
                     "],\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{");
         int extra = 256;
         for (int b = 0; b < 256; b++) {
@@ -265,9 +308,8 @@ static void test_hf_tokenizer_synthetic_and_real(void)
                      ? b : extra++;
             fprintf(ft, "%s\"\\u%04x\":%d", b ? "," : "", (unsigned)cp, b);
         }
-        /* Merged words: "he", "llo", "hello", "Ġw", "Ġwo", "Ġwor", "Ġworl", "Ġworld" */
-        fprintf(ft, ",\"he\":256,\"ll\":257,\"hel\":258,\"hello\":259");
-        fprintf(ft, "},\"merges\":[[\"h\",\"e\"],\"l l\",\"he l\",\"hel l\"]}}");
+        fprintf(ft, ",\"he\":256,\"ll\":257,\"hel\":258,\"hello\":259,\"ab\":264");
+        fprintf(ft, "},\"merges\":[[\"h\",\"e\"],\"l l\",\"he l\",\"hel l\",[\"a\",\"b\"]]}}");
         fclose(ft);
     }
     FILE *fc = fopen(cpath, "wb");
@@ -282,6 +324,8 @@ static void test_hf_tokenizer_synthetic_and_real(void)
     CHECK(hf_tokenizer_is_eos(&tok, 261) == 1);
     CHECK(hf_tokenizer_is_eos(&tok, 262) == 1);
     CHECK(hf_tokenizer_is_eos(&tok, 260) == 0);
+    CHECK(tok.tok_special[260] == 1 && tok.tok_special[263] == 0 && tok.tok_special[264] == 1);
+    CHECK(hf_tokenizer_encode(&tok, "hello", 5, NULL, 16, 0) == 0);
 
     const char *msg = "<|bos|>hello world!<|eot|>";
     int32_t ids[64];
@@ -289,14 +333,38 @@ static void test_hf_tokenizer_synthetic_and_real(void)
     CHECK(n > 0 && ids[0] == 260 && ids[n - 1] == 262);
     char dec[256];
     size_t dn = 0;
-    for (size_t i = 0; i < n && dn < sizeof(dec); i++) {
-        dn += hf_tokenizer_decode_piece(&tok, ids[i], dec + dn, sizeof(dec) - dn);
+    for (size_t i = 0; i < n && dn + 1 < sizeof(dec); i++) {
+        dn += hf_tokenizer_decode_piece(&tok, ids[i], dec + dn, sizeof(dec) - 1 - dn);
     }
     dec[dn] = '\0';
     CHECK(strcmp(dec, msg) == 0);
+
+    size_t na = hf_tokenizer_encode(&tok, "ab", 2, ids, 64, 0);
+    CHECK(na == 2);
+    for (size_t i = 0; i < na; i++) CHECK(ids[i] != 264);
+
+    size_t ns = hf_tokenizer_encode(&tok, "<|bos|>", 7, ids, 64, 0);
+    CHECK(ns > 1);
+    for (size_t i = 0; i < ns; i++) CHECK(ids[i] != 260);
     hf_tokenizer_free(&tok);
+
+    fc = fopen(cpath, "wb");
+    if (fc) {
+        fprintf(fc, "{\"bos_token\":\"unterminated");
+        fclose(fc);
+    }
+    CHECK(hf_tokenizer_load(&tok, dir) == 0);
+    hf_tokenizer_free(&tok);
+
+    ft = fopen(tpath, "wb");
+    if (ft) {
+        fprintf(ft, "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"ab\":2},\"merges\":[[\"a\",\"b\"] \"garbage\"]}}");
+        fclose(ft);
+    }
+    CHECK(hf_tokenizer_load(&tok, dir) != 0);
+
     rm_rf_tmp(dir);
-    printf("[test] hf_tokenizer synthetic (string+array merges, eos array, roundtrip): ok\n");
+    printf("[test] hf_tokenizer synthetic (merges, allow_special=0, special:false, malformed cfg/merges): ok\n");
 
     /* Real 30B checkpoint tokenizer + header-only inspection (opt-in via env vars for CI) */
     const char *real_model = getenv("MLXASM_GLIMMER_MODEL_DIR");
@@ -327,8 +395,8 @@ static void test_hf_tokenizer_synthetic_and_real(void)
             CHECK(tn > 0);
             char out[1024];
             size_t on = 0;
-            for (size_t i = 0; i < tn && on < sizeof(out); i++) {
-                on += hf_tokenizer_decode_piece(&rtok, tids[i], out + on, sizeof(out) - on);
+            for (size_t i = 0; i < tn && on + 1 < sizeof(out); i++) {
+                on += hf_tokenizer_decode_piece(&rtok, tids[i], out + on, sizeof(out) - 1 - on);
             }
             out[on] = '\0';
             CHECK(strcmp(out, cases[c]) == 0);
@@ -790,7 +858,74 @@ static void test_metal_kernel_parity(void)
         printf("  affine4_n16_sb_h   max_abs_diff=%.2e (T=8, w_off=0..1)\n", max_sb);
         CHECK(max_sb < 5e-3);
 
+        uint32_t h_ts[5] = { 1u, 8u, 12u, 40u, 64u };
+        double max_af4_h = 0.0;
+        for (int ti = 0; ti < 5; ti++) {
+            uint32_t t_cur = h_ts[ti];
+            for (uint32_t c = 0; c < 3u; c++) {
+                uint32_t wo = (c == 2u) ? 1u : 0u;
+                uint32_t so = (c == 0u) ? 0u : 1u;
+                CHECK(glimmer_test_affine_h_op_off(tc, 4, gs, 0, W, S, B, X, got, N, K, t_cur, wo, so) == 0);
+                double d = max_abs_diff_f32(ref, got, (size_t)t_cur * N);
+                if (d > max_af4_h) max_af4_h = d;
+            }
+        }
+        printf("  affine4_h_paths    max_abs_diff=%.2e (T=1/8/12/40/64, aligned+unaligned)\n", max_af4_h);
+        CHECK(max_af4_h < 6e-3);
+
         free(W); free(S); free(B); free(X); free(ref); free(got);
+    }
+
+    {
+        uint32_t N = 128, K = 256, gs = 64, Tmax = 40;
+        uint32_t *W = malloc((size_t)N * (K / 4u) * sizeof(uint32_t));
+        uint16_t *S = malloc((size_t)N * (K / gs) * sizeof(uint16_t));
+        uint16_t *B = malloc((size_t)N * (K / gs) * sizeof(uint16_t));
+        float *X = malloc((size_t)Tmax * K * sizeof(float));
+        float *ref = calloc((size_t)Tmax * N, sizeof(float));
+        float *got = calloc((size_t)Tmax * N, sizeof(float));
+        for (size_t i = 0; i < (size_t)N * (K / 4u); i++) W[i] = next_u32();
+        for (size_t i = 0; i < (size_t)N * (K / gs); i++) {
+            S[i] = f32_to_bf16(next_f32(0.01f));
+            B[i] = f32_to_bf16(next_f32(0.1f));
+        }
+        for (size_t i = 0; i < (size_t)Tmax * K; i++) X[i] = next_f32(1.0f);
+        for (uint32_t t = 0; t < Tmax; t++) {
+            ref_affine_matvec(8, gs, 0, W, S, B, X + (size_t)t * K, ref + (size_t)t * N, N, K);
+        }
+        uint32_t ts8[4] = { 1u, 8u, 12u, 40u };
+        double max_af8_h = 0.0;
+        for (int ti = 0; ti < 4; ti++) {
+            uint32_t t_cur = ts8[ti];
+            for (uint32_t c = 0; c < 3u; c++) {
+                uint32_t wo = (c == 2u) ? 1u : 0u;
+                uint32_t so = (c == 0u) ? 0u : 1u;
+                CHECK(glimmer_test_affine_h_op_off(tc, 8, gs, 0, W, S, B, X, got, N, K, t_cur, wo, so) == 0);
+                double d = max_abs_diff_f32(ref, got, (size_t)t_cur * N);
+                if (d > max_af8_h) max_af8_h = d;
+            }
+        }
+        printf("  affine8_g64_h      max_abs_diff=%.2e (T=1/8/12/40, w0s1+unaligned)\n", max_af8_h);
+        CHECK(max_af8_h < 8e-3);
+        free(W); free(S); free(B); free(X); free(ref); free(got);
+    }
+
+    {
+        uint32_t q_pos = 3, nh = 4, nkvh = 2, hd = 128;
+        uint32_t n_ctx = q_pos + 1u;
+        float *q = malloc(nh * hd * sizeof(float));
+        float *kc = malloc(n_ctx * nkvh * hd * sizeof(float));
+        float *vc = malloc(n_ctx * nkvh * hd * sizeof(float));
+        float *gate = malloc(nh * hd * sizeof(float));
+        float *ref = calloc(nh * hd, sizeof(float)), *got = calloc(nh * hd, sizeof(float));
+        for (uint32_t i = 0; i < nh * hd; i++) { q[i] = next_f32(1.0f); gate[i] = next_f32(2.0f); }
+        for (uint32_t i = 0; i < n_ctx * nkvh * hd; i++) { kc[i] = next_f32(1.0f); vc[i] = next_f32(1.0f); }
+        ref_gated_attn(q, kc, vc, gate, ref, q_pos, nh, nkvh, hd, 0);
+        CHECK(glimmer_test_gated_attn_sk(tc, q, kc, vc, gate, got, q_pos, nh, nkvh, hd, 0, 8u) == 0);
+        double dsk = max_abs_diff_f32(ref, got, nh * hd);
+        printf("  gated_attn_sk_edge max_abs_diff=%.2e (q_pos=3, n_splits=8)\n", dsk);
+        CHECK(dsk < 1e-2);
+        free(q); free(kc); free(vc); free(gate); free(ref); free(got);
     }
 
     /* 13. fq4 ks4/t16/gemm FP16-activation kernels (T=8, T=12, w_off=0..1) */
@@ -958,7 +1093,8 @@ static void test_synthetic_end_to_end(void)
 {
     char tdir[] = "/tmp/test_glimmer_m_XXXXXX";
     char ddir[] = "/tmp/test_glimmer_d_XXXXXX";
-    if (!mkdtemp(tdir) || !mkdtemp(ddir)) { CHECK(0); return; }
+    if (!mkdtemp(tdir)) { CHECK(0); return; }
+    if (!mkdtemp(ddir)) { rm_rf_tmp(tdir); CHECK(0); return; }
 
     const uint32_t H = 64, FF = 128, NH = 4, NKVH = 2, HD = 16, V = 64, GS = 32, NL = 4, SW = 4;
     const uint32_t Qw = NH * HD, KVw = NKVH * HD;
@@ -968,6 +1104,7 @@ static void test_synthetic_end_to_end(void)
         char cp[512];
         snprintf(cp, sizeof(cp), "%s/config.json", tdir);
         FILE *f = fopen(cp, "wb");
+        if (!f) { rm_rf_tmp(tdir); rm_rf_tmp(ddir); CHECK(0); return; }
         fprintf(f,
             "{\"architectures\":[\"MuseGlimmerForConditionalGeneration\"],"
             "\"model_type\":\"muse_glimmer\","
@@ -1065,6 +1202,7 @@ static void test_synthetic_end_to_end(void)
         char cp[512], pp[512];
         snprintf(cp, sizeof(cp), "%s/config.json", ddir);
         FILE *f = fopen(cp, "wb");
+        if (!f) { free(ents); free(ptrs); rm_rf_tmp(tdir); rm_rf_tmp(ddir); CHECK(0); return; }
         fprintf(f,
             "{\"architectures\":[\"DFlash2DraftModel\"],\"hidden_size\":%u,"
             "\"intermediate_size\":%u,\"num_hidden_layers\":%u,"
@@ -1079,6 +1217,7 @@ static void test_synthetic_end_to_end(void)
 
         snprintf(pp, sizeof(pp), "%s/packed_quant_config.json", ddir);
         FILE *pf = fopen(pp, "wb");
+        if (!pf) { free(ents); free(ptrs); rm_rf_tmp(tdir); rm_rf_tmp(ddir); CHECK(0); return; }
         fprintf(pf, "{\"quant_method\":\"fractional_q4\",\"group_size\":%u}", DGS);
         fclose(pf);
     }

@@ -580,19 +580,33 @@ static void nc_radix_touch_path(nc_radix_cache_t *rc, nc_radix_node_t *n)
 nc_radix_cache_t *nc_radix_create(const nc_radix_hw_t *hw)
 {
     if (!hw || hw->max_ctx == 0) return NULL;
+    if (hw->n_kv_bufs < 0 || hw->n_kv_bufs > NC_RADIX_MAX_KV_BUFS) return NULL;
+    if (hw->n_gdp < 0 || hw->n_gdp > NC_RADIX_MAX_GDP) return NULL;
     nc_radix_cache_t *rc = (nc_radix_cache_t *)calloc(1, sizeof(nc_radix_cache_t));
     if (!rc) return NULL;
     rc->hw = *hw;
 
     size_t pbytes = 0;
     for (int b = 0; b < hw->n_kv_bufs; b++) {
+        size_t stride = hw->kv_bufs[b].stride;
+        if (stride > (SIZE_MAX - 64) / (size_t)NC_RADIX_PAGE_TOKENS) {
+            nc_radix_destroy(rc);
+            return NULL;
+        }
+        size_t add = nc_align64((size_t)NC_RADIX_PAGE_TOKENS * stride);
+        if (pbytes > SIZE_MAX - add) {
+            nc_radix_destroy(rc);
+            return NULL;
+        }
         rc->buf_page_off[b] = pbytes;
-        pbytes += nc_align64((size_t)NC_RADIX_PAGE_TOKENS * hw->kv_bufs[b].stride);
+        pbytes += add;
     }
     rc->page_bytes = pbytes;
 
     size_t max_kv = hw->max_kv_bytes ? hw->max_kv_bytes : (1024ULL * 1024ULL * 1024ULL);
-    int max_pages = (pbytes > 0) ? (int)(max_kv / pbytes) : 0;
+    size_t max_pages_sz = (pbytes > 0) ? (max_kv / pbytes) : 0;
+    if (max_pages_sz > (size_t)INT32_MAX) max_pages_sz = (size_t)INT32_MAX;
+    int max_pages = (int)max_pages_sz;
     if (pbytes > 0 && max_pages < 16) max_pages = 16;
     rc->max_pages = max_pages;
     rc->max_slabs = (max_pages + NC_RADIX_SLAB_PAGES - 1) / NC_RADIX_SLAB_PAGES;
