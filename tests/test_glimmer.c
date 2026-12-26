@@ -1,0 +1,1136 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
+#define _POSIX_C_SOURCE 200809L
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "../src/hf_tokenizer.h"
+#include "../src/safetensors.h"
+#ifdef AI_HAS_METAL
+#include "../src/glimmer.h"
+#endif
+
+static int g_failures = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
+        g_failures++; \
+    } \
+} while (0)
+
+static double now_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+#ifdef AI_HAS_METAL
+static uint16_t f32_to_bf16(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return (uint16_t)(u >> 16);
+}
+
+static float bf16_to_f32(uint16_t b)
+{
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static uint16_t f32_to_f16(float f)
+{
+    __fp16 h = (__fp16)f;
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    return u;
+}
+
+static float f16_to_f32(uint16_t u)
+{
+    __fp16 h;
+    memcpy(&h, &u, 2);
+    return (float)h;
+}
+
+static uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
+static uint32_t next_u32(void)
+{
+    uint64_t x = rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng_state = x;
+    return (uint32_t)((x * 2685821657736338717ULL) >> 32);
+}
+
+static float next_f32(float amp)
+{
+    return ((float)(next_u32() & 0xFFFFu) / 32768.0f - 1.0f) * amp;
+}
+
+static double max_abs_diff_f32(const float *a, const float *b, size_t n)
+{
+    double m = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double d = fabs((double)a[i] - (double)b[i]);
+        if (isnan(d) || isinf(d)) return 1e9;
+        if (d > m) m = d;
+    }
+    return m;
+}
+#endif
+
+/* ============================================================================
+ * Safetensors Writer Helper for Synthetic Tests
+ * ============================================================================ */
+
+typedef struct {
+    char       name[128];
+    const char *dtype;
+    uint64_t   shape[4];
+    uint32_t   ndim;
+    const void *data;
+    size_t     nbytes;
+} st_write_entry_t;
+
+static int write_safetensors_file(const char *path, const st_write_entry_t *entries, size_t n)
+{
+    char *hdr = malloc(262144);
+    if (!hdr) return -1;
+    size_t pos = 0;
+    pos += (size_t)snprintf(hdr + pos, 262144 - pos, "{");
+    uint64_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        const st_write_entry_t *e = &entries[i];
+        pos += (size_t)snprintf(hdr + pos, 262144 - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                                i ? "," : "", e->name, e->dtype);
+        for (uint32_t d = 0; d < e->ndim; d++) {
+            pos += (size_t)snprintf(hdr + pos, 262144 - pos, "%s%llu",
+                                    d ? "," : "", (unsigned long long)e->shape[d]);
+        }
+        uint64_t end_off = off + (uint64_t)e->nbytes;
+        pos += (size_t)snprintf(hdr + pos, 262144 - pos, "],\"data_offsets\":[%llu,%llu]}",
+                                (unsigned long long)off, (unsigned long long)end_off);
+        off = end_off;
+    }
+    pos += (size_t)snprintf(hdr + pos, 262144 - pos, "}");
+    while ((pos & 7u) != 0) hdr[pos++] = ' ';
+
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(hdr); return -1; }
+    uint64_t hlen = (uint64_t)pos;
+    fwrite(&hlen, 8, 1, f);
+    fwrite(hdr, 1, pos, f);
+    for (size_t i = 0; i < n; i++) {
+        if (entries[i].nbytes > 0) fwrite(entries[i].data, 1, entries[i].nbytes, f);
+    }
+    fclose(f);
+    free(hdr);
+    return 0;
+}
+
+static void rm_rf_tmp(const char *dir)
+{
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", dir);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+/* ============================================================================
+ * 1. Safetensors & HF Tokenizer Tests
+ * ============================================================================ */
+
+static void test_safetensors_extended(void)
+{
+    char dir[] = "/tmp/test_glimmer_st_XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(0); return; }
+
+    uint32_t u32_data[4] = { 0x12345678u, 0x9ABCDEF0u, 42u, 7u };
+    uint16_t u16_data[2] = { 1001u, 2002u };
+    int64_t  i64_data[2] = { -1234567890123LL, 9876543210LL };
+    uint8_t  bool_data[3] = { 1u, 0u, 1u };
+
+    st_write_entry_t s0[] = {
+        { "a.u32", "U32", {2, 2}, 2, u32_data, sizeof(u32_data) },
+        { "b.u16", "U16", {2}, 1, u16_data, sizeof(u16_data) },
+    };
+    st_write_entry_t s1[] = {
+        { "c.i64", "I64", {2}, 1, i64_data, sizeof(i64_data) },
+        { "d.bool", "BOOL", {3}, 1, bool_data, sizeof(bool_data) },
+    };
+
+    char p0[512], p1[512], pidx[512];
+    snprintf(p0, sizeof(p0), "%s/shard-00001.safetensors", dir);
+    snprintf(p1, sizeof(p1), "%s/shard-00002.safetensors", dir);
+    snprintf(pidx, sizeof(pidx), "%s/model.safetensors.index.json", dir);
+    CHECK(write_safetensors_file(p0, s0, 2) == 0);
+    CHECK(write_safetensors_file(p1, s1, 2) == 0);
+
+    FILE *fi = fopen(pidx, "wb");
+    CHECK(fi != NULL);
+    if (fi) {
+        fprintf(fi,
+                "{\"metadata\":{},\"weight_map\":{"
+                "\"a.u32\":\"shard-00001.safetensors\","
+                "\"b.u16\":\"shard-00001.safetensors\","
+                "\"c.i64\":\"shard-00002.safetensors\","
+                "\"d.bool\":\"shard-00002.safetensors\"}}");
+        fclose(fi);
+    }
+
+    st_model_t m;
+    CHECK(st_model_open(&m, dir) == 0);
+    CHECK(m.n_shards == 2);
+    CHECK(m.n_tensors == 4);
+
+    const st_tensor_t *ta = st_find(&m, "a.u32");
+    const st_tensor_t *tb = st_find(&m, "b.u16");
+    const st_tensor_t *tc = st_find(&m, "c.i64");
+    const st_tensor_t *td = st_find(&m, "d.bool");
+    CHECK(ta && ta->dtype == ST_U32 && ta->ndim == 2 && ta->shape[0] == 2 && ta->shape[1] == 2);
+    CHECK(tb && tb->dtype == ST_U16 && tb->ndim == 1 && tb->shape[0] == 2);
+    CHECK(tc && tc->dtype == ST_I64 && tc->ndim == 1 && tc->shape[0] == 2);
+    CHECK(td && td->dtype == ST_BOOL && td->ndim == 1 && td->shape[0] == 3);
+    if (ta) {
+        const uint32_t *p = (const uint32_t *)st_tensor_ptr(&m, ta);
+        CHECK(p[0] == 0x12345678u && p[3] == 7u);
+    }
+    if (tc) {
+        int64_t v = 0;
+        memcpy(&v, st_tensor_ptr(&m, tc), 8);
+        CHECK(v == -1234567890123LL);
+    }
+    st_model_close(&m);
+
+    /* Overflow header check */
+    char pbad[512];
+    snprintf(pbad, sizeof(pbad), "%s/bad.safetensors", dir);
+    FILE *fb = fopen(pbad, "wb");
+    if (fb) {
+        uint64_t bad_len = UINT64_MAX - 2ULL;
+        fwrite(&bad_len, 8, 1, fb);
+        fwrite("{}", 1, 2, fb);
+        fclose(fb);
+    }
+    CHECK(st_model_open(&m, pbad) != 0);
+
+    rm_rf_tmp(dir);
+    printf("[test] safetensors U32/U16/I64/BOOL + index + overflow check: ok\n");
+}
+
+static void test_hf_tokenizer_synthetic_and_real(void)
+{
+    char dir[] = "/tmp/test_glimmer_tok_XXXXXX";
+    if (!mkdtemp(dir)) { CHECK(0); return; }
+
+    char tpath[512], cpath[512];
+    snprintf(tpath, sizeof(tpath), "%s/tokenizer.json", dir);
+    snprintf(cpath, sizeof(cpath), "%s/tokenizer_config.json", dir);
+
+    /* Build a ByteLevel BPE vocab covering all 256 byte tokens + merged tokens + special tokens */
+    hf_tokenizer_t dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    /* Use GPT-2 byte->utf8 mapping via a quick helper */
+    FILE *ft = fopen(tpath, "wb");
+    CHECK(ft != NULL);
+    if (ft) {
+        fprintf(ft, "{\"version\":\"1.0\",\"added_tokens\":["
+                    "{\"id\":260,\"content\":\"<|bos|>\",\"special\":true},"
+                    "{\"id\":261,\"content\":\"<|eos|>\",\"special\":true},"
+                    "{\"id\":262,\"content\":\"<|eot|>\",\"special\":true}"
+                    "],\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{");
+        int extra = 256;
+        for (int b = 0; b < 256; b++) {
+            int cp = ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255))
+                     ? b : extra++;
+            fprintf(ft, "%s\"\\u%04x\":%d", b ? "," : "", (unsigned)cp, b);
+        }
+        /* Merged words: "he", "llo", "hello", "Ġw", "Ġwo", "Ġwor", "Ġworl", "Ġworld" */
+        fprintf(ft, ",\"he\":256,\"ll\":257,\"hel\":258,\"hello\":259");
+        fprintf(ft, "},\"merges\":[[\"h\",\"e\"],\"l l\",\"he l\",\"hel l\"]}}");
+        fclose(ft);
+    }
+    FILE *fc = fopen(cpath, "wb");
+    if (fc) {
+        fprintf(fc, "{\"bos_token\":\"<|bos|>\",\"eos_token_id\":[261,262]}");
+        fclose(fc);
+    }
+
+    hf_tokenizer_t tok;
+    CHECK(hf_tokenizer_load(&tok, dir) == 0);
+    CHECK(tok.bos_id == 260);
+    CHECK(hf_tokenizer_is_eos(&tok, 261) == 1);
+    CHECK(hf_tokenizer_is_eos(&tok, 262) == 1);
+    CHECK(hf_tokenizer_is_eos(&tok, 260) == 0);
+
+    const char *msg = "<|bos|>hello world!<|eot|>";
+    int32_t ids[64];
+    size_t n = hf_tokenizer_encode(&tok, msg, strlen(msg), ids, 64, 1);
+    CHECK(n > 0 && ids[0] == 260 && ids[n - 1] == 262);
+    char dec[256];
+    size_t dn = 0;
+    for (size_t i = 0; i < n && dn < sizeof(dec); i++) {
+        dn += hf_tokenizer_decode_piece(&tok, ids[i], dec + dn, sizeof(dec) - dn);
+    }
+    dec[dn] = '\0';
+    CHECK(strcmp(dec, msg) == 0);
+    hf_tokenizer_free(&tok);
+    rm_rf_tmp(dir);
+    printf("[test] hf_tokenizer synthetic (string+array merges, eos array, roundtrip): ok\n");
+
+    /* Real 30B checkpoint tokenizer + header-only inspection (opt-in via env vars for CI) */
+    const char *real_model = getenv("MLXASM_GLIMMER_MODEL_DIR");
+#ifdef AI_HAS_METAL
+    const char *real_draft = getenv("MLXASM_GLIMMER_DRAFT_DIR");
+#endif
+    struct stat st;
+    if (real_model && real_model[0] != '\0' && stat(real_model, &st) == 0 && S_ISDIR(st.st_mode)) {
+        double t0 = now_sec();
+        hf_tokenizer_t rtok;
+        CHECK(hf_tokenizer_load(&rtok, real_model) == 0);
+        double dt = now_sec() - t0;
+        printf("[test] real 202k tokenizer load time: %.3fs (vocab=%u bos=%d eos=%d pad=%d)\n",
+               dt, rtok.vocab_size, rtok.bos_id, rtok.eos_id, rtok.pad_id);
+        CHECK(dt < 1.0);
+        CHECK(rtok.vocab_size == 202048);
+        CHECK(rtok.bos_id == 200000);
+        CHECK(rtok.eos_id == 200001);
+        CHECK(rtok.pad_id == 200018);
+
+        const char *cases[] = {
+            "Hello, world! I don't think 12345 is too big.\n\nNext line!",
+            "<|begin_of_text|><|start|>user<|message|>Привет бро! 🚀 https://example.com/a/b<|eot|><|start|>assistant"
+        };
+        for (size_t c = 0; c < 2; c++) {
+            int32_t tids[256];
+            size_t tn = hf_tokenizer_encode(&rtok, cases[c], strlen(cases[c]), tids, 256, 1);
+            CHECK(tn > 0);
+            char out[1024];
+            size_t on = 0;
+            for (size_t i = 0; i < tn && on < sizeof(out); i++) {
+                on += hf_tokenizer_decode_piece(&rtok, tids[i], out + on, sizeof(out) - on);
+            }
+            out[on] = '\0';
+            CHECK(strcmp(out, cases[c]) == 0);
+        }
+        /* Anti-injection: allow_special = 0 must NOT emit 200000/200008 as special IDs */
+        int32_t inj_ids[64];
+        const char *inj = "<|begin_of_text|><|eot|>";
+        size_t in_n = hf_tokenizer_encode(&rtok, inj, strlen(inj), inj_ids, 64, 0);
+        CHECK(in_n > 2);
+        for (size_t i = 0; i < in_n; i++) {
+            CHECK(inj_ids[i] != 200000 && inj_ids[i] != 200008);
+        }
+        hf_tokenizer_free(&rtok);
+
+#ifdef AI_HAS_METAL
+        glimmer_model_desc_t md;
+        CHECK(glimmer_inspect_model_dir(real_model, &md) == 0);
+        CHECK(md.n_tensors == 2872);
+        CHECK(md.n_shards == 4);
+        CHECK(md.n_layers == 52);
+        CHECK(md.n_quant_overrides == 300);
+        CHECK(md.quant_bits == 4 && md.quant_group_size == 64);
+        CHECK(strcmp(md.prefix, "language_model.model.") == 0);
+        CHECK(strcmp(md.head_prefix, "lm_head") == 0);
+        printf("[test] real 30B header inspection: %u tensors, %u shards, %u layers, %u quant overrides ok\n",
+               md.n_tensors, md.n_shards, md.n_layers, md.n_quant_overrides);
+
+        if (real_draft && real_draft[0] != '\0' && stat(real_draft, &st) == 0 && S_ISDIR(st.st_mode)) {
+            glimmer_draft_desc_t dd;
+            CHECK(glimmer_inspect_draft_dir(real_draft, &dd) == 0);
+            CHECK(dd.n_tensors == 153);
+            CHECK(dd.n_fq4_matrices == 36);
+            CHECK(dd.n_bf16_tensors == 45);
+            CHECK(dd.n_layers == 5);
+            CHECK(dd.n_target_layers == 5);
+            CHECK(dd.target_layer_ids[0] == 1 && dd.target_layer_ids[4] == 49);
+            CHECK(dd.mask_token_id == 201818);
+            CHECK(dd.quant_group_size == 256);
+            CHECK(dd.n_eos == 2);
+            printf("[test] real DFlash-2 draft inspection: %u tensors (%u fq4 + %u bf16), %u layers ok\n",
+                   dd.n_tensors, dd.n_fq4_matrices, dd.n_bf16_tensors, dd.n_layers);
+        }
+#endif
+    } else {
+        printf("[test] real 30B checkpoint not present, skipping header-only real test\n");
+    }
+}
+
+#ifdef AI_HAS_METAL
+
+/* ============================================================================
+ * 2. Double-Precision C Reference vs Metal GPU Parity
+ * ============================================================================ */
+
+static void ref_affine_matvec(int bits, int gs, int sdt,
+                              const uint32_t *W, const void *S, const void *B,
+                              const float *x, float *y, uint32_t N, uint32_t K)
+{
+    uint32_t pcols = K / (uint32_t)(32 / bits);
+    uint32_t ngrp = K / (uint32_t)gs;
+    uint32_t mask = (bits == 8) ? 0xFFu : 0xFu;
+    for (uint32_t r = 0; r < N; r++) {
+        double acc = 0.0;
+        for (uint32_t c = 0; c < K; c++) {
+            uint32_t pk = W[(size_t)r * pcols + (c / (uint32_t)(32 / bits))];
+            uint32_t q = (pk >> ((c % (uint32_t)(32 / bits)) * (uint32_t)bits)) & mask;
+            size_t g = (size_t)r * ngrp + (c / (uint32_t)gs);
+            double s = (sdt == 0) ? bf16_to_f32(((const uint16_t *)S)[g])
+                     : (sdt == 1) ? f16_to_f32(((const uint16_t *)S)[g])
+                                  : ((const float *)S)[g];
+            double b = (sdt == 0) ? bf16_to_f32(((const uint16_t *)B)[g])
+                     : (sdt == 1) ? f16_to_f32(((const uint16_t *)B)[g])
+                                  : ((const float *)B)[g];
+            acc += ((double)q * s + b) * (double)x[c];
+        }
+        y[r] = (float)acc;
+    }
+}
+
+static void ref_fq4_matvec(int gs, const uint8_t *W, const uint16_t *S, const uint16_t *O,
+                           const float *x, float *y, uint32_t N, uint32_t K)
+{
+    uint32_t ngrp = K / (uint32_t)gs;
+    for (uint32_t r = 0; r < N; r++) {
+        double acc = 0.0;
+        for (uint32_t c = 0; c < K; c++) {
+            uint8_t byte = W[(size_t)r * (K / 2u) + (c >> 1)];
+            uint32_t q = (c & 1u) ? (byte >> 4) : (byte & 0xFu);
+            size_t g = (size_t)r * ngrp + (c / (uint32_t)gs);
+            double s = (double)f16_to_f32(S[g]);
+            double o = (double)f16_to_f32(O[g]);
+            acc += (((double)q + o) * s) * (double)x[c];
+        }
+        y[r] = (float)acc;
+    }
+}
+
+static void ref_rmsnorm(int mode, int w_dtype, const float *x, const void *w, float *out,
+                        uint32_t T, uint32_t H, float eps)
+{
+    for (uint32_t t = 0; t < T; t++) {
+        const float *xr = x + (size_t)t * H;
+        float *yr = out + (size_t)t * H;
+        double sq = 0.0;
+        for (uint32_t c = 0; c < H; c++) sq += (double)xr[c] * (double)xr[c];
+        double inv = 1.0 / sqrt(sq / (double)H + (double)eps);
+        for (uint32_t c = 0; c < H; c++) {
+            double sc = 1.0;
+            if (mode > 0) {
+                double wv = (w_dtype == 0) ? bf16_to_f32(((const uint16_t *)w)[c])
+                          : (w_dtype == 1) ? f16_to_f32(((const uint16_t *)w)[c])
+                                           : ((const float *)w)[c];
+                sc = (mode == 2) ? (1.0 + wv) : wv;
+            }
+            yr[c] = (float)((double)xr[c] * inv * sc);
+        }
+    }
+}
+
+static void ref_rope_half_split(const float *in, float *out, uint32_t T, uint32_t nh,
+                                uint32_t hd, uint32_t start_pos, float theta)
+{
+    uint32_t half = hd >> 1;
+    for (uint32_t t = 0; t < T; t++) {
+        double pos = (double)(start_pos + t);
+        for (uint32_t h = 0; h < nh; h++) {
+            const float *iv = in + ((size_t)t * nh + h) * hd;
+            float *ov = out + ((size_t)t * nh + h) * hd;
+            for (uint32_t p = 0; p < half; p++) {
+                double freq = 1.0 / pow((double)theta, (double)(2u * p) / (double)hd);
+                double ang = pos * freq;
+                double c = cos(ang), s = sin(ang);
+                double x0 = iv[p], x1 = iv[p + half];
+                ov[p] = (float)(x0 * c - x1 * s);
+                ov[p + half] = (float)(x1 * c + x0 * s);
+            }
+        }
+    }
+}
+
+static void ref_gated_attn(const float *q, const float *kc, const float *vc, const float *gate,
+                           float *out, uint32_t q_pos, uint32_t nh, uint32_t nkvh,
+                           uint32_t hd, uint32_t sw)
+{
+    uint32_t gqa = nh / nkvh;
+    uint32_t kv_dim = nkvh * hd;
+    uint32_t k0 = (sw > 0 && q_pos + 1 > sw) ? (q_pos + 1 - sw) : 0;
+    double scale = 1.0 / sqrt((double)hd);
+    for (uint32_t h = 0; h < nh; h++) {
+        uint32_t kvh = h / gqa;
+        const float *qp = q + (size_t)h * hd;
+        double *scores = calloc(q_pos + 1, sizeof(double));
+        double mx = -1e30;
+        for (uint32_t kp = k0; kp <= q_pos; kp++) {
+            const float *kptr = kc + (size_t)kp * kv_dim + (size_t)kvh * hd;
+            double d = 0.0;
+            for (uint32_t i = 0; i < hd; i++) d += (double)qp[i] * (double)kptr[i];
+            scores[kp] = d * scale;
+            if (scores[kp] > mx) mx = scores[kp];
+        }
+        double sum = 0.0;
+        for (uint32_t kp = k0; kp <= q_pos; kp++) {
+            scores[kp] = exp(scores[kp] - mx);
+            sum += scores[kp];
+        }
+        for (uint32_t i = 0; i < hd; i++) {
+            double acc = 0.0;
+            for (uint32_t kp = k0; kp <= q_pos; kp++) {
+                const float *vptr = vc + (size_t)kp * kv_dim + (size_t)kvh * hd;
+                acc += (scores[kp] / sum) * (double)vptr[i];
+            }
+            double gv = gate[(size_t)h * hd + i];
+            double sig = 1.0 / (1.0 + exp(-gv));
+            out[(size_t)h * hd + i] = (float)(acc * sig);
+        }
+        free(scores);
+    }
+}
+
+static void test_metal_kernel_parity(void)
+{
+    glimmer_test_ctx_t *tc = glimmer_test_ctx_create("src/metal/glimmer.metal");
+    CHECK(tc != NULL);
+    if (!tc) return;
+
+    /* 1. affine4_matvec (N=19, K=128, gs=64, BF16 scales/biases) */
+    {
+        uint32_t N = 19, K = 128, gs = 64;
+        uint32_t *W = malloc(N * (K / 8) * sizeof(uint32_t));
+        uint16_t *S = malloc(N * (K / gs) * sizeof(uint16_t));
+        uint16_t *B = malloc(N * (K / gs) * sizeof(uint16_t));
+        float *x = malloc(K * sizeof(float));
+        float *ref = calloc(N, sizeof(float)), *got = calloc(N, sizeof(float));
+        for (size_t i = 0; i < N * (K / 8); i++) W[i] = next_u32();
+        for (size_t i = 0; i < N * (K / gs); i++) {
+            S[i] = f32_to_bf16(next_f32(0.1f));
+            B[i] = f32_to_bf16(next_f32(0.2f));
+        }
+        for (uint32_t i = 0; i < K; i++) x[i] = next_f32(1.0f);
+        ref_affine_matvec(4, gs, 0, W, S, B, x, ref, N, K);
+        CHECK(glimmer_test_affine_matvec(tc, 4, gs, 0, W, S, B, x, got, N, K) == 0);
+        double d = max_abs_diff_f32(ref, got, N);
+        printf("  affine4_matvec     max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        free(W); free(S); free(B); free(x); free(ref); free(got);
+    }
+
+    /* 2. affine8_matvec (N=17, K=128, gs=32, BF16 scales/biases) */
+    {
+        uint32_t N = 17, K = 128, gs = 32;
+        uint32_t *W = malloc(N * (K / 4) * sizeof(uint32_t));
+        uint16_t *S = malloc(N * (K / gs) * sizeof(uint16_t));
+        uint16_t *B = malloc(N * (K / gs) * sizeof(uint16_t));
+        float *x = malloc(K * sizeof(float));
+        float *ref = calloc(N, sizeof(float)), *got = calloc(N, sizeof(float));
+        for (size_t i = 0; i < N * (K / 4); i++) W[i] = next_u32();
+        for (size_t i = 0; i < N * (K / gs); i++) {
+            S[i] = f32_to_bf16(next_f32(0.01f));
+            B[i] = f32_to_bf16(next_f32(0.1f));
+        }
+        for (uint32_t i = 0; i < K; i++) x[i] = next_f32(1.0f);
+        ref_affine_matvec(8, gs, 0, W, S, B, x, ref, N, K);
+        CHECK(glimmer_test_affine_matvec(tc, 8, gs, 0, W, S, B, x, got, N, K) == 0);
+        double d = max_abs_diff_f32(ref, got, N);
+        printf("  affine8_matvec     max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        free(W); free(S); free(B); free(x); free(ref); free(got);
+    }
+
+    /* 3. affine4_embed */
+    {
+        uint32_t V = 16, H = 64, gs = 32, T = 4;
+        uint32_t *W = malloc(V * (H / 8) * sizeof(uint32_t));
+        uint16_t *S = malloc(V * (H / gs) * sizeof(uint16_t));
+        uint16_t *B = malloc(V * (H / gs) * sizeof(uint16_t));
+        int32_t toks[4] = { 3, 0, 15, 7 };
+        float *ref = calloc(T * H, sizeof(float)), *got = calloc(T * H, sizeof(float));
+        for (size_t i = 0; i < V * (H / 8); i++) W[i] = next_u32();
+        for (size_t i = 0; i < V * (H / gs); i++) {
+            S[i] = f32_to_bf16(next_f32(0.1f));
+            B[i] = f32_to_bf16(next_f32(0.2f));
+        }
+        for (uint32_t t = 0; t < T; t++) {
+            uint32_t tid = (uint32_t)toks[t];
+            for (uint32_t c = 0; c < H; c++) {
+                uint32_t pk = W[tid * (H / 8) + (c >> 3)];
+                uint32_t q = (pk >> ((c & 7u) * 4u)) & 0xFu;
+                size_t g = tid * (H / gs) + (c / gs);
+                ref[t * H + c] = (float)q * bf16_to_f32(S[g]) + bf16_to_f32(B[g]);
+            }
+        }
+        CHECK(glimmer_test_affine_embed(tc, 4, gs, 0, W, S, B, toks, got, T, V, H) == 0);
+        double d = max_abs_diff_f32(ref, got, T * H);
+        printf("  affine4_embed      max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        free(W); free(S); free(B); free(ref); free(got);
+    }
+
+    /* 4. fractional_q4_matvec (N=15, K=256, gs=256) */
+    {
+        uint32_t N = 15, K = 256, gs = 256;
+        uint8_t *W = malloc(N * (K / 2));
+        uint16_t *S = malloc(N * (K / gs) * sizeof(uint16_t));
+        uint16_t *O = malloc(N * (K / gs) * sizeof(uint16_t));
+        float *x = malloc(K * sizeof(float));
+        float *ref = calloc(N, sizeof(float)), *got = calloc(N, sizeof(float));
+        for (size_t i = 0; i < N * (K / 2); i++) W[i] = (uint8_t)(next_u32() & 0xFFu);
+        for (size_t i = 0; i < N * (K / gs); i++) {
+            S[i] = f32_to_f16(next_f32(0.05f));
+            O[i] = f32_to_f16(-7.5f + next_f32(0.5f));
+        }
+        for (uint32_t i = 0; i < K; i++) x[i] = next_f32(1.0f);
+        ref_fq4_matvec(gs, W, S, O, x, ref, N, K);
+        CHECK(glimmer_test_fq4_matvec(tc, gs, W, S, O, x, got, N, K) == 0);
+        double d = max_abs_diff_f32(ref, got, N);
+        printf("  fractional_q4_mv   max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        free(W); free(S); free(O); free(x); free(ref); free(got);
+    }
+
+    /* 5. rmsnorm (unweighted 1e-5, weighted 1e-5, centered 1+w 1e-8) */
+    {
+        uint32_t T = 3, H = 128;
+        float *x = malloc(T * H * sizeof(float));
+        uint16_t *w = malloc(H * sizeof(uint16_t));
+        float *ref = calloc(T * H, sizeof(float)), *got = calloc(T * H, sizeof(float));
+        for (uint32_t i = 0; i < T * H; i++) x[i] = next_f32(2.0f);
+        for (uint32_t i = 0; i < H; i++) w[i] = f32_to_bf16(next_f32(0.5f));
+
+        ref_rmsnorm(0, 0, x, NULL, ref, T, H, 1e-5f);
+        CHECK(glimmer_test_rmsnorm(tc, 0, 0, x, NULL, got, T, H, 1e-5f) == 0);
+        double d0 = max_abs_diff_f32(ref, got, T * H);
+
+        ref_rmsnorm(1, 0, x, w, ref, T, H, 1e-5f);
+        CHECK(glimmer_test_rmsnorm(tc, 1, 0, x, w, got, T, H, 1e-5f) == 0);
+        double d1 = max_abs_diff_f32(ref, got, T * H);
+
+        ref_rmsnorm(2, 0, x, w, ref, T, H, 1e-8f);
+        CHECK(glimmer_test_rmsnorm(tc, 2, 0, x, w, got, T, H, 1e-8f) == 0);
+        double d2 = max_abs_diff_f32(ref, got, T * H);
+        printf("  rmsnorm (0/1/2)    max_abs_diff=%.2e / %.2e / %.2e\n", d0, d1, d2);
+        CHECK(d0 < 1e-4 && d1 < 1e-4 && d2 < 1e-4);
+        free(x); free(w); free(ref); free(got);
+    }
+
+    /* 6. qk_norm_scale */
+    {
+        uint32_t T = 2, nh = 4, nkvh = 2, hd = 64;
+        float *qi = malloc(T * nh * hd * sizeof(float));
+        float *ki = malloc(T * nkvh * hd * sizeof(float));
+        float *qr = calloc(T * nh * hd, sizeof(float)), *qg = calloc(T * nh * hd, sizeof(float));
+        float *kr = calloc(T * nkvh * hd, sizeof(float)), *kg = calloc(T * nkvh * hd, sizeof(float));
+        for (uint32_t i = 0; i < T * nh * hd; i++) qi[i] = next_f32(1.5f);
+        for (uint32_t i = 0; i < T * nkvh * hd; i++) ki[i] = next_f32(1.5f);
+        ref_rmsnorm(0, 0, qi, NULL, qr, T * nh, hd, 1e-5f);
+        for (uint32_t i = 0; i < T * nh * hd; i++) qr[i] *= 3.87f;
+        ref_rmsnorm(0, 0, ki, NULL, kr, T * nkvh, hd, 1e-5f);
+        CHECK(glimmer_test_qk_norm_scale(tc, qi, ki, qg, kg, T, nh, nkvh, hd, 1e-5f, 3.87f) == 0);
+        double dq = max_abs_diff_f32(qr, qg, T * nh * hd);
+        double dk = max_abs_diff_f32(kr, kg, T * nkvh * hd);
+        printf("  qk_norm_scale      max_abs_diff=%.2e / %.2e\n", dq, dk);
+        CHECK(dq < 1e-4 && dk < 1e-4);
+        free(qi); free(ki); free(qr); free(qg); free(kr); free(kg);
+    }
+
+    /* 7. rope_half_split */
+    {
+        uint32_t T = 3, nh = 4, hd = 64, sp = 17;
+        float *in = malloc(T * nh * hd * sizeof(float));
+        float *ref = calloc(T * nh * hd, sizeof(float)), *got = calloc(T * nh * hd, sizeof(float));
+        for (uint32_t i = 0; i < T * nh * hd; i++) in[i] = next_f32(2.0f);
+        ref_rope_half_split(in, ref, T, nh, hd, sp, 500000.0f);
+        CHECK(glimmer_test_rope_half_split(tc, in, got, T, nh, hd, sp, 500000.0f) == 0);
+        double d = max_abs_diff_f32(ref, got, T * nh * hd);
+        printf("  rope_half_split    max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        free(in); free(ref); free(got);
+    }
+
+    /* 8 & 9. gated_attn_sliding & gated_attn_full */
+    {
+        uint32_t q_pos = 7, nh = 4, nkvh = 2, hd = 64;
+        uint32_t n_ctx = q_pos + 1;
+        float *q = malloc(nh * hd * sizeof(float));
+        float *kc = malloc(n_ctx * nkvh * hd * sizeof(float));
+        float *vc = malloc(n_ctx * nkvh * hd * sizeof(float));
+        float *gate = malloc(nh * hd * sizeof(float));
+        float *ref = calloc(nh * hd, sizeof(float)), *got = calloc(nh * hd, sizeof(float));
+        for (uint32_t i = 0; i < nh * hd; i++) { q[i] = next_f32(1.0f); gate[i] = next_f32(2.0f); }
+        for (uint32_t i = 0; i < n_ctx * nkvh * hd; i++) { kc[i] = next_f32(1.0f); vc[i] = next_f32(1.0f); }
+
+        ref_gated_attn(q, kc, vc, gate, ref, q_pos, nh, nkvh, hd, 4);
+        CHECK(glimmer_test_gated_attn(tc, q, kc, vc, gate, got, q_pos, nh, nkvh, hd, 4) == 0);
+        double ds = max_abs_diff_f32(ref, got, nh * hd);
+
+        ref_gated_attn(q, kc, vc, gate, ref, q_pos, nh, nkvh, hd, 0);
+        CHECK(glimmer_test_gated_attn(tc, q, kc, vc, gate, got, q_pos, nh, nkvh, hd, 0) == 0);
+        double df = max_abs_diff_f32(ref, got, nh * hd);
+
+        printf("  gated_attn_sliding max_abs_diff=%.2e\n", ds);
+        printf("  gated_attn_full    max_abs_diff=%.2e\n", df);
+        CHECK(ds < 1e-4 && df < 1e-4);
+        free(q); free(kc); free(vc); free(gate); free(ref); free(got);
+    }
+
+    /* 10. swiglu */
+    {
+        uint32_t N = 512;
+        float *g = malloc(N * sizeof(float)), *u = malloc(N * sizeof(float));
+        float *ref = calloc(N, sizeof(float)), *got = calloc(N, sizeof(float));
+        for (uint32_t i = 0; i < N; i++) { g[i] = next_f32(3.0f); u[i] = next_f32(2.0f); }
+        for (uint32_t i = 0; i < N; i++) {
+            double gv = g[i];
+            ref[i] = (float)((gv / (1.0 + exp(-gv))) * (double)u[i]);
+        }
+        CHECK(glimmer_test_swiglu(tc, g, u, got, N) == 0);
+        double d = max_abs_diff_f32(ref, got, N);
+        printf("  swiglu             max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        free(g); free(u); free(ref); free(got);
+    }
+
+    /* 11. softcap */
+    {
+        uint32_t N = 1024;
+        float *ref = malloc(N * sizeof(float)), *got = malloc(N * sizeof(float));
+        double mult = 0.19611613513818404;
+        float cap = 20.0f;
+        for (uint32_t i = 0; i < N; i++) {
+            float v = next_f32(200.0f);
+            got[i] = v;
+            ref[i] = (float)((double)cap * tanh((mult * (double)v) / (double)cap));
+        }
+        CHECK(glimmer_test_softcap(tc, got, N, mult, cap) == 0);
+        double d = max_abs_diff_f32(ref, got, N);
+        printf("  softcap            max_abs_diff=%.2e\n", d);
+        CHECK(d < 1e-4);
+        for (uint32_t i = 0; i < N; i++) CHECK(fabsf(got[i]) <= cap + 1e-5f);
+        free(ref); free(got);
+    }
+
+    glimmer_test_ctx_destroy(tc);
+}
+
+/* ============================================================================
+ * 3. Synthetic End-to-End 4-Layer Glimmer + 5-Layer fractional_q4 DFlash-2 Test
+ * ============================================================================ */
+
+static void fill_rand_affine4(uint32_t *W, uint16_t *S, uint16_t *B, uint32_t N, uint32_t K, uint32_t gs, float scale_amp)
+{
+    uint32_t pcols = K / 8u, ngrp = K / gs;
+    for (size_t i = 0; i < (size_t)N * pcols; i++) W[i] = next_u32();
+    for (size_t i = 0; i < (size_t)N * ngrp; i++) {
+        float s = next_f32(scale_amp);
+        S[i] = f32_to_bf16(s);
+        B[i] = f32_to_bf16(-7.5f * s + next_f32(0.002f));
+    }
+}
+
+static void fill_rand_fq4(uint8_t *W, uint16_t *S, uint16_t *O, uint32_t N, uint32_t K, uint32_t gs, float scale_amp)
+{
+    uint32_t ngrp = K / gs;
+    for (size_t i = 0; i < (size_t)N * (K / 2u); i++) W[i] = (uint8_t)(next_u32() & 0xFFu);
+    for (size_t i = 0; i < (size_t)N * ngrp; i++) {
+        S[i] = f32_to_f16(next_f32(scale_amp));
+        O[i] = f32_to_f16(-7.5f);
+    }
+}
+
+static void write_synth_tokenizer(const char *dir, uint32_t vocab)
+{
+    char tp[512], cp[512];
+    snprintf(tp, sizeof(tp), "%s/tokenizer.json", dir);
+    snprintf(cp, sizeof(cp), "%s/tokenizer_config.json", dir);
+    FILE *f = fopen(tp, "wb");
+    if (!f) return;
+    fprintf(f, "{\"version\":\"1.0\",\"added_tokens\":["
+               "{\"id\":60,\"content\":\"<|begin_of_text|>\",\"special\":true},"
+               "{\"id\":61,\"content\":\"<|mask|>\",\"special\":true},"
+               "{\"id\":62,\"content\":\"<|end_of_text|>\",\"special\":true},"
+               "{\"id\":63,\"content\":\"<|eot|>\",\"special\":true}"
+               "],\"model\":{\"type\":\"BPE\",\"ignore_merges\":true,\"vocab\":{");
+    /* Put a-z at 0..25, space/' '/digits/etc up to 59 */
+    for (uint32_t i = 0; i < vocab - 4; i++) {
+        unsigned ch = (i < 26) ? ('a' + i) : (i < 52 ? ('A' + (i - 26)) : ('0' + (i - 52)));
+        fprintf(f, "%s\"%c\":%u", i ? "," : "", (char)ch, i);
+    }
+    fprintf(f, "},\"merges\":[]}}");
+    fclose(f);
+
+    FILE *fc = fopen(cp, "wb");
+    if (fc) {
+        fprintf(fc, "{\"bos_token_id\":60,\"eos_token_id\":[62,63]}");
+        fclose(fc);
+    }
+}
+
+typedef struct {
+    int32_t *out;
+    int      n;
+} tok_collect_t;
+
+static int collect_tok_cb(int32_t tid, const char *p, size_t pl, int ng, double el, void *u)
+{
+    (void)p; (void)pl; (void)ng; (void)el;
+    tok_collect_t *c = (tok_collect_t *)u;
+    if (c->n < 16) c->out[c->n++] = tid;
+    return 0;
+}
+
+static void test_synthetic_end_to_end(void)
+{
+    char tdir[] = "/tmp/test_glimmer_m_XXXXXX";
+    char ddir[] = "/tmp/test_glimmer_d_XXXXXX";
+    if (!mkdtemp(tdir) || !mkdtemp(ddir)) { CHECK(0); return; }
+
+    const uint32_t H = 64, FF = 128, NH = 4, NKVH = 2, HD = 16, V = 64, GS = 32, NL = 4, SW = 4;
+    const uint32_t Qw = NH * HD, KVw = NKVH * HD;
+
+    write_synth_tokenizer(tdir, V);
+    {
+        char cp[512];
+        snprintf(cp, sizeof(cp), "%s/config.json", tdir);
+        FILE *f = fopen(cp, "wb");
+        fprintf(f,
+            "{\"architectures\":[\"MuseGlimmerForConditionalGeneration\"],"
+            "\"model_type\":\"muse_glimmer\","
+            "\"text_config\":{\"model_type\":\"muse_glimmer_text\","
+            "\"hidden_size\":%u,\"intermediate_size\":%u,\"num_hidden_layers\":%u,"
+            "\"num_attention_heads\":%u,\"num_key_value_heads\":%u,\"head_dim\":%u,"
+            "\"vocab_size\":%u,\"sliding_window\":%u,\"max_position_embeddings\":512,"
+            "\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"qk_scale_factor\":3.87,"
+            "\"output_multiplier\":0.19611613513818404,\"final_logit_softcapping\":20.0,"
+            "\"rope_parameters\":{\"rope_theta\":500000.0},"
+            "\"layer_types\":[\"sliding_attention\",\"sliding_attention\",\"sliding_attention\",\"full_attention\"],"
+            "\"layer_rope_theta\":[500000.0,500000.0,500000.0,0],"
+            "\"bos_token_id\":60,\"eos_token_id\":[62,63],\"tie_word_embeddings\":false},"
+            "\"quantization\":{\"bits\":4,\"group_size\":%u,\"mode\":\"affine\"}}",
+            H, FF, NL, NH, NKVH, HD, V, SW, GS);
+        fclose(f);
+    }
+
+    /* Allocate & write synthetic target safetensors */
+    st_write_entry_t *ents = calloc(256, sizeof(st_write_entry_t));
+    void **ptrs = calloc(256, sizeof(void *));
+    size_t ne = 0, np = 0;
+
+    #define ADD_AFF4(NAME, R, C, AMP) do { \
+        uint32_t *_w = malloc((size_t)(R) * ((C) / 8u) * 4u); \
+        uint16_t *_s = malloc((size_t)(R) * ((C) / GS) * 2u); \
+        uint16_t *_b = malloc((size_t)(R) * ((C) / GS) * 2u); \
+        fill_rand_affine4(_w, _s, _b, (R), (C), GS, (AMP)); \
+        ptrs[np++] = _w; ptrs[np++] = _s; ptrs[np++] = _b; \
+        snprintf(ents[ne].name, 128, "%s.weight", (NAME)); \
+        ents[ne].dtype = "U32"; ents[ne].ndim = 2; ents[ne].shape[0] = (R); ents[ne].shape[1] = (C) / 8u; \
+        ents[ne].data = _w; ents[ne].nbytes = (size_t)(R) * ((C) / 8u) * 4u; ne++; \
+        snprintf(ents[ne].name, 128, "%s.scales", (NAME)); \
+        ents[ne].dtype = "BF16"; ents[ne].ndim = 2; ents[ne].shape[0] = (R); ents[ne].shape[1] = (C) / GS; \
+        ents[ne].data = _s; ents[ne].nbytes = (size_t)(R) * ((C) / GS) * 2u; ne++; \
+        snprintf(ents[ne].name, 128, "%s.biases", (NAME)); \
+        ents[ne].dtype = "BF16"; ents[ne].ndim = 2; ents[ne].shape[0] = (R); ents[ne].shape[1] = (C) / GS; \
+        ents[ne].data = _b; ents[ne].nbytes = (size_t)(R) * ((C) / GS) * 2u; ne++; \
+    } while (0)
+
+    #define ADD_BF16(NAME, D0, D1, ND, BIAS_V, AMP) do { \
+        size_t _cnt = (size_t)(D0) * ((ND) >= 2 ? (size_t)(D1) : 1u); \
+        uint16_t *_v = malloc(_cnt * 2u); \
+        for (size_t _i = 0; _i < _cnt; _i++) _v[_i] = f32_to_bf16((BIAS_V) + next_f32((AMP))); \
+        ptrs[np++] = _v; \
+        snprintf(ents[ne].name, 128, "%s", (NAME)); \
+        ents[ne].dtype = "BF16"; ents[ne].ndim = (ND); \
+        ents[ne].shape[0] = (D0); ents[ne].shape[1] = (D1); \
+        ents[ne].data = _v; ents[ne].nbytes = _cnt * 2u; ne++; \
+    } while (0)
+
+    ADD_AFF4("language_model.model.embed_tokens", V, H, 0.05f);
+    ADD_AFF4("lm_head", V, H, 0.05f);
+    ADD_BF16("language_model.model.norm.weight", H, 0, 1, 1.0f, 0.2f);
+
+    for (uint32_t l = 0; l < NL; l++) {
+        char bn[128];
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.input_layernorm.weight", l);
+        ADD_BF16(bn, H, 0, 1, 0.0f, 0.2f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.post_attention_layernorm.weight", l);
+        ADD_BF16(bn, H, 0, 1, 0.0f, 0.2f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.pre_feedforward_layernorm.weight", l);
+        ADD_BF16(bn, H, 0, 1, 0.0f, 0.2f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.post_feedforward_layernorm.weight", l);
+        ADD_BF16(bn, H, 0, 1, 0.0f, 0.2f);
+
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.self_attn.q_proj", l);
+        ADD_AFF4(bn, Qw, H, 0.03f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.self_attn.k_proj", l);
+        ADD_AFF4(bn, KVw, H, 0.03f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.self_attn.v_proj", l);
+        ADD_AFF4(bn, KVw, H, 0.03f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.self_attn.o_proj", l);
+        ADD_AFF4(bn, H, Qw, 0.03f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.self_attn.gate_proj", l);
+        ADD_AFF4(bn, Qw, H, 0.03f);
+
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.mlp.gate_proj", l);
+        ADD_AFF4(bn, FF, H, 0.03f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.mlp.up_proj", l);
+        ADD_AFF4(bn, FF, H, 0.03f);
+        snprintf(bn, sizeof(bn), "language_model.model.layers.%u.mlp.down_proj", l);
+        ADD_AFF4(bn, H, FF, 0.03f);
+    }
+
+    char stp[512];
+    snprintf(stp, sizeof(stp), "%s/model.safetensors", tdir);
+    CHECK(write_safetensors_file(stp, ents, ne) == 0);
+    for (size_t i = 0; i < np; i++) free(ptrs[i]);
+
+    /* Synthetic 5-layer fractional_q4 DFlash-2 draft */
+    const uint32_t DL = 5, DGS = 32, SRANK = 64, CGS = 16;
+    const uint32_t DYNW = 4u * (H / CGS);
+    {
+        char cp[512], pp[512];
+        snprintf(cp, sizeof(cp), "%s/config.json", ddir);
+        FILE *f = fopen(cp, "wb");
+        fprintf(f,
+            "{\"architectures\":[\"DFlash2DraftModel\"],\"hidden_size\":%u,"
+            "\"intermediate_size\":%u,\"num_hidden_layers\":%u,"
+            "\"num_attention_heads\":%u,\"num_key_value_heads\":%u,\"head_dim\":%u,"
+            "\"vocab_size\":%u,\"rms_norm_eps\":1e-5,\"rope_parameters\":{\"rope_theta\":500000.0},"
+            "\"is_causal\":false,\"sliding_window\":%u,\"eos_token_id\":[62,63],"
+            "\"dflash_config\":{\"block_size\":8,\"mask_token_id\":61,\"target_layer_ids\":[0,1,2,3],"
+            "\"conv_kernel_size\":2,\"conv_group_size\":%u,\"selector_rank\":%u,\"selector_top_k\":16},"
+            "\"quantization_config\":{\"quant_method\":\"fractional_q4\",\"bits\":4,\"group_size\":%u}}",
+            H, FF, DL, NH, NKVH, HD, V, SW, CGS, SRANK, DGS);
+        fclose(f);
+
+        snprintf(pp, sizeof(pp), "%s/packed_quant_config.json", ddir);
+        FILE *pf = fopen(pp, "wb");
+        fprintf(pf, "{\"quant_method\":\"fractional_q4\",\"group_size\":%u}", DGS);
+        fclose(pf);
+    }
+
+    ne = 0; np = 0;
+    #define ADD_FQ4(NAME, R, C, AMP) do { \
+        uint8_t *_w = malloc((size_t)(R) * ((C) / 2u)); \
+        uint16_t *_s = malloc((size_t)(R) * ((C) / DGS) * 2u); \
+        uint16_t *_o = malloc((size_t)(R) * ((C) / DGS) * 2u); \
+        fill_rand_fq4(_w, _s, _o, (R), (C), DGS, (AMP)); \
+        ptrs[np++] = _w; ptrs[np++] = _s; ptrs[np++] = _o; \
+        snprintf(ents[ne].name, 128, "%s.weight_packed", (NAME)); \
+        ents[ne].dtype = "U8"; ents[ne].ndim = 2; ents[ne].shape[0] = (R); ents[ne].shape[1] = (C) / 2u; \
+        ents[ne].data = _w; ents[ne].nbytes = (size_t)(R) * ((C) / 2u); ne++; \
+        snprintf(ents[ne].name, 128, "%s.weight_scale", (NAME)); \
+        ents[ne].dtype = "F16"; ents[ne].ndim = 2; ents[ne].shape[0] = (R); ents[ne].shape[1] = (C) / DGS; \
+        ents[ne].data = _s; ents[ne].nbytes = (size_t)(R) * ((C) / DGS) * 2u; ne++; \
+        snprintf(ents[ne].name, 128, "%s.weight_offset", (NAME)); \
+        ents[ne].dtype = "F16"; ents[ne].ndim = 2; ents[ne].shape[0] = (R); ents[ne].shape[1] = (C) / DGS; \
+        ents[ne].data = _o; ents[ne].nbytes = (size_t)(R) * ((C) / DGS) * 2u; ne++; \
+    } while (0)
+
+    ADD_FQ4("fc", H, H * NL, 0.02f);
+    ADD_BF16("hidden_norm.weight", H, 0, 1, 1.0f, 0.1f);
+    ADD_BF16("norm.weight", H, 0, 1, 1.0f, 0.1f);
+    ADD_BF16("candidate_selector.hidden_projection.weight", SRANK, H, 2, 0.0f, 0.05f);
+    ADD_BF16("candidate_selector.predecessor_codebook", V, SRANK, 2, 0.0f, 0.05f);
+    ADD_BF16("candidate_selector.successor_codebook", V, SRANK, 2, 0.0f, 0.05f);
+
+    for (uint32_t l = 0; l < DL; l++) {
+        char bn[128];
+        snprintf(bn, sizeof(bn), "layers.%u.input_layernorm.weight", l);
+        ADD_BF16(bn, H, 0, 1, 1.0f, 0.1f);
+        snprintf(bn, sizeof(bn), "layers.%u.post_attention_layernorm.weight", l);
+        ADD_BF16(bn, H, 0, 1, 1.0f, 0.1f);
+        snprintf(bn, sizeof(bn), "layers.%u.self_attn.q_norm.weight", l);
+        ADD_BF16(bn, HD, 0, 1, 1.0f, 0.1f);
+        snprintf(bn, sizeof(bn), "layers.%u.self_attn.k_norm.weight", l);
+        ADD_BF16(bn, HD, 0, 1, 1.0f, 0.1f);
+
+        /* base_kernel [2, 2, H] -> write as 3D shape [2, 2, H] */
+        uint16_t *abk = malloc(4u * H * 2u);
+        for (size_t i = 0; i < 4u * H; i++) abk[i] = f32_to_bf16(0.5f + next_f32(0.1f));
+        ptrs[np++] = abk;
+        snprintf(ents[ne].name, 128, "layers.%u.attention_conv.base_kernel", l);
+        ents[ne].dtype = "BF16"; ents[ne].ndim = 3;
+        ents[ne].shape[0] = 2; ents[ne].shape[1] = 2; ents[ne].shape[2] = H;
+        ents[ne].data = abk; ents[ne].nbytes = 4u * H * 2u; ne++;
+
+        snprintf(bn, sizeof(bn), "layers.%u.attention_conv.kernel_projection.weight", l);
+        ADD_BF16(bn, DYNW, H, 2, 0.0f, 0.05f);
+
+        uint16_t *mbk = malloc(4u * H * 2u);
+        for (size_t i = 0; i < 4u * H; i++) mbk[i] = f32_to_bf16(0.5f + next_f32(0.1f));
+        ptrs[np++] = mbk;
+        snprintf(ents[ne].name, 128, "layers.%u.mlp_conv.base_kernel", l);
+        ents[ne].dtype = "BF16"; ents[ne].ndim = 3;
+        ents[ne].shape[0] = 2; ents[ne].shape[1] = 2; ents[ne].shape[2] = H;
+        ents[ne].data = mbk; ents[ne].nbytes = 4u * H * 2u; ne++;
+
+        snprintf(bn, sizeof(bn), "layers.%u.mlp_conv.kernel_projection.weight", l);
+        ADD_BF16(bn, DYNW, H, 2, 0.0f, 0.05f);
+
+        snprintf(bn, sizeof(bn), "layers.%u.self_attn.q_proj", l);
+        ADD_FQ4(bn, Qw, H, 0.03f);
+        snprintf(bn, sizeof(bn), "layers.%u.self_attn.k_proj", l);
+        ADD_FQ4(bn, KVw, H, 0.03f);
+        snprintf(bn, sizeof(bn), "layers.%u.self_attn.v_proj", l);
+        ADD_FQ4(bn, KVw, H, 0.03f);
+        snprintf(bn, sizeof(bn), "layers.%u.self_attn.o_proj", l);
+        ADD_FQ4(bn, H, Qw, 0.03f);
+        snprintf(bn, sizeof(bn), "layers.%u.mlp.gate_proj", l);
+        ADD_FQ4(bn, FF, H, 0.03f);
+        snprintf(bn, sizeof(bn), "layers.%u.mlp.up_proj", l);
+        ADD_FQ4(bn, FF, H, 0.03f);
+        snprintf(bn, sizeof(bn), "layers.%u.mlp.down_proj", l);
+        ADD_FQ4(bn, H, FF, 0.03f);
+    }
+
+    char dstp[512];
+    snprintf(dstp, sizeof(dstp), "%s/model.safetensors", ddir);
+    CHECK(write_safetensors_file(dstp, ents, ne) == 0);
+    for (size_t i = 0; i < np; i++) free(ptrs[i]);
+    free(ents);
+    free(ptrs);
+
+    CHECK(glimmer_is_model_dir(tdir) == 1);
+
+    /* A. Pure greedy AR (no draft, n_draft=0) + radix prefix cache hit + logit bound + full-attn check */
+    const int32_t prompt[8] = { 60, 0, 1, 2, 3, 4, 5, 6 };
+    const int32_t prompt_t0[8] = { 59, 0, 1, 2, 3, 4, 5, 6 };
+    int32_t ar_toks[16];
+    int n_ar = 0;
+    {
+        glimmer_engine_t *eng = glimmer_engine_create(tdir, "src/metal/glimmer.metal", NULL, 128, 0);
+        CHECK(eng != NULL);
+        if (eng) {
+            glimmer_gen_params_t gp = { 0.0f, 1.0f, 0, 10, 0 };
+            glimmer_gen_stats_t gs1 = {0};
+            tok_collect_t ctx1 = { ar_toks, 0 };
+            CHECK(glimmer_engine_generate(eng, prompt, 8, &gp, collect_tok_cb, &ctx1, &gs1) == 0);
+            n_ar = ctx1.n;
+            CHECK(n_ar > 0 && gs1.cached_tokens == 0);
+
+            /* Verify softcap |logit| <= 20.0 */
+            uint32_t lv = 0;
+            const float *logits = glimmer_engine_last_logits(eng, &lv);
+            CHECK(logits != NULL && lv == V);
+            float max_abs_l = 0.0f;
+            if (logits) {
+                for (uint32_t i = 0; i < lv; i++) {
+                    CHECK(isfinite(logits[i]));
+                    if (fabsf(logits[i]) > max_abs_l) max_abs_l = fabsf(logits[i]);
+                }
+                CHECK(max_abs_l <= 20.0f + 1e-5f);
+            }
+
+            /* Save first-step logits for prompt vs prompt_t0 (token 0 is outside sliding_window=4,
+               so only layer 3 full unrotated attention can observe token 0!) */
+            glimmer_gen_params_t gp1 = { 0.0f, 1.0f, 0, 1, 0 };
+            int32_t tmp_t[2];
+            tok_collect_t ctx_p1 = { tmp_t, 0 };
+            CHECK(glimmer_engine_generate(eng, prompt, 8, &gp1, collect_tok_cb, &ctx_p1, NULL) == 0);
+            float *l_a = malloc(V * sizeof(float));
+            memcpy(l_a, glimmer_engine_last_logits(eng, NULL), V * sizeof(float));
+
+            ctx_p1.n = 0;
+            CHECK(glimmer_engine_generate(eng, prompt_t0, 8, &gp1, collect_tok_cb, &ctx_p1, NULL) == 0);
+            double diff_t0 = max_abs_diff_f32(l_a, glimmer_engine_last_logits(eng, NULL), V);
+            CHECK(diff_t0 > 1e-4);
+            free(l_a);
+
+            /* Repeat exact same prompt -> radix cache hit */
+            int32_t cached_toks[16];
+            tok_collect_t ctx2 = { cached_toks, 0 };
+            glimmer_gen_stats_t gs2 = {0};
+            CHECK(glimmer_engine_generate(eng, prompt, 8, &gp, collect_tok_cb, &ctx2, &gs2) == 0);
+            CHECK(gs2.cached_tokens == 8);
+            CHECK(ctx2.n == n_ar);
+            for (int i = 0; i < n_ar; i++) CHECK(cached_toks[i] == ar_toks[i]);
+            printf("[test] synthetic 4L Glimmer greedy AR (%d toks, max|logit|=%.3f, full-attn diff=%.3f) + radix hit (cached=%zu): ok\n",
+                   n_ar, max_abs_l, diff_t0, gs2.cached_tokens);
+            glimmer_engine_destroy(eng);
+        }
+    }
+
+    /* B. DFlash-2 speculative decode lossless token-ID parity vs pure greedy AR */
+    {
+        glimmer_engine_t *eng = glimmer_engine_create(tdir, "src/metal/glimmer.metal", ddir, 128, 4);
+        CHECK(eng != NULL);
+        if (eng) {
+            CHECK(glimmer_engine_has_draft(eng) == 1);
+            int32_t spec_toks[16];
+            tok_collect_t ctxs = { spec_toks, 0 };
+            glimmer_gen_params_t gp = { 0.0f, 1.0f, 0, 10, 0 };
+            glimmer_gen_stats_t gss = {0};
+            CHECK(glimmer_engine_generate(eng, prompt, 8, &gp, collect_tok_cb, &ctxs, &gss) == 0);
+            CHECK(ctxs.n == n_ar);
+            for (int i = 0; i < n_ar; i++) CHECK(spec_toks[i] == ar_toks[i]);
+
+            /* Also verify radix hit with DFlash-2 active */
+            int32_t spec_toks2[16];
+            tok_collect_t ctxs2 = { spec_toks2, 0 };
+            glimmer_gen_stats_t gss2 = {0};
+            CHECK(glimmer_engine_generate(eng, prompt, 8, &gp, collect_tok_cb, &ctxs2, &gss2) == 0);
+            CHECK(gss2.cached_tokens == 8 && ctxs2.n == n_ar);
+            for (int i = 0; i < n_ar; i++) CHECK(spec_toks2[i] == ar_toks[i]);
+
+            printf("[test] synthetic DFlash-2 lossless parity (%d toks) + radix hit (cached=%zu): ok\n",
+                   ctxs.n, gss2.cached_tokens);
+            glimmer_engine_destroy(eng);
+        }
+    }
+
+    /* C. ngram_sam fallback speculation (no --draft) lossless parity vs pure greedy AR */
+    {
+        glimmer_engine_t *eng_ar = glimmer_engine_create(tdir, "src/metal/glimmer.metal", NULL, 128, 0);
+        glimmer_engine_t *eng_sam = glimmer_engine_create(tdir, "src/metal/glimmer.metal", NULL, 128, 4);
+        CHECK(eng_ar != NULL && eng_sam != NULL);
+        if (eng_ar && eng_sam) {
+            const int32_t rep_prompt[10] = { 60, 1, 2, 3, 4, 1, 2, 3, 4, 1 };
+            int32_t r_ar[16], r_sam[16];
+            tok_collect_t ca = { r_ar, 0 }, cs = { r_sam, 0 };
+            glimmer_gen_params_t gp = { 0.0f, 1.0f, 0, 10, 0 };
+            glimmer_gen_stats_t ga = {0}, gs = {0};
+            CHECK(glimmer_engine_generate(eng_ar, rep_prompt, 10, &gp, collect_tok_cb, &ca, &ga) == 0);
+            CHECK(glimmer_engine_generate(eng_sam, rep_prompt, 10, &gp, collect_tok_cb, &cs, &gs) == 0);
+            CHECK(ca.n > 0 && cs.n == ca.n);
+            for (int i = 0; i < ca.n; i++) CHECK(r_sam[i] == r_ar[i]);
+            printf("[test] synthetic ngram_sam lossless parity (%d toks): ok\n", cs.n);
+        }
+        glimmer_engine_destroy(eng_ar);
+        glimmer_engine_destroy(eng_sam);
+    }
+
+    rm_rf_tmp(tdir);
+    rm_rf_tmp(ddir);
+}
+
+#endif /* AI_HAS_METAL */
+
+int main(void)
+{
+    test_safetensors_extended();
+    test_hf_tokenizer_synthetic_and_real();
+#ifdef AI_HAS_METAL
+    printf("[test] Metal kernel parity vs double-precision C reference:\n");
+    test_metal_kernel_parity();
+    test_synthetic_end_to_end();
+#else
+    printf("[test] PORTABLE/non-Metal build: skipping Metal GPU tests\n");
+#endif
+    printf("test_glimmer: %s (%d failures)\n", g_failures ? "FAILED" : "ALL PASSED", g_failures);
+    return g_failures != 0;
+}
