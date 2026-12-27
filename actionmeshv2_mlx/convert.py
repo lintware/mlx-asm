@@ -33,7 +33,7 @@ def _save_submodel(model, src_cfg, dst_dir):
     return os.path.getsize(os.path.join(dst_dir, "model.safetensors"))
 
 
-def convert_actionmeshv2(raw_dir, out_dir, dtype_name="bfloat16", quant_bits=None, representations=("mesh",)):
+def convert_actionmeshv2(raw_dir, out_dir, dtype_name="float16", quant_bits=None, representations=("mesh",)):
     os.makedirs(out_dir, exist_ok=True)
     compute_dtype = resolve_dtype(dtype_name)
     t0 = time.perf_counter()
@@ -95,7 +95,7 @@ def main():
     ap = argparse.ArgumentParser(description="Convert facebook/ActionMeshV2 to native MLX safetensors")
     ap.add_argument("--raw_dir", type=str, required=True)
     ap.add_argument("--out_dir", type=str, required=True)
-    ap.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    ap.add_argument("--dtype", type=str, default="float16", choices=["float16", "float32", "bfloat16"])
     ap.add_argument("--quant", type=int, default=None, choices=[4, 8])
     ap.add_argument("--representations", type=str, default="mesh")
     args = ap.parse_args()

@@ -178,7 +178,7 @@ class ActionMeshV2Config:
     num_rigid_copies: int = 12
     smoothing: float = 0.5
     weld_tolerance: float = 1e-3
-    dtype: str = "bfloat16"
+    dtype: str = "float16"
     quant_bits: int | None = None
     use_metal: bool = True
     use_kv_cache: bool = True
@@ -271,7 +271,7 @@ class ActionMeshV2MLX:
                     quant_bits=self.config.quant_bits,
                 )
         self.dinov2 = Dinov2Encoder.from_pretrained(self.dinov2_dir, compute_dtype=self.compute_dtype)
-        self.triposg_vae = TripoSGVAEEncoder.from_pretrained(self.triposg_vae_dir, compute_dtype=self.compute_dtype)
+        self.triposg_vae = TripoSGVAEEncoder.from_pretrained(self.triposg_vae_dir, compute_dtype=mx.float32)
         return time.perf_counter() - t0
 
     def encode_video(self, frames):
@@ -305,7 +305,7 @@ class ActionMeshV2MLX:
         for s in range(0, cfg.num_rigid_copies, chunk):
             q_mx = mx.array(queries[s : s + chunk], dtype=mx.float32)
             s_mx = mx.array(surfaces[s : s + chunk], dtype=mx.float32)
-            lat = self.triposg_vae(q_mx, s_mx, compute_dtype=self.compute_dtype, use_metal=cfg.use_metal)
+            lat = self.triposg_vae(q_mx, s_mx, compute_dtype=mx.float32, use_metal=cfg.use_metal)
             mx.eval(lat)
             latents_list.append(lat)
         latents = mx.concatenate(latents_list, axis=0)
@@ -383,6 +383,9 @@ class ActionMeshV2MLX:
             id_in = identity[None]
             ref_in = packed_ref[None]
 
+            cached_rope = self.motion_model.precompute_rope(frame_index, k, b=2)
+            mx.eval(cached_rope)
+
             def velocity_fn(x_cfg, flow_step_cfg):
                 n_b = x_cfg.shape[0]
                 return self.motion_model(
@@ -398,6 +401,7 @@ class ActionMeshV2MLX:
                     cached_video_kv=cached_vid_kv if uncond_bypass else None,
                     cached_identity_kv=cached_id_kv,
                     uncond_zero_half=uncond_bypass,
+                    cached_rope=cached_rope if n_b == 2 else None,
                 )
 
             sample = self.sampler.sample(velocity_fn, noise, known, known_vals, pinned)[0]

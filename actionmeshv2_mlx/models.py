@@ -6,12 +6,14 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from .metal_kernels import (
+    metal_concat_cast,
     metal_gelu_exact,
     metal_head_rmsnorm_transpose,
     metal_layernorm_f32,
     metal_qkv_rmsnorm_rope_transpose,
     metal_qkv_rmsnorm_transpose,
     metal_res_layernorm_f32,
+    metal_res_layernorm_half_bias_f32,
 )
 from .nodes import pack_nodes, unpack_nodes
 
@@ -191,6 +193,7 @@ class DiTAttention(nn.Module):
         use_metal=True,
         uncond_zero_half=False,
         pack_cfg_kv=False,
+        return_cond_only=False,
     ):
         b, n, _ = x.shape
         h, d = self.num_heads, self.head_dim
@@ -241,11 +244,26 @@ class DiTAttention(nn.Module):
             k, v = cached_kv
             out_cond = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
             out_cond = self.to_out(out_cond.transpose(0, 2, 1, 3).reshape(half_b, n, self.dim))
+            if return_cond_only:
+                return out_cond
             out_uncond = mx.broadcast_to(
                 self.to_out.bias.astype(out_cond.dtype)[None, None, :],
                 (half_b, n, self.dim),
             )
             return mx.concatenate([out_uncond, out_cond], axis=0)
+
+        if cached_kv is not None and pack_cfg_kv and cached_kv[0].shape[0] == 1 and b > 1:
+            q_proj = self.to_q(x).reshape(1, b * n, self.dim)
+            if use_metal and d == 128:
+                q = metal_head_rmsnorm_transpose(
+                    q_proj, self.norm_q.weight, h, eps=self.norm_q.eps, out_dtype=q_proj.dtype
+                )
+            else:
+                q = self.norm_q(q_proj.reshape(1, b * n, h, d).transpose(0, 2, 1, 3))
+            k, v = cached_kv
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
+            out = out.transpose(0, 2, 1, 3).reshape(b, n, self.dim)
+            return self.to_out(out)
 
         q_proj = self.to_q(x)
         if use_metal and d == 128:
@@ -257,11 +275,6 @@ class DiTAttention(nn.Module):
 
         if cached_kv is not None:
             k, v = cached_kv
-            if pack_cfg_kv and k.shape[0] == 1 and b > 1:
-                q_packed = q.transpose(1, 0, 2, 3).reshape(1, h, b * n, d)
-                out = mx.fast.scaled_dot_product_attention(q_packed, k, v, scale=self.scale)
-                out = out.reshape(h, b, n, d).transpose(1, 2, 0, 3).reshape(b, n, self.dim)
-                return self.to_out(out)
             if k.shape[0] == 1 and b > 1:
                 k = mx.broadcast_to(k, (b, h, k.shape[2], d))
                 v = mx.broadcast_to(v, (b, h, v.shape[2], d))
@@ -308,7 +321,7 @@ class DiTBlock(nn.Module):
         rope_seq,
         num_frames,
         skip=None,
-        compute_dtype=mx.bfloat16,
+        compute_dtype=mx.float16,
         use_metal=True,
         cached_video_kv=None,
         cached_identity_kv=None,
@@ -319,7 +332,10 @@ class DiTBlock(nn.Module):
         seq_len = num_frames * n
 
         if self.has_skip:
-            cat_in = mx.concatenate([skip, x], axis=-1).astype(compute_dtype)
+            if use_metal:
+                cat_in = metal_concat_cast(skip, x, compute_dtype)
+            else:
+                cat_in = mx.concatenate([skip, x], axis=-1).astype(compute_dtype)
             x = self.skip_norm(self.skip_linear(cat_in), out_dtype=mx.float32, use_metal=use_metal)
 
         h_self = self.norm_self(x, out_dtype=compute_dtype, use_metal=use_metal)
@@ -336,23 +352,41 @@ class DiTBlock(nn.Module):
             out_dtype=compute_dtype,
             use_metal=use_metal,
         )
-        attn_video = self.video_attn(
-            h_video,
-            context=None if cached_video_kv is not None else video.astype(compute_dtype),
-            cached_kv=cached_video_kv,
-            use_metal=use_metal,
-            uncond_zero_half=uncond_zero_half,
-        )
-
-        x, h_ff = _res_ln_f32(
-            x,
-            attn_video,
-            self.norm_ff.weight,
-            self.norm_ff.bias,
-            eps=self.norm_ff.eps,
-            out_dtype=compute_dtype,
-            use_metal=use_metal,
-        )
+        if uncond_zero_half and cached_video_kv is not None and use_metal and d <= 2048 and d % 256 == 0:
+            attn_video_cond = self.video_attn(
+                h_video,
+                context=None,
+                cached_kv=cached_video_kv,
+                use_metal=use_metal,
+                uncond_zero_half=True,
+                return_cond_only=True,
+            )
+            x, h_ff = metal_res_layernorm_half_bias_f32(
+                x,
+                attn_video_cond,
+                self.video_attn.to_out.bias,
+                self.norm_ff.weight,
+                self.norm_ff.bias,
+                eps=self.norm_ff.eps,
+                out_dtype=compute_dtype,
+            )
+        else:
+            attn_video = self.video_attn(
+                h_video,
+                context=None if cached_video_kv is not None else video.astype(compute_dtype),
+                cached_kv=cached_video_kv,
+                use_metal=use_metal,
+                uncond_zero_half=uncond_zero_half,
+            )
+            x, h_ff = _res_ln_f32(
+                x,
+                attn_video,
+                self.norm_ff.weight,
+                self.norm_ff.bias,
+                eps=self.norm_ff.eps,
+                out_dtype=compute_dtype,
+                use_metal=use_metal,
+            )
         ff_out = self.ff(h_ff, use_metal=use_metal)
 
         x, h_id = _res_ln_f32(
@@ -373,6 +407,83 @@ class DiTBlock(nn.Module):
             pack_cfg_kv=(cached_identity_kv is not None and b > 1),
         )
         return x + attn_id.reshape(bt, n, d).astype(mx.float32)
+
+    def forward_dedup_first(
+        self,
+        x0,
+        rope_b1,
+        num_frames,
+        identity,
+        compute_dtype=mx.float16,
+        use_metal=True,
+        cached_video_kv=None,
+        cached_identity_kv=None,
+    ):
+        t, n, d = x0.shape
+        seq_len = num_frames * n
+        h_self = self.norm_self(x0, out_dtype=compute_dtype, use_metal=use_metal)
+        attn_self = self.self_attn(h_self.reshape(1, seq_len, d), rope=rope_b1, use_metal=use_metal).reshape(t, n, d)
+        x0, h_video0 = _res_ln_f32(
+            x0,
+            attn_self,
+            self.norm_video.weight,
+            self.norm_video.bias,
+            eps=self.norm_video.eps,
+            out_dtype=compute_dtype,
+            use_metal=use_metal,
+        )
+        attn_video_cond = self.video_attn(
+            h_video0,
+            context=None,
+            cached_kv=cached_video_kv,
+            use_metal=use_metal,
+            uncond_zero_half=False,
+        )
+        x = mx.concatenate([x0, x0], axis=0)
+        if use_metal and d <= 2048 and d % 256 == 0:
+            x, h_ff = metal_res_layernorm_half_bias_f32(
+                x,
+                attn_video_cond,
+                self.video_attn.to_out.bias,
+                self.norm_ff.weight,
+                self.norm_ff.bias,
+                eps=self.norm_ff.eps,
+                out_dtype=compute_dtype,
+            )
+        else:
+            out_uncond = mx.broadcast_to(
+                self.video_attn.to_out.bias.astype(attn_video_cond.dtype)[None, None, :],
+                (t, n, d),
+            )
+            attn_video = mx.concatenate([out_uncond, attn_video_cond], axis=0)
+            x, h_ff = _res_ln_f32(
+                x,
+                attn_video,
+                self.norm_ff.weight,
+                self.norm_ff.bias,
+                eps=self.norm_ff.eps,
+                out_dtype=compute_dtype,
+                use_metal=use_metal,
+            )
+        ff_out = self.ff(h_ff, use_metal=use_metal)
+        x, h_id = _res_ln_f32(
+            x,
+            ff_out,
+            self.norm_identity.weight,
+            self.norm_identity.bias,
+            eps=self.norm_identity.eps,
+            out_dtype=compute_dtype,
+            use_metal=use_metal,
+        )
+        h_id_seq = h_id.reshape(2, seq_len, d)
+        attn_id = self.identity_attn(
+            h_id_seq,
+            context=None if cached_identity_kv is not None else identity.astype(compute_dtype),
+            cached_kv=cached_identity_kv,
+            use_metal=use_metal,
+            pack_cfg_kv=(cached_identity_kv is not None),
+        )
+        return x + attn_id.reshape(2 * t, n, d).astype(mx.float32)
 
 
 class MotionDiffusionModel(nn.Module):
@@ -442,7 +553,7 @@ class MotionDiffusionModel(nn.Module):
             self._node_idx_cache[k] = emb
         return emb
 
-    def precompute_identity_kv(self, identity, representation, compute_dtype=mx.bfloat16, use_metal=True):
+    def precompute_identity_kv(self, identity, representation, compute_dtype=mx.float16, use_metal=True):
         id_in = identity.astype(self.identity_maps[representation].weight.dtype)
         mapped = self.identity_maps[representation](id_in).astype(compute_dtype)
         kv_list = []
@@ -450,12 +561,25 @@ class MotionDiffusionModel(nn.Module):
             kv_list.append(blk.identity_attn.precompute_kv(mapped, use_metal=use_metal, compute_dtype=compute_dtype))
         return kv_list
 
-    def precompute_video_kv(self, video_features, compute_dtype=mx.bfloat16, use_metal=True):
+    def precompute_video_kv(self, video_features, compute_dtype=mx.float16, use_metal=True):
         vid = video_features.reshape(-1, video_features.shape[-2], video_features.shape[-1]).astype(compute_dtype)
         kv_list = []
         for blk in self.blocks:
             kv_list.append(blk.video_attn.precompute_kv(vid, use_metal=use_metal, compute_dtype=compute_dtype))
         return kv_list
+
+    def precompute_rope(self, frame_index, k, b=2):
+        t = frame_index.shape[1]
+        min_idx = mx.min(frame_index[:1], axis=1, keepdims=True)
+        positions = (frame_index[:1] - min_idx).reshape(-1)
+        cos, sin = rope_frequencies(positions, self.head_dim)
+        cos_b1 = mx.contiguous(mx.broadcast_to(cos[:, None, :], (t, k + 1, self.head_dim)).reshape(1, t * (k + 1), self.head_dim))
+        sin_b1 = mx.contiguous(mx.broadcast_to(sin[:, None, :], (t, k + 1, self.head_dim)).reshape(1, t * (k + 1), self.head_dim))
+        if b == 1:
+            return (cos_b1, sin_b1), (cos_b1, sin_b1)
+        cos_b = mx.contiguous(mx.broadcast_to(cos_b1, (b, t * (k + 1), self.head_dim)))
+        sin_b = mx.contiguous(mx.broadcast_to(sin_b1, (b, t * (k + 1), self.head_dim)))
+        return (cos_b1, sin_b1), (cos_b, sin_b)
 
     def __call__(
         self,
@@ -466,11 +590,13 @@ class MotionDiffusionModel(nn.Module):
         identity,
         nodes_ref,
         representation,
-        compute_dtype=mx.bfloat16,
+        compute_dtype=mx.float16,
         use_metal=True,
         cached_video_kv=None,
         cached_identity_kv=None,
         uncond_zero_half=False,
+        cached_rope=None,
+        dedup_cfg_layer0=True,
     ):
         b, t, k, _ = nodes.shape
         if cached_identity_kv is None:
@@ -479,28 +605,60 @@ class MotionDiffusionModel(nn.Module):
         else:
             id_mapped = None
 
-        ref_exp = mx.broadcast_to(nodes_ref[:, None, :, :], (b, t, k, self.node_dim))
-        x_in = mx.concatenate([nodes, ref_exp], axis=-1).reshape(b * t, k, 2 * self.node_dim)
-        x = self.node_proj_in(x_in.astype(self.node_proj_in.weight.dtype)).astype(mx.float32)
-        x = x + self._get_node_index_emb(k)[None, :, :]
+        use_dedup0 = uncond_zero_half and cached_video_kv is not None and b == 2 and dedup_cfg_layer0
 
-        t_emb = timesteps_embedding(flow_step.reshape(-1), self.width)
-        flow_tok = self.flow_step_embedder(
-            t_emb.astype(self.flow_step_embedder.linear_1.weight.dtype), use_metal=use_metal
-        ).astype(mx.float32)
-        x = mx.concatenate([flow_tok[:, None, :], x], axis=1)
-
-        min_idx = mx.min(frame_index, axis=1, keepdims=True)
-        positions = (frame_index - min_idx).reshape(-1)
-        cos, sin = rope_frequencies(positions, self.head_dim)
-        cos_seq = mx.broadcast_to(cos[:, None, :], (b * t, k + 1, self.head_dim)).reshape(b, t * (k + 1), self.head_dim)
-        sin_seq = mx.broadcast_to(sin[:, None, :], (b * t, k + 1, self.head_dim)).reshape(b, t * (k + 1), self.head_dim)
-        rope_seq = (cos_seq, sin_seq)
+        if cached_rope is not None:
+            rope_b1, rope_seq = cached_rope
+        else:
+            min_idx = mx.min(frame_index, axis=1, keepdims=True)
+            positions = (frame_index - min_idx).reshape(-1)
+            cos, sin = rope_frequencies(positions, self.head_dim)
+            cos_seq = mx.broadcast_to(cos[:, None, :], (b * t, k + 1, self.head_dim)).reshape(b, t * (k + 1), self.head_dim)
+            sin_seq = mx.broadcast_to(sin[:, None, :], (b * t, k + 1, self.head_dim)).reshape(b, t * (k + 1), self.head_dim)
+            rope_seq = (cos_seq, sin_seq)
+            rope_b1 = (cos_seq[:1], sin_seq[:1])
 
         video = None if cached_video_kv is not None else video_features.reshape(b * t, video_features.shape[-2], video_features.shape[-1])
         half = self.num_layers // 2
         skips = []
-        for layer, block in enumerate(self.blocks):
+
+        if use_dedup0:
+            ref_exp0 = mx.broadcast_to(nodes_ref[:1, None, :, :], (1, t, k, self.node_dim))
+            x_in0 = mx.concatenate([nodes[:1], ref_exp0], axis=-1).reshape(t, k, 2 * self.node_dim)
+            x0 = self.node_proj_in(x_in0.astype(self.node_proj_in.weight.dtype)).astype(mx.float32)
+            x0 = x0 + self._get_node_index_emb(k)[None, :, :]
+            t_emb0 = timesteps_embedding(flow_step[:1].reshape(-1), self.width)
+            flow_tok0 = self.flow_step_embedder(
+                t_emb0.astype(self.flow_step_embedder.linear_1.weight.dtype), use_metal=use_metal
+            ).astype(mx.float32)
+            x0 = mx.concatenate([flow_tok0[:, None, :], x0], axis=1)
+            x = self.blocks[0].forward_dedup_first(
+                x0,
+                rope_b1,
+                num_frames=t,
+                identity=id_mapped,
+                compute_dtype=compute_dtype,
+                use_metal=use_metal,
+                cached_video_kv=cached_video_kv[0],
+                cached_identity_kv=None if cached_identity_kv is None else cached_identity_kv[0],
+            )
+            if 0 < half:
+                skips.append(x)
+            start_layer = 1
+        else:
+            ref_exp = mx.broadcast_to(nodes_ref[:, None, :, :], (b, t, k, self.node_dim))
+            x_in = mx.concatenate([nodes, ref_exp], axis=-1).reshape(b * t, k, 2 * self.node_dim)
+            x = self.node_proj_in(x_in.astype(self.node_proj_in.weight.dtype)).astype(mx.float32)
+            x = x + self._get_node_index_emb(k)[None, :, :]
+            t_emb = timesteps_embedding(flow_step.reshape(-1), self.width)
+            flow_tok = self.flow_step_embedder(
+                t_emb.astype(self.flow_step_embedder.linear_1.weight.dtype), use_metal=use_metal
+            ).astype(mx.float32)
+            x = mx.concatenate([flow_tok[:, None, :], x], axis=1)
+            start_layer = 0
+
+        for layer in range(start_layer, self.num_layers):
+            block = self.blocks[layer]
             skip = skips.pop() if layer > half else None
             v_kv = None if cached_video_kv is None else cached_video_kv[layer]
             i_kv = None if cached_identity_kv is None else cached_identity_kv[layer]
@@ -525,7 +683,7 @@ class MotionDiffusionModel(nn.Module):
         return out.reshape(b, t, k, self.node_dim)
 
     @classmethod
-    def from_raw_safetensors(cls, folder, compute_dtype=mx.bfloat16, fuse_qkv=True, quant_bits=None):
+    def from_raw_safetensors(cls, folder, compute_dtype=mx.float16, fuse_qkv=True, quant_bits=None):
         with open(os.path.join(folder, "config.json"), "r") as f:
             cfg = json.load(f)
         model = cls(**cfg)
@@ -1017,18 +1175,27 @@ class TripoSGVAEEncoder(nn.Module):
         return mx.split(moments, 2, axis=-1)[0]
 
     @classmethod
-    def from_pretrained(cls, vae_dir, compute_dtype=mx.bfloat16):
+    def from_pretrained(cls, vae_dir, compute_dtype=mx.float16):
         with open(os.path.join(vae_dir, "config.json"), "r") as f:
             cfg = json.load(f)
+        h = cfg["num_attention_heads"]
+        w = cfg["width_encoder"]
+        d = w // h
         model = cls(
             in_channels=cfg["in_channels"],
             embed_frequency=cfg["embed_frequency"],
-            width=cfg["width_encoder"],
-            num_heads=cfg["num_attention_heads"],
+            width=w,
+            num_heads=h,
             num_layers=cfg["num_layers_encoder"],
             latent_channels=cfg["latent_channels"],
         )
         raw = mx.load(os.path.join(vae_dir, "diffusion_pytorch_model.safetensors"))
+        kv_raw = mx.concatenate([
+            raw["encoder.blocks.0.attn2.to_k.weight"],
+            raw["encoder.blocks.0.attn2.to_v.weight"],
+        ], axis=0).reshape(h, 2, d, w)
+        k0_w = kv_raw[:, 0, :, :].reshape(w, w)
+        v0_w = kv_raw[:, 1, :, :].reshape(w, w)
         mapped = {
             "proj_in.weight": raw["encoder.proj_in.weight"].astype(mx.float32),
             "proj_in.bias": raw["encoder.proj_in.bias"].astype(mx.float32),
@@ -1041,8 +1208,8 @@ class TripoSGVAEEncoder(nn.Module):
             "cross_block.norm_cross.weight": raw["encoder.blocks.0.attn2.norm_cross.weight"].astype(mx.float32),
             "cross_block.norm_cross.bias": raw["encoder.blocks.0.attn2.norm_cross.bias"].astype(mx.float32),
             "cross_block.to_q.weight": raw["encoder.blocks.0.attn2.to_q.weight"].astype(compute_dtype),
-            "cross_block.to_k.weight": raw["encoder.blocks.0.attn2.to_k.weight"].astype(compute_dtype),
-            "cross_block.to_v.weight": raw["encoder.blocks.0.attn2.to_v.weight"].astype(compute_dtype),
+            "cross_block.to_k.weight": k0_w.astype(compute_dtype),
+            "cross_block.to_v.weight": v0_w.astype(compute_dtype),
             "cross_block.to_out.weight": raw["encoder.blocks.0.attn2.to_out.0.weight"].astype(compute_dtype),
             "cross_block.to_out.bias": raw["encoder.blocks.0.attn2.to_out.0.bias"].astype(compute_dtype),
             "cross_block.norm3.weight": raw["encoder.blocks.0.norm3.weight"].astype(mx.float32),
@@ -1055,13 +1222,19 @@ class TripoSGVAEEncoder(nn.Module):
         for i in range(cfg["num_layers_encoder"]):
             src = f"encoder.blocks.{i + 1}"
             dst = f"self_blocks.{i}"
-            mapped[f"{dst}.norm1.weight"] = raw[f"{src}.norm1.weight"].astype(mx.float32)
-            mapped[f"{dst}.norm1.bias"] = raw[f"{src}.norm1.bias"].astype(mx.float32)
-            mapped[f"{dst}.qkv.weight"] = mx.concatenate([
+            qkv_raw = mx.concatenate([
                 raw[f"{src}.attn1.to_q.weight"],
                 raw[f"{src}.attn1.to_k.weight"],
                 raw[f"{src}.attn1.to_v.weight"],
-            ], axis=0).astype(compute_dtype)
+            ], axis=0).reshape(h, 3, d, w)
+            qkv_fixed = mx.concatenate([
+                qkv_raw[:, 0, :, :].reshape(w, w),
+                qkv_raw[:, 1, :, :].reshape(w, w),
+                qkv_raw[:, 2, :, :].reshape(w, w),
+            ], axis=0)
+            mapped[f"{dst}.norm1.weight"] = raw[f"{src}.norm1.weight"].astype(mx.float32)
+            mapped[f"{dst}.norm1.bias"] = raw[f"{src}.norm1.bias"].astype(mx.float32)
+            mapped[f"{dst}.qkv.weight"] = qkv_fixed.astype(compute_dtype)
             mapped[f"{dst}.to_out.weight"] = raw[f"{src}.attn1.to_out.0.weight"].astype(compute_dtype)
             mapped[f"{dst}.to_out.bias"] = raw[f"{src}.attn1.to_out.0.bias"].astype(compute_dtype)
             mapped[f"{dst}.norm3.weight"] = raw[f"{src}.norm3.weight"].astype(mx.float32)

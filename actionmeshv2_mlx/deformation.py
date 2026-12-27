@@ -468,8 +468,14 @@ class MeshDeformation:
         rest = joint_rest.astype(np.float64)
         src = edges[:, 0]
         dst = edges[:, 1]
+        num_edges = len(src)
         rest_off = rest[dst] - rest[src]
         ew = 1.0 / np.maximum(np.sum(rest_off * rest_off, axis=-1), 1e-12)
+
+        edge_ids = np.arange(num_edges, dtype=np.int64)
+        m_src = coo_matrix((np.ones(num_edges, dtype=np.float64), (src, edge_ids)), shape=(num_joints, num_edges)).tocsr()
+        m_dst = coo_matrix((np.ones(num_edges, dtype=np.float64), (dst, edge_ids)), shape=(num_joints, num_edges)).tocsr()
+        m_diff = (m_dst - m_src).tocsr()
 
         lap = np.zeros((num_joints, num_joints), dtype=np.float64)
         np.add.at(lap, (src, src), ew)
@@ -490,30 +496,32 @@ class MeshDeformation:
         start_free = positions[:, k:].copy()
 
         for _ in range(self.num_iterations):
-            rotations = self._best_rotations(positions, rest_off, ew, src, dst)
+            rotations = self._best_rotations(positions, rest_off, ew, src, dst, m_src)
             rotated = ew[None, :, None] * np.einsum("teij,ej->tei", rotations[:, src], rest_off)
-            rhs = np.zeros_like(positions)
-            for t_idx in range(num_frames):
-                np.add.at(rhs[t_idx], dst, rotated[t_idx])
-                np.add.at(rhs[t_idx], src, -rotated[t_idx])
+            rhs_flat = m_diff @ rotated.transpose(1, 0, 2).reshape(num_edges, num_frames * 3)
+            rhs = rhs_flat.reshape(num_joints, num_frames, 3).transpose(1, 0, 2)
             rhs_free = rhs[:, k:] - fixed_pull + prox * start_free
             if num_free > 0:
                 b_mat = rhs_free.transpose(1, 0, 2).reshape(num_free, -1)
                 solved = cho_solve(c_and_lower, b_mat)
                 positions[:, k:] = solved.reshape(num_free, num_frames, 3).transpose(1, 0, 2)
 
-        rotations = self._best_rotations(positions, rest_off, ew, src, dst)
+        rotations = self._best_rotations(positions, rest_off, ew, src, dst, m_src)
         translations = positions - np.einsum("tmij,mj->tmi", rotations, rest)
         return rotations.astype(np.float32), translations.astype(np.float32)
 
     @staticmethod
-    def _best_rotations(positions, rest_off, ew, src, dst):
+    def _best_rotations(positions, rest_off, ew, src, dst, m_src=None):
         t_len, m = positions.shape[:2]
         posed_off = positions[:, dst] - positions[:, src]
-        cov = np.zeros((t_len, m, 3, 3), dtype=np.float64)
         outer = ew[None, :, None, None] * posed_off[..., :, None] * rest_off[None, :, None, :]
-        for t_idx in range(t_len):
-            np.add.at(cov[t_idx], src, outer[t_idx])
+        if m_src is not None:
+            cov_flat = m_src @ outer.transpose(1, 0, 2, 3).reshape(len(src), t_len * 9)
+            cov = cov_flat.reshape(m, t_len, 3, 3).transpose(1, 0, 2, 3)
+        else:
+            cov = np.zeros((t_len, m, 3, 3), dtype=np.float64)
+            for t_idx in range(t_len):
+                np.add.at(cov[t_idx], src, outer[t_idx])
         return _nearest_rotation_np(cov)
 
 

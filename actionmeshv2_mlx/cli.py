@@ -22,7 +22,7 @@ def main():
     ap.add_argument("--weights_dir", type=str, required=True, help="ActionMeshV2 weights directory (raw or MLX)")
     ap.add_argument("--dinov2_dir", type=str, required=True, help="DINOv2-Large weights directory")
     ap.add_argument("--triposg_vae_dir", type=str, required=True, help="TripoSG VAE weights directory")
-    ap.add_argument("--dtype", type=str, default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    ap.add_argument("--dtype", type=str, default="float16", choices=["float16", "float32", "bfloat16"])
     ap.add_argument("--quant", type=int, default=None, choices=[4, 8])
     ap.add_argument("--start_frame", type=int, default=0)
     ap.add_argument("--stride", type=int, default=1)

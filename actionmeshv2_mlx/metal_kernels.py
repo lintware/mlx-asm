@@ -151,6 +151,80 @@ _RES_LN_F32_SRC = """
     }
 """
 
+_RES_LN_HALF_BIAS_F32_SRC = """
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = thread_index_in_simdgroup;
+    uint simd_id = simdgroup_index_in_threadgroup;
+    uint D = uint(meta[0]);
+    uint half_rows = uint(meta[1]);
+    uint base = row * D;
+    bool is_cond = (row >= half_rows);
+    uint y_base = is_cond ? ((row - half_rows) * D) : 0u;
+    float vals[8];
+    uint n_el = 0;
+    float s1 = 0.0f;
+    for (uint i = tid; i < D; i += 256u) {
+        float add_v = is_cond ? float(y_cond[y_base + i]) : float(bias_uncond[i]);
+        float xv = float(x[base + i]) + add_v;
+        x_out[base + i] = xv;
+        if (n_el < 8u) vals[n_el++] = xv;
+        s1 += xv;
+    }
+    s1 = simd_sum(s1);
+    threadgroup float scratch1[8];
+    threadgroup float scratch2[8];
+    if (simd_lane == 0u) {
+        scratch1[simd_id] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float v = (simd_lane < 8u) ? scratch1[simd_lane] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane == 0u) {
+            scratch1[0] = v / float(D);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = scratch1[0];
+    float s2 = 0.0f;
+    for (uint k = 0u; k < n_el; ++k) {
+        float d = vals[k] - mean;
+        s2 += d * d;
+    }
+    s2 = simd_sum(s2);
+    if (simd_lane == 0u) {
+        scratch2[simd_id] = s2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        float v = (simd_lane < 8u) ? scratch2[simd_lane] : 0.0f;
+        v = simd_sum(v);
+        if (simd_lane == 0u) {
+            scratch2[0] = rsqrt(v / float(D) + eps[0]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = scratch2[0];
+    uint k = 0u;
+    for (uint i = tid; i < D; i += 256u) {
+        float nv = (vals[k++] - mean) * inv_std;
+        ln_out[base + i] = T_OUT(nv * float(w[i]) + float(b[i]));
+    }
+"""
+
+_CONCAT_CAST_SRC = """
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint D = uint(meta[0]);
+    ulong in_base = ulong(row) * ulong(D);
+    ulong out_base = ulong(row) * ulong(2u * D);
+    for (uint i = tid; i < D; i += 256u) {
+        out[out_base + i] = T_OUT(a[in_base + i]);
+        out[out_base + D + i] = T_OUT(b[in_base + i]);
+    }
+"""
+
 _QKV_RMSNORM_ROPE_TRANSPOSE_SRC = """
     uint n = threadgroup_position_in_grid.x;
     uint h = threadgroup_position_in_grid.y;
@@ -291,6 +365,22 @@ _GELU_EXACT_SRC = """
     float erfc_z = poly * fast::exp(-z * z);
     float cdf = (v >= 0.0f) ? (1.0f - 0.5f * erfc_z) : (0.5f * erfc_z);
     out[idx] = T_OUT(v * cdf);
+"""
+
+_GELU_EXACT_VEC4_SRC = """
+    ulong base = ulong(thread_position_in_grid.x) * 4ul;
+    uint total = uint(meta[0]);
+    if (base >= ulong(total)) return;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 4u; ++k) {
+        float v = float(x[base + k]);
+        float z = fabs(v) * 0.7071067811865475f;
+        float t = 1.0f / (1.0f + 0.3275911f * z);
+        float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t - 0.284496736f) * t + 0.254829592f) * t;
+        float erfc_z = poly * fast::exp(-z * z);
+        float cdf = (v >= 0.0f) ? (1.0f - 0.5f * erfc_z) : (0.5f * erfc_z);
+        out[base + k] = T_OUT(v * cdf);
+    }
 """
 
 _LBS_DEFORM_SRC = """
@@ -463,10 +553,13 @@ _RASTER_SHADE_SRC = """
 
 _LN_F32_KERNEL = None
 _RES_LN_F32_KERNEL = None
+_RES_LN_HALF_BIAS_F32_KERNEL = None
+_CONCAT_CAST_KERNEL = None
 _QKV_RMSNORM_ROPE_KERNEL = None
 _QKV_RMSNORM_KERNEL = None
 _HEAD_RMSNORM_KERNEL = None
 _GELU_EXACT_KERNEL = None
+_GELU_EXACT_VEC4_KERNEL = None
 _LBS_DEFORM_KERNEL = None
 _RASTER_DEPTH_KERNEL = None
 _RASTER_SHADE_KERNEL = None
@@ -494,6 +587,30 @@ def _get_res_ln_f32_kernel():
             source=_RES_LN_F32_SRC,
         )
     return _RES_LN_F32_KERNEL
+
+
+def _get_res_ln_half_bias_f32_kernel():
+    global _RES_LN_HALF_BIAS_F32_KERNEL
+    if _RES_LN_HALF_BIAS_F32_KERNEL is None:
+        _RES_LN_HALF_BIAS_F32_KERNEL = mx.fast.metal_kernel(
+            name="amv2_res_layernorm_half_bias_f32",
+            input_names=["x", "y_cond", "bias_uncond", "w", "b", "eps", "meta"],
+            output_names=["x_out", "ln_out"],
+            source=_RES_LN_HALF_BIAS_F32_SRC,
+        )
+    return _RES_LN_HALF_BIAS_F32_KERNEL
+
+
+def _get_concat_cast_kernel():
+    global _CONCAT_CAST_KERNEL
+    if _CONCAT_CAST_KERNEL is None:
+        _CONCAT_CAST_KERNEL = mx.fast.metal_kernel(
+            name="amv2_concat_cast",
+            input_names=["a", "b", "meta"],
+            output_names=["out"],
+            source=_CONCAT_CAST_SRC,
+        )
+    return _CONCAT_CAST_KERNEL
 
 
 def _get_qkv_rmsnorm_rope_kernel():
@@ -542,6 +659,18 @@ def _get_gelu_exact_kernel():
             source=_GELU_EXACT_SRC,
         )
     return _GELU_EXACT_KERNEL
+
+
+def _get_gelu_exact_vec4_kernel():
+    global _GELU_EXACT_VEC4_KERNEL
+    if _GELU_EXACT_VEC4_KERNEL is None:
+        _GELU_EXACT_VEC4_KERNEL = mx.fast.metal_kernel(
+            name="amv2_gelu_exact_vec4",
+            input_names=["x", "meta"],
+            output_names=["out"],
+            source=_GELU_EXACT_VEC4_SRC,
+        )
+    return _GELU_EXACT_VEC4_KERNEL
 
 
 def _get_lbs_deform_kernel():
@@ -616,6 +745,42 @@ def metal_res_layernorm_f32(x, y, weight, bias, eps=1e-5, out_dtype=None):
     )
 
 
+def metal_res_layernorm_half_bias_f32(x, y_cond, bias_uncond, weight, bias, eps=1e-5, out_dtype=None):
+    orig_shape = x.shape
+    d = orig_shape[-1]
+    rows = x.size // d
+    half_rows = rows // 2
+    target_dtype = x.dtype if out_dtype is None else out_dtype
+    x_c = mx.contiguous(x)
+    y_c = mx.contiguous(y_cond)
+    b_u = mx.contiguous(bias_uncond.astype(y_c.dtype))
+    return _get_res_ln_half_bias_f32_kernel()(
+        inputs=[x_c, y_c, b_u, weight, bias, _f32_scalar(eps), _u32_meta(d, half_rows)],
+        template=[("T_X", x_c.dtype), ("T_Y", y_c.dtype), ("T_OUT", target_dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[orig_shape, orig_shape],
+        output_dtypes=[mx.float32, target_dtype],
+    )
+
+
+def metal_concat_cast(a, b, out_dtype):
+    orig_shape = a.shape
+    d = orig_shape[-1]
+    rows = a.size // d
+    a_c = mx.contiguous(a)
+    b_c = mx.contiguous(b)
+    out_shape = (*orig_shape[:-1], 2 * d)
+    return _get_concat_cast_kernel()(
+        inputs=[a_c, b_c, _u32_meta(d)],
+        template=[("T_IN", a_c.dtype), ("T_OUT", out_dtype)],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[out_shape],
+        output_dtypes=[out_dtype],
+    )[0]
+
+
 def metal_qkv_rmsnorm_rope_transpose(qkv, wq, wk, cos_tab, sin_tab, num_heads, eps=1e-6, out_dtype=None):
     b, n, three_c = qkv.shape
     d = (three_c // 3) // num_heads
@@ -669,6 +834,15 @@ def metal_gelu_exact(x, out_dtype=None):
     target_dtype = x.dtype if out_dtype is None else out_dtype
     x_c = mx.contiguous(x)
     total = x_c.size
+    if total % 4 == 0:
+        return _get_gelu_exact_vec4_kernel()(
+            inputs=[x_c, _u32_meta(total)],
+            template=[("T_IN", x_c.dtype), ("T_OUT", target_dtype)],
+            grid=(total // 4, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[target_dtype],
+        )[0]
     return _get_gelu_exact_kernel()(
         inputs=[x_c, _u32_meta(total)],
         template=[("T_IN", x_c.dtype), ("T_OUT", target_dtype)],
