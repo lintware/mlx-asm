@@ -237,3 +237,4 @@ BENCHMARK_LOG.md         Full hillclimb decision log, methodology, and variance 
 | [BENCHMARK_LOG.md](BENCHMARK_LOG.md) | Every hillclimb iteration, kept or reverted, with methodology and variance ranges |
 | [docs/design.md](docs/design.md) | Architecture notes |
 | [docs/protocol.md](docs/protocol.md) | Protocol notes |
+| [docs/tinyasr.md](docs/tinyasr.md) | Native Metal 3/4 TinyASR engine, architecture, license notes, and benchmarks |

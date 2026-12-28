@@ -60,9 +60,9 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test test-gguf test-server test-metal4 test-sam test-prefix test-pixrenderer pixrenderer bench bench-0.8b clean
+.PHONY: all test test-gguf test-server test-metal4 test-sam test-prefix test-pixrenderer pixrenderer test-tinyasr tinyasr bench bench-0.8b clean
 
-all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b $(BUILD)/test_pixrenderer $(BUILD)/pixrenderer-cli
+all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b $(BUILD)/test_pixrenderer $(BUILD)/pixrenderer-cli $(BUILD)/test_tinyasr $(BUILD)/tinyasr-cli
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -179,6 +179,34 @@ pixrenderer: $(BUILD)/pixrenderer-cli $(BUILD)/test_pixrenderer
 
 test-pixrenderer: $(BUILD)/test_pixrenderer
 	$(BUILD)/test_pixrenderer
+
+TASR_METAL_OBJ :=
+TASR_ZLIB_CFLAGS :=
+TASR_ZLIB_LDFLAGS :=
+ifeq ($(UNAME_S),Darwin)
+  TASR_METAL_OBJ := $(BUILD)/tinyasr_metal.o
+  TASR_ZLIB_CFLAGS := -DTASR_HAVE_ZLIB=1
+  TASR_ZLIB_LDFLAGS := -lz -framework Accelerate
+$(BUILD)/tinyasr_metal.o: src/metal/tinyasr_metal.m src/tinyasr.h | $(BUILD)
+	$(CC) -O3 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+endif
+
+$(BUILD)/tinyasr_core.o: src/tinyasr_core.c src/tinyasr.h | $(BUILD)
+	$(CC) $(CFLAGS) -O3 $(TASR_ZLIB_CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/tinyasr_cpu.o: src/tinyasr_cpu.c src/tinyasr.h | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Isrc -c $< -o $@
+
+$(BUILD)/tinyasr-cli: src/tinyasr_cli.c $(BUILD)/tinyasr_core.o $(BUILD)/tinyasr_cpu.o $(TASR_METAL_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Isrc $^ $(LDFLAGS) $(TASR_ZLIB_LDFLAGS) -o $@
+
+$(BUILD)/test_tinyasr: tests/test_tinyasr.c $(BUILD)/tinyasr_core.o $(BUILD)/tinyasr_cpu.o $(TASR_METAL_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Isrc $^ $(LDFLAGS) $(TASR_ZLIB_LDFLAGS) -o $@
+
+tinyasr: $(BUILD)/tinyasr-cli $(BUILD)/test_tinyasr
+
+test-tinyasr: $(BUILD)/test_tinyasr
+	$(BUILD)/test_tinyasr
 
 test-prefix: $(BUILD)/test_qwen4_prefix
 	$(BUILD)/test_qwen4_prefix
