@@ -32,8 +32,8 @@ Verified via `python -m actionmeshv2_mlx.verify_parity` on real `facebook/Action
 | TripoSG VAE Encoder MLX FP32 vs PyTorch TripoSG FP32 | 0.000003 | 0.000000 | 1.000000 |
 | Decoupler (mesh) MLX FP32 vs PyTorch FP32 | 0.000091 | 0.000005 | 1.000000 |
 | DINOv2-Large MLX FP32 vs HF PyTorch FP32 | 0.000089 | 0.000007 | 1.000000 |
-| MotionDiT MLX FP32 (Opt Metal 3 + KV-Cache + Dedup0) vs PyTorch FP32 | 0.000005 | 0.000001 | 1.000000 |
-| MotionDiT MLX FP16 (Opt Metal 3 + KV-Cache + Dedup0) vs PyTorch FP32 | 0.000916 | 0.000132 | 1.000000 |
+| MotionDiT MLX FP32 (Opt Metal 3 + KV-Cache + Dedup0) vs PyTorch FP32 | 0.000002 | 0.000000 | 1.000000 |
+| MotionDiT MLX FP16 (Opt Metal 3 + KV-Cache + Dedup0) vs PyTorch FP32 | 0.000285 | 0.000054 | 1.000000 |
 
 End-to-end 46-frame 4D mesh animation parity on Kangaroo (3 windows, 45 flow steps, 128 nodes, 4,010 vertices):
 - Optimized MLX FP16 vs Optimized MLX FP32: **0.00180** max / **0.00024** mean node L2 diff, **0.00178** max / **0.00025** mean vertex L2 diff.
@@ -41,22 +41,27 @@ End-to-end 46-frame 4D mesh animation parity on Kangaroo (3 windows, 45 flow ste
 
 ## Verified Benchmarks (Apple Mac Studio M3 Ultra, 60-Core GPU, 96 GB Unified RAM)
 
-### 16-Frame Window Motion Diffusion (15 Rectified-Flow Steps, CFG batch=2, 5 alternating trials)
+### 16-Frame Window Motion Diffusion (15 Rectified-Flow Steps, CFG batch=2, Matched-Precision Comparison)
 
-| Configuration | Median s/window | Min-Max Range | ms / step | Window FPS | Peak Metal RAM | Load Time | Speedup vs PT MPS |
+Measured on 28 Dec 2026 on macOS 15.6 (MLX 0.33.0 vs PyTorch 2.16.0 MPS). Speedup is reported against the **same-precision** PyTorch MPS median (3 trials for PyTorch MPS, 5 trials for optimized MLX, 3 trials for unfused MLX baseline):
+
+| Configuration | Median s/window | Min-Max Range | ms / step | Window FPS | Peak Metal RAM | Load Time | Speedup vs Same-Precision PT MPS |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Upstream PyTorch MPS FP32 (1 run) | 22.20 s | - | 1,480.1 | 0.72 | - | - | 1.00x |
-| MLX FP32 baseline (unfused, uncached, 3 trials) | 18.83 s | 18.82-19.17 s | 1,255.4 | 0.85 | 7.95 GB | - | 1.18x |
-| **MLX FP32 optimized (Metal 3 + KV-Cache + Dedup0)** | **15.12 s** | **15.11-15.13 s** | **1,008.2** | **1.06** | **12.92 GB** | **0.21 s** | **1.47x** |
-| **MLX FP16 optimized (Metal 3 + KV-Cache + Dedup0, no quant)** | **13.29 s** | **13.29-13.30 s** | **886.3** | **1.20** | **5.23 GB** | **0.17 s** | **1.67x** |
+| Upstream PyTorch MPS FP32 (3 trials) | 20.13 s | 20.12-20.14 s | 1,342.0 | 0.79 | - | - | 1.00x (FP32 ref) |
+| Upstream PyTorch MPS FP16 (3 trials) | 18.00 s | 17.99-18.01 s | 1,200.1 | 0.89 | - | - | 1.00x (FP16 ref) |
+| MLX FP32 baseline (unfused, uncached, 3 trials) | 18.85 s | 18.84-18.85 s | 1,256.5 | 0.85 | 7.92 GiB | - | 1.07x (vs PT FP32) |
+| **MLX FP32 optimized (Metal 3 + KV-Cache + Dedup0, 5 trials)** | **15.08 s** | **15.08-15.08 s** | **1,005.2** | **1.06** | **12.92 GiB** | **0.22 s** | **1.34x (vs PT FP32)** |
+| **MLX FP16 optimized (Metal 3 + KV-Cache + Dedup0, no quant, 5 trials)** | **13.29 s** | **13.27-13.29 s** | **885.8** | **1.20** | **5.23 GiB** | **0.31 s** | **1.35x (vs PT FP16)** |
+
+*Methodology note:* Speedups compare matched precisions across repeated trials on the same M3 Ultra (FP16 vs PyTorch MPS FP16 at **1.35x**, FP32 vs PyTorch MPS FP32 at **1.34x**), replacing an earlier cross-precision single-run comparison.
 
 ### End-to-End 4D Mesh Animation (Full 4-Model Pipeline, Real Assets)
 
 | Run | Total 4D Time | Load | Peak Metal RAM | Factorize (12 copies) | DINOv2-Large | Motion DiT | Sparse ARAP + Metal 3 LBS |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Kangaroo 46f (MLX FP16, no quant)** | **44.61 s** | **0.77 s** | **6.86 GB** | 1.91 s | 0.96 s | **39.85 s (13.28 s/w)** | 1.88 s |
-| **Kangaroo 46f (MLX FP32, pure FP32)** | **50.29 s** | **0.42 s** | **12.95 GB** | 2.13 s | 1.00 s | **45.25 s (15.08 s/w)** | 1.91 s |
-| **Singapore Goose 48f (MLX FP16, no quant)** | **58.51 s** | **0.77 s** | **6.86 GB** | 1.94 s | 1.29 s | **53.23 s (13.31 s/w)** | 2.04 s |
+| **Kangaroo 46f (MLX FP16, no quant, median of 3 runs, 28 Dec)** | **44.82 s** | **0.94 s** | **6.86 GiB** | 1.93 s | 1.03 s | **39.90 s (13.30 s/w)** | 1.96 s |
+| **Kangaroo 46f (MLX FP32, pure FP32, 22 Dec)** | **50.29 s** | **0.42 s** | **12.95 GiB** | 2.13 s | 1.00 s | **45.25 s (15.08 s/w)** | 1.91 s |
+| **Singapore Goose 48f (MLX FP16, no quant, 22 Dec)** | **58.51 s** | **0.77 s** | **6.86 GiB** | 1.94 s | 1.29 s | **53.23 s (13.31 s/w)** | 2.04 s |
 
 ## Quick Start
 
