@@ -60,9 +60,9 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test test-gguf test-server test-metal4 test-sam test-prefix bench bench-0.8b clean
+.PHONY: all test test-gguf test-server test-metal4 test-sam test-prefix test-pixrenderer pixrenderer bench bench-0.8b clean
 
-all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b
+all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b $(BUILD)/test_pixrenderer $(BUILD)/pixrenderer-cli
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -154,6 +154,31 @@ $(BUILD)/test_ngram_sam: tests/test_ngram_sam.c src/ngram_sam.c src/ngram_sam.h 
 
 $(BUILD)/test_qwen4_prefix: tests/test_qwen4_prefix.c src/qwen4_prefix.h | $(BUILD)
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc $< -o $@
+
+PIXR_METAL_OBJ :=
+PIXR_ZLIB_CFLAGS :=
+PIXR_ZLIB_LDFLAGS :=
+ifeq ($(UNAME_S),Darwin)
+  PIXR_METAL_OBJ := $(BUILD)/pixrenderer_metal.o
+  PIXR_ZLIB_CFLAGS := -DPIXR_HAVE_ZLIB=1
+  PIXR_ZLIB_LDFLAGS := -lz -framework Accelerate
+$(BUILD)/pixrenderer_metal.o: src/metal/pixrenderer_metal.m src/pixrenderer.h src/safetensors.h | $(BUILD)
+	$(CC) -O3 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+endif
+
+$(BUILD)/pixrenderer_core.o: src/pixrenderer_core.c src/pixrenderer.h | $(BUILD)
+	$(CC) $(CFLAGS) $(PIXR_ZLIB_CFLAGS) -Isrc -c $< -o $@
+
+$(BUILD)/pixrenderer-cli: src/pixrenderer_cli.c $(BUILD)/pixrenderer_core.o $(BUILD)/safetensors.o $(PIXR_METAL_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) $(PIXR_ZLIB_LDFLAGS) -o $@
+
+$(BUILD)/test_pixrenderer: tests/test_pixrenderer.c $(BUILD)/pixrenderer_core.o $(BUILD)/safetensors.o | $(BUILD)
+	$(CC) $(CFLAGS) -Isrc $^ $(LDFLAGS) $(PIXR_ZLIB_LDFLAGS) -o $@
+
+pixrenderer: $(BUILD)/pixrenderer-cli $(BUILD)/test_pixrenderer
+
+test-pixrenderer: $(BUILD)/test_pixrenderer
+	$(BUILD)/test_pixrenderer
 
 test-prefix: $(BUILD)/test_qwen4_prefix
 	$(BUILD)/test_qwen4_prefix

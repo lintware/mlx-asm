@@ -13,7 +13,10 @@ typedef enum {
     ST_BF16 = 3,
     ST_U8 = 4,
     ST_I32 = 5,
-    ST_F8_E4M3 = 6
+    ST_F8_E4M3 = 6,
+    ST_U32 = 7,
+    ST_I8 = 8,
+    ST_I64 = 9
 } st_dtype_t;
 
 typedef struct {
@@ -23,7 +26,7 @@ typedef struct {
     uint64_t nbytes;
     st_dtype_t dtype;
     uint32_t ndim;
-    uint64_t shape[4];
+    uint64_t shape[6];
 } st_tensor_t;
 
 typedef struct {
@@ -46,6 +49,7 @@ typedef struct {
 } st_model_t;
 
 int st_model_open(st_model_t *m, const char *dir_or_file);
+int st_model_open_prefix(st_model_t *m, const char *dir, const char *prefix);
 void st_model_close(st_model_t *m);
 const st_tensor_t *st_find(const st_model_t *m, const char *name);
 const uint8_t *st_tensor_ptr(const st_model_t *m, const st_tensor_t *t);

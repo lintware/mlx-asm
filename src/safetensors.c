@@ -28,6 +28,9 @@ static st_dtype_t parse_dtype(const char *s, size_t len)
     if (len == 2 && memcmp(s, "U8", 2) == 0) return ST_U8;
     if (len == 3 && memcmp(s, "I32", 3) == 0) return ST_I32;
     if (len == 7 && memcmp(s, "F8_E4M3", 7) == 0) return ST_F8_E4M3;
+    if (len == 3 && memcmp(s, "U32", 3) == 0) return ST_U32;
+    if (len == 2 && memcmp(s, "I8", 2) == 0) return ST_I8;
+    if (len == 3 && memcmp(s, "I64", 3) == 0) return ST_I64;
     return ST_UNKNOWN;
 }
 
@@ -182,7 +185,7 @@ static int parse_shard_header(st_model_t *m, uint32_t shard_idx)
                         uint64_t d = 0;
                         p = parse_u64(p, end, &d);
                         if (!p) return -1;
-                        if (t.ndim < 4) t.shape[t.ndim] = d;
+                        if (t.ndim < 6) t.shape[t.ndim] = d;
                         t.ndim++;
                         p = skip_ws(p, end);
                         if (p < end && *p == ',') p++;
@@ -263,6 +266,41 @@ static int open_shard(st_model_t *m, const char *path)
     }
     uint32_t idx = m->n_shards++;
     return parse_shard_header(m, idx);
+}
+
+int st_model_open_prefix(st_model_t *m, const char *dir, const char *prefix)
+{
+    memset(m, 0, sizeof(*m));
+    snprintf(m->dir, sizeof(m->dir), "%s", dir);
+    DIR *d = opendir(m->dir);
+    if (!d) return -1;
+    char *files[ST_MAX_SHARDS];
+    uint32_t nf = 0;
+    size_t plen = prefix ? strlen(prefix) : 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t nlen = strlen(ent->d_name);
+        if (nlen > 12 && strcmp(ent->d_name + nlen - 12, ".safetensors") == 0) {
+            if (plen > 0 && strncmp(ent->d_name, prefix, plen) != 0) continue;
+            if (nf < ST_MAX_SHARDS) {
+                char *full = malloc(strlen(m->dir) + nlen + 2);
+                if (!full) { closedir(d); st_model_close(m); return -1; }
+                sprintf(full, "%s/%s", m->dir, ent->d_name);
+                files[nf++] = full;
+            }
+        }
+    }
+    closedir(d);
+    if (nf == 0) return -1;
+    qsort(files, nf, sizeof(char *), cmp_str);
+    int rc = 0;
+    for (uint32_t i = 0; i < nf; i++) {
+        if (rc == 0) rc = open_shard(m, files[i]);
+        free(files[i]);
+    }
+    if (rc != 0) { st_model_close(m); return -1; }
+    if (build_ht(m) != 0) { st_model_close(m); return -1; }
+    return 0;
 }
 
 int st_model_open(st_model_t *m, const char *dir_or_file)
