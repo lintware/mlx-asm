@@ -264,8 +264,12 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_pf_gqa_8h;
     id<MTLComputePipelineState> p_router_fused_m1;
     id<MTLComputePipelineState> p_router_fused_m1_rms;
+    id<MTLComputePipelineState> p_router_fused_m1_rms_sk4;
     id<MTLComputePipelineState> p_router_gemv_f16;
     id<MTLComputePipelineState> p_router_topk;
+    id<MTLComputePipelineState> p_moe_gu_q4a_m1_rt;
+    id<MTLComputePipelineState> p_moe_gu_q4_k_m1_rt;
+    id<MTLComputePipelineState> p_moe_gu_q8_0_m1_rt;
     id<MTLComputePipelineState> p_moe_gu_q4_k;
     id<MTLComputePipelineState> p_moe_gu_q8_0;
     id<MTLComputePipelineState> p_moe_gu_q4a;
@@ -1472,57 +1476,69 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
-        [enc setComputePipelineState:e->p_rmsnorm];
-        [enc setBytes:rms_cfg length:sizeof(rms_cfg) atIndex:0];
-        [enc setBuffer:e->b_x offset:0 atIndex:1];
-        [enc setBuffer:ly->post_norm.buf offset:ly->post_norm.off atIndex:2];
-        [enc setBuffer:e->b_xn offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(total_tok, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
         int use_i8_moe = (total_tok >= 32u && e->metal4_i8_active && cfg->n_ff_shexp == n_ff &&
                           ly->ffn_gate_exps.is_q4a && ly->ffn_up_exps.is_q4a && ly->ffn_down_exps.is_q4a &&
                           ly->ffn_gate_shexp.is_q4a && ly->ffn_up_shexp.is_q4a && ly->ffn_down_shexp.is_q4a);
 
+        int fuse_m1_rt = 0;
         if (total_tok == 1u) {
             uint32_t rg_cfg[3] = { cfg->n_experts, D, eps_bits };
-            [enc setComputePipelineState:e->p_router_fused_m1_rms];
+            id<MTLComputePipelineState> p_rt = e->metal4_active ? e->p_router_fused_m1_rms : e->p_router_fused_m1_rms_sk4;
+            uint32_t rt_thr = e->metal4_active ? 32u : 128u;
+            [enc setComputePipelineState:p_rt];
             [enc setBytes:rg_cfg length:sizeof(rg_cfg) atIndex:0];
             [enc setBuffer:ly->router_f16.buf offset:ly->router_f16.off atIndex:1];
             [enc setBuffer:e->b_x offset:0 atIndex:2];
             [enc setBuffer:ly->post_norm.buf offset:ly->post_norm.off atIndex:3];
             [enc setBuffer:e->b_rlogits offset:0 atIndex:4];
+            [enc setBuffer:e->b_xn offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(cfg->n_experts + 1u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        } else if (total_tok <= 8u) {
+                threadsPerThreadgroup:MTLSizeMake(rt_thr, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            uint32_t rg_cfg[3] = { cfg->n_experts, D, total_tok };
-            [enc setComputePipelineState:e->p_router_gemv_f16];
-            [enc setBytes:rg_cfg length:sizeof(rg_cfg) atIndex:0];
-            [enc setBuffer:ly->router_f16.buf offset:ly->router_f16.off atIndex:1];
-            [enc setBuffer:e->b_xn offset:0 atIndex:2];
-            [enc setBuffer:e->b_rlogits offset:0 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((cfg->n_experts + 1u + 3u) / 4u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else {
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            encode_f16_linear(e, enc, &ly->router_f16, NULL, e->b_xn, 0, e->b_rlogits, 0,
-                              total_tok, cfg->n_experts + 1u, D, 0u, 0u);
-            if (use_i8_moe) {
-                encode_i8_quantize64(e, enc, e->b_xn, total_tok * D);
+            if (ly->ffn_gate_exps.is_q4a ||
+                ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K ||
+                ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q8_0) {
+                fuse_m1_rt = 1;
             }
+        } else {
+            [enc setComputePipelineState:e->p_rmsnorm];
+            [enc setBytes:rms_cfg length:sizeof(rms_cfg) atIndex:0];
+            [enc setBuffer:e->b_x offset:0 atIndex:1];
+            [enc setBuffer:ly->post_norm.buf offset:ly->post_norm.off atIndex:2];
+            [enc setBuffer:e->b_xn offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(total_tok, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (total_tok <= 8u) {
+                uint32_t rg_cfg[3] = { cfg->n_experts, D, total_tok };
+                [enc setComputePipelineState:e->p_router_gemv_f16];
+                [enc setBytes:rg_cfg length:sizeof(rg_cfg) atIndex:0];
+                [enc setBuffer:ly->router_f16.buf offset:ly->router_f16.off atIndex:1];
+                [enc setBuffer:e->b_xn offset:0 atIndex:2];
+                [enc setBuffer:e->b_rlogits offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((cfg->n_experts + 1u + 3u) / 4u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                encode_f16_linear(e, enc, &ly->router_f16, NULL, e->b_xn, 0, e->b_rlogits, 0,
+                                  total_tok, cfg->n_experts + 1u, D, 0u, 0u);
+                if (use_i8_moe) {
+                    encode_i8_quantize64(e, enc, e->b_xn, total_tok * D);
+                }
+            }
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        uint32_t tk_cfg[2] = { cfg->n_experts, topk };
-        [enc setComputePipelineState:e->p_router_topk];
-        [enc setBytes:tk_cfg length:sizeof(tk_cfg) atIndex:0];
-        [enc setBuffer:e->b_rlogits offset:0 atIndex:1];
-        [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
-        [enc setBuffer:e->b_top_w offset:0 atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(total_tok, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (!fuse_m1_rt) {
+            uint32_t tk_cfg[2] = { cfg->n_experts, topk };
+            [enc setComputePipelineState:e->p_router_topk];
+            [enc setBytes:tk_cfg length:sizeof(tk_cfg) atIndex:0];
+            [enc setBuffer:e->b_rlogits offset:0 atIndex:1];
+            [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
+            [enc setBuffer:e->b_top_w offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(total_tok, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
 
         id<MTLComputePipelineState> pf_gu = nil;
         id<MTLComputePipelineState> pf_dn = nil;
@@ -1852,27 +1868,50 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         } else {
-            uint32_t gu_cfg[3] = { n_ff, D, topk };
-            id<MTLComputePipelineState> p_gu = nil;
-            uint32_t gu_tg = 128u;
-            if (ly->ffn_gate_exps.is_q4a) { p_gu = e->p_moe_gu_q4a; gu_tg = 64u; }
-            else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) { p_gu = e->p_moe_gu_q4_k; gu_tg = 64u; }
-            else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q8_0) p_gu = e->p_moe_gu_q8_0;
-            else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_F32) p_gu = e->p_moe_gu_f32;
-            else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_BF16) p_gu = e->p_moe_gu_bf16;
-            else p_gu = e->p_moe_gu_f16;
-            [enc setComputePipelineState:p_gu];
-            [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
-            [enc setBuffer:ly->ffn_gate_exps.buf offset:ly->ffn_gate_exps.off atIndex:1];
-            [enc setBuffer:ly->ffn_up_exps.buf offset:ly->ffn_up_exps.off atIndex:2];
-            [enc setBuffer:ly->ffn_gate_shexp.buf offset:ly->ffn_gate_shexp.off atIndex:3];
-            [enc setBuffer:ly->ffn_up_shexp.buf offset:ly->ffn_up_shexp.off atIndex:4];
-            [enc setBuffer:e->b_xn offset:0 atIndex:5];
-            [enc setBuffer:e->b_top_ids offset:0 atIndex:6];
-            [enc setBuffer:e->b_moe_act offset:0 atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7u) / 8u, topk + 1u, total_tok)
-                threadsPerThreadgroup:MTLSizeMake(gu_tg, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if (fuse_m1_rt) {
+                uint32_t gu_cfg[4] = { n_ff, D, topk, cfg->n_experts };
+                id<MTLComputePipelineState> p_gu = nil;
+                uint32_t gu_tg = 128u;
+                if (ly->ffn_gate_exps.is_q4a) { p_gu = e->p_moe_gu_q4a_m1_rt; gu_tg = 64u; }
+                else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) { p_gu = e->p_moe_gu_q4_k_m1_rt; gu_tg = 128u; }
+                else { p_gu = e->p_moe_gu_q8_0_m1_rt; gu_tg = 128u; }
+                [enc setComputePipelineState:p_gu];
+                [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
+                [enc setBuffer:ly->ffn_gate_exps.buf offset:ly->ffn_gate_exps.off atIndex:1];
+                [enc setBuffer:ly->ffn_up_exps.buf offset:ly->ffn_up_exps.off atIndex:2];
+                [enc setBuffer:ly->ffn_gate_shexp.buf offset:ly->ffn_gate_shexp.off atIndex:3];
+                [enc setBuffer:ly->ffn_up_shexp.buf offset:ly->ffn_up_shexp.off atIndex:4];
+                [enc setBuffer:e->b_xn offset:0 atIndex:5];
+                [enc setBuffer:e->b_rlogits offset:0 atIndex:6];
+                [enc setBuffer:e->b_top_ids offset:0 atIndex:7];
+                [enc setBuffer:e->b_top_w offset:0 atIndex:8];
+                [enc setBuffer:e->b_moe_act offset:0 atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7u) / 8u, topk + 1u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(gu_tg, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            } else {
+                uint32_t gu_cfg[3] = { n_ff, D, topk };
+                id<MTLComputePipelineState> p_gu = nil;
+                uint32_t gu_tg = 128u;
+                if (ly->ffn_gate_exps.is_q4a) { p_gu = e->p_moe_gu_q4a; gu_tg = 64u; }
+                else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) { p_gu = e->p_moe_gu_q4_k; gu_tg = 128u; }
+                else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q8_0) p_gu = e->p_moe_gu_q8_0;
+                else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_F32) p_gu = e->p_moe_gu_f32;
+                else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_BF16) p_gu = e->p_moe_gu_bf16;
+                else p_gu = e->p_moe_gu_f16;
+                [enc setComputePipelineState:p_gu];
+                [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
+                [enc setBuffer:ly->ffn_gate_exps.buf offset:ly->ffn_gate_exps.off atIndex:1];
+                [enc setBuffer:ly->ffn_up_exps.buf offset:ly->ffn_up_exps.off atIndex:2];
+                [enc setBuffer:ly->ffn_gate_shexp.buf offset:ly->ffn_gate_shexp.off atIndex:3];
+                [enc setBuffer:ly->ffn_up_shexp.buf offset:ly->ffn_up_shexp.off atIndex:4];
+                [enc setBuffer:e->b_xn offset:0 atIndex:5];
+                [enc setBuffer:e->b_top_ids offset:0 atIndex:6];
+                [enc setBuffer:e->b_moe_act offset:0 atIndex:7];
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7u) / 8u, topk + 1u, total_tok)
+                    threadsPerThreadgroup:MTLSizeMake(gu_tg, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
 
             uint32_t dn_cfg[3] = { D, n_ff, topk };
             id<MTLComputePipelineState> p_dn = nil;
@@ -2311,8 +2350,12 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_pf_gqa_8h = make_pso(e->dev, e->lib, @"mcpo_pf_gqa_8h_m3");
     e->p_router_fused_m1 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1");
     e->p_router_fused_m1_rms = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1_rms");
+    e->p_router_fused_m1_rms_sk4 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1_rms_sk4");
     e->p_router_gemv_f16 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16");
     e->p_router_topk = make_pso(e->dev, e->lib, @"mcpo_router_topk");
+    e->p_moe_gu_q4a_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a_m1_rt");
+    e->p_moe_gu_q4_k_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k_m1_rt");
+    e->p_moe_gu_q8_0_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q8_0_m1_rt");
     e->p_moe_gu_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k");
     e->p_moe_gu_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q8_0");
     e->p_moe_gu_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a");
@@ -3972,6 +4015,7 @@ int mcpo_metal_bench_kernels(mcpo_metal_engine_t *e)
                 mcpo_gpu_layer_t *ly = &e->layers[l];
                 uint32_t gu_cfg[3] = { n_ff, D, topk };
                 id<MTLComputePipelineState> p_gu = ly->ffn_gate_exps.is_q4a ? e->p_moe_gu_q4a : e->p_moe_gu_q4_k;
+                uint32_t gu_tg = ly->ffn_gate_exps.is_q4a ? 64u : 128u;
                 [enc setComputePipelineState:p_gu];
                 [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
                 [enc setBuffer:ly->ffn_gate_exps.buf offset:ly->ffn_gate_exps.off atIndex:1];
@@ -3981,7 +4025,7 @@ int mcpo_metal_bench_kernels(mcpo_metal_engine_t *e)
                 [enc setBuffer:e->b_xn offset:0 atIndex:5];
                 [enc setBuffer:e->b_top_ids offset:0 atIndex:6];
                 [enc setBuffer:e->b_moe_act offset:0 atIndex:7];
-                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7u) / 8u, topk + 1u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7u) / 8u, topk + 1u, 1) threadsPerThreadgroup:MTLSizeMake(gu_tg, 1, 1)];
             }
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
         }
@@ -4355,43 +4399,23 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
         double b = 0.0;
         for (uint32_t l = 0; l < nl; l++) b += slice_active_bytes(&e->layers[l].router_f16, 1u);
         double fl = 2.0 * (double)nl * (double)(cfg->n_experts + 1u) * (double)D;
-        double ms = time_cb_gpu_ms(e, 1, ^(id<MTLComputeCommandEncoder> enc) {
-            uint32_t rms_cfg[2] = { D, eps_bits };
+        double ms = time_cb_gpu_ms(e, 0, ^(id<MTLComputeCommandEncoder> enc) {
             uint32_t rg_cfg[3] = { cfg->n_experts, D, eps_bits };
+            id<MTLComputePipelineState> p_rt = e->metal4_active ? e->p_router_fused_m1_rms : e->p_router_fused_m1_rms_sk4;
+            uint32_t rt_thr = e->metal4_active ? 32u : 128u;
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
-                [enc setComputePipelineState:e->p_rmsnorm];
-                [enc setBytes:rms_cfg length:sizeof(rms_cfg) atIndex:0];
-                [enc setBuffer:e->b_x offset:0 atIndex:1];
-                [enc setBuffer:ly->post_norm.buf offset:ly->post_norm.off atIndex:2];
-                [enc setBuffer:e->b_xn offset:0 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                [enc setComputePipelineState:e->p_router_fused_m1_rms];
+                [enc setComputePipelineState:p_rt];
                 [enc setBytes:rg_cfg length:sizeof(rg_cfg) atIndex:0];
                 [enc setBuffer:ly->router_f16.buf offset:ly->router_f16.off atIndex:1];
                 [enc setBuffer:e->b_x offset:0 atIndex:2];
                 [enc setBuffer:ly->post_norm.buf offset:ly->post_norm.off atIndex:3];
                 [enc setBuffer:e->b_rlogits offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(cfg->n_experts + 1u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc setBuffer:e->b_xn offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(cfg->n_experts + 1u, 1, 1) threadsPerThreadgroup:MTLSizeMake(rt_thr, 1, 1)];
             }
         });
-        rows[nr++] = (rf_row_t){ "post_norm+router_m1", b, fl, ms, nl };
-    }
-    {
-        double b = (double)nl * (double)(cfg->n_experts + 1u) * 4.0;
-        double ms = time_cb_gpu_ms(e, 0, ^(id<MTLComputeCommandEncoder> enc) {
-            uint32_t tk_cfg[2] = { cfg->n_experts, topk };
-            for (uint32_t l = 0; l < nl; l++) {
-                [enc setComputePipelineState:e->p_router_topk];
-                [enc setBytes:tk_cfg length:sizeof(tk_cfg) atIndex:0];
-                [enc setBuffer:e->b_rlogits offset:0 atIndex:1];
-                [enc setBuffer:e->b_top_ids offset:0 atIndex:2];
-                [enc setBuffer:e->b_top_w offset:0 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-            }
-        });
-        rows[nr++] = (rf_row_t){ "router_topk (1 TG)", b, 0.0, ms, nl };
+        rows[nr++] = (rf_row_t){ "router_m1+post_norm", b, fl, ms, nl };
     }
     {
         double b = 0.0;
@@ -4402,11 +4426,11 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
         }
         double fl = 4.0 * (double)nl * (double)(topk + 1u) * (double)n_ff * (double)D;
         double ms = time_cb_gpu_ms(e, 0, ^(id<MTLComputeCommandEncoder> enc) {
-            uint32_t gu_cfg[3] = { n_ff, D, topk };
+            uint32_t gu_cfg[4] = { n_ff, D, topk, cfg->n_experts };
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
-                id<MTLComputePipelineState> p_gu = ly->ffn_gate_exps.is_q4a ? e->p_moe_gu_q4a : e->p_moe_gu_q4_k;
-                uint32_t tg = 64u;
+                id<MTLComputePipelineState> p_gu = ly->ffn_gate_exps.is_q4a ? e->p_moe_gu_q4a_m1_rt : e->p_moe_gu_q4_k_m1_rt;
+                uint32_t tg = ly->ffn_gate_exps.is_q4a ? 64u : 128u;
                 uint32_t rtg = 8u;
                 [enc setComputePipelineState:p_gu];
                 [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
@@ -4415,12 +4439,14 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                 [enc setBuffer:ly->ffn_gate_shexp.buf offset:ly->ffn_gate_shexp.off atIndex:3];
                 [enc setBuffer:ly->ffn_up_shexp.buf offset:ly->ffn_up_shexp.off atIndex:4];
                 [enc setBuffer:e->b_xn offset:0 atIndex:5];
-                [enc setBuffer:e->b_top_ids offset:0 atIndex:6];
-                [enc setBuffer:e->b_moe_act offset:0 atIndex:7];
+                [enc setBuffer:e->b_rlogits offset:0 atIndex:6];
+                [enc setBuffer:e->b_top_ids offset:0 atIndex:7];
+                [enc setBuffer:e->b_top_w offset:0 atIndex:8];
+                [enc setBuffer:e->b_moe_act offset:0 atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake((n_ff + rtg - 1u) / rtg, topk + 1u, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
             }
         });
-        rows[nr++] = (rf_row_t){ "moe_gu (8+1 exp)", b, fl, ms, nl };
+        rows[nr++] = (rf_row_t){ "moe_gu+topk (8+1 exp)", b, fl, ms, nl };
     }
     {
         double b = 0.0;

@@ -4263,6 +4263,7 @@ kernel void mcpo_router_gemv_f16_m1_rms(
     device const float *x [[buffer(2)]],
     device const float *w_norm [[buffer(3)]],
     device float *r_logits [[buffer(4)]],
+    device float *xn_out [[buffer(5)]],
     uint tg_id [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]])
 {
@@ -4294,6 +4295,58 @@ kernel void mcpo_router_gemv_f16_m1_rms(
     float inv = rsqrt(simd_sum(ss0 + ss1) / float(dim) + eps);
     float s = simd_sum(acc0 + acc1) * inv;
     if (lane == 0u) r_logits[row] = s;
+    if (row == 0u) {
+        device float4 *o4 = (device float4 *)xn_out;
+        for (uint j = lane; j < d4; j += 32u) {
+            o4[j] = x4[j] * inv * wn4[j];
+        }
+    }
+}
+
+kernel void mcpo_router_gemv_f16_m1_rms_sk4(
+    constant uint *cfg [[buffer(0)]],
+    device const half *w_all [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const float *w_norm [[buffer(3)]],
+    device float *r_logits [[buffer(4)]],
+    device float *xn_out [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_exp = cfg[0];
+    uint dim = cfg[1];
+    float eps = as_type<float>(cfg[2]);
+    uint row = tg_id;
+    if (row > n_exp) return;
+    uint d4 = dim >> 2;
+    uint tid = sg * 32u + lane;
+    device const half4 *wr = (device const half4 *)(w_all + ulong(row) * dim);
+    device const float4 *x4 = (device const float4 *)x;
+    device const float4 *wn4 = (device const float4 *)w_norm;
+    float ss = 0.0f;
+    float acc = 0.0f;
+    for (uint i = tid; i < d4; i += 128u) {
+        float4 xv = x4[i];
+        ss += dot(xv, xv);
+        acc += dot(float4(wr[i]), xv * wn4[i]);
+    }
+    ss = simd_sum(ss);
+    acc = simd_sum(acc);
+    threadgroup float pss[4];
+    threadgroup float pacc[4];
+    if (lane == 0u) { pss[sg] = ss; pacc[sg] = acc; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = rsqrt(((pss[0] + pss[1]) + (pss[2] + pss[3])) / float(dim) + eps);
+    if (sg == 0u && lane == 0u) {
+        r_logits[row] = ((pacc[0] + pacc[1]) + (pacc[2] + pacc[3])) * inv;
+    }
+    if (row == 0u) {
+        device float4 *o4 = (device float4 *)xn_out;
+        for (uint i = tid; i < d4; i += 128u) {
+            o4[i] = x4[i] * inv * wn4[i];
+        }
+    }
 }
 
 kernel void mcpo_router_gemv_f16_m1(
@@ -4352,17 +4405,10 @@ kernel void mcpo_router_gemv_f16(
     }
 }
 
-kernel void mcpo_router_topk(
-    constant uint *cfg [[buffer(0)]],
-    device const float *r_logits [[buffer(1)]],
-    device int *top_ids [[buffer(2)]],
-    device float *top_w [[buffer(3)]],
-    uint tok [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]])
+static inline int mcpo_router_select_slot(
+    device const float *rl, uint n_exp, uint topk, uint want_slot,
+    bool write_all, device int *id_dst, device float *w_dst, ushort lane)
 {
-    uint n_exp = cfg[0];
-    uint topk = cfg[1];
-    device const float *rl = r_logits + ulong(tok) * (n_exp + 1u);
     float v0 = (lane +   0u < n_exp) ? rl[lane +   0u] : -1e30f;
     float v1 = (lane +  32u < n_exp) ? rl[lane +  32u] : -1e30f;
     float v2 = (lane +  64u < n_exp) ? rl[lane +  64u] : -1e30f;
@@ -4391,10 +4437,10 @@ kernel void mcpo_router_topk(
     v6 = (lane + 192u < n_exp) ? (v6 * inv_tot) : -2.0f;
     v7 = (lane + 224u < n_exp) ? (v7 * inv_tot) : -2.0f;
 
-    device int *id_dst = top_ids + ulong(tok) * topk;
-    device float *w_dst = top_w + ulong(tok) * (topk + 1u);
+    uint n_iter = write_all ? topk : (want_slot + 1u);
     float wsum = 0.0f;
-    for (uint k = 0u; k < topk; ++k) {
+    int res_id = 0;
+    for (uint k = 0u; k < n_iter; ++k) {
         float bv = v0; int bi = int(lane + 0u);
         if (v1 > bv) { bv = v1; bi = int(lane +  32u); }
         if (v2 > bv) { bv = v2; bi = int(lane +  64u); }
@@ -4407,7 +4453,8 @@ kernel void mcpo_router_topk(
         uint wl = ctz(uint((simd_vote::vote_t)simd_ballot(bv == smx)));
         int wi = simd_broadcast(bi, wl);
         float wv = simd_broadcast(bv, wl);
-        if (lane == 0u) {
+        if (k == want_slot) res_id = wi;
+        if (write_all && lane == 0u) {
             id_dst[k] = wi;
             w_dst[k] = wv;
             wsum += wv;
@@ -4421,10 +4468,242 @@ kernel void mcpo_router_topk(
         if (int(lane + 192u) == wi) v6 = -2.0f;
         if (int(lane + 224u) == wi) v7 = -2.0f;
     }
-    if (lane == 0u) {
+    if (write_all && lane == 0u) {
         float inv = wsum > 0.0f ? (1.0f / wsum) : 1.0f;
         for (uint k = 0u; k < topk; ++k) w_dst[k] *= inv;
         w_dst[topk] = sigmoid_f(rl[n_exp]);
+    }
+    return res_id;
+}
+
+kernel void mcpo_router_topk(
+    constant uint *cfg [[buffer(0)]],
+    device const float *r_logits [[buffer(1)]],
+    device int *top_ids [[buffer(2)]],
+    device float *top_w [[buffer(3)]],
+    uint tok [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_exp = cfg[0];
+    uint topk = cfg[1];
+    device const float *rl = r_logits + ulong(tok) * (n_exp + 1u);
+    mcpo_router_select_slot(rl, n_exp, topk, 0u, true,
+                            top_ids + ulong(tok) * topk,
+                            top_w + ulong(tok) * (topk + 1u), lane);
+}
+
+kernel void mcpo_moe_gu_q4a_m1_rt(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_gate_exps [[buffer(1)]],
+    device const uchar *w_up_exps [[buffer(2)]],
+    device const uchar *w_gate_sh [[buffer(3)]],
+    device const uchar *w_up_sh [[buffer(4)]],
+    device const float *x [[buffer(5)]],
+    device const float *r_logits [[buffer(6)]],
+    device int *top_ids [[buffer(7)]],
+    device float *top_w [[buffer(8)]],
+    device float *moe_act [[buffer(9)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_ff = cfg[0];
+    uint dim = cfg[1];
+    uint topk = cfg[2];
+    uint n_exp = cfg[3];
+    uint slot = tgpig.y;
+    threadgroup int s_exp;
+    if (slot < topk) {
+        if (sg == 0u) {
+            bool write_all = (tgpig.x == 0u && slot == 0u);
+            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            if (lane == 0u) s_exp = eid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint r0 = (tgpig.x * 2u + sg) * 4u;
+    if (r0 >= n_ff) return;
+    bool ok1 = (r0 + 1u) < n_ff, ok2 = (r0 + 2u) < n_ff, ok3 = (r0 + 3u) < n_ff;
+    uint nb16 = dim >> 4;
+    uint ng = dim >> 6;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
+    uint s = r0 >> 5, lr = r0 & 31u;
+
+    int eid = (slot < topk) ? s_exp : 0;
+    device const uchar *wg = (slot < topk) ? (w_gate_exps + ulong(eid) * exp_bytes) : w_gate_sh;
+    device const uchar *wu = (slot < topk) ? (w_up_exps + ulong(eid) * exp_bytes) : w_up_sh;
+    device const uint2 *wgq_s = (device const uint2 *)wg + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wgd_s = (device const half2 *)(wg + ulong(n_pad) * (dim >> 1)) + ulong(s) * ng * 32u + lr;
+    device const uint2 *wuq_s = (device const uint2 *)wu + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wud_s = (device const half2 *)(wu + ulong(n_pad) * (dim >> 1)) + ulong(s) * ng * 32u + lr;
+    device const float4 *x4 = (device const float4 *)x;
+    const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    for (uint b = lane; b < nb16; b += 32u) {
+        uint xi4 = b << 2;
+        float4 v0 = x4[xi4], v1 = x4[xi4 + 1u], v2 = x4[xi4 + 2u], v3 = x4[xi4 + 3u];
+        float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
+                   + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+        v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
+        uint g = b >> 2, sub = b & 3u;
+        ulong qo = ulong(g) * 128u + sub;
+        ulong doff = ulong(g) * 32u;
+        half4 gd01 = *(device const half4 *)(wgd_s + doff);
+        half4 gd23 = *(device const half4 *)(wgd_s + doff + 2u);
+        half4 ud01 = *(device const half4 *)(wud_s + doff);
+        half4 ud23 = *(device const half4 *)(wud_s + doff + 2u);
+        g0 += q4a_dot16_ns(wgq_s[qo], v0, v1, v2, v3, xsum, gd01.xy);
+        u0 += q4a_dot16_ns(wuq_s[qo], v0, v1, v2, v3, xsum, ud01.xy);
+        g1 += q4a_dot16_ns(wgq_s[qo + 4u], v0, v1, v2, v3, xsum, gd01.zw);
+        u1 += q4a_dot16_ns(wuq_s[qo + 4u], v0, v1, v2, v3, xsum, ud01.zw);
+        g2 += q4a_dot16_ns(wgq_s[qo + 8u], v0, v1, v2, v3, xsum, gd23.xy);
+        u2 += q4a_dot16_ns(wuq_s[qo + 8u], v0, v1, v2, v3, xsum, ud23.xy);
+        g3 += q4a_dot16_ns(wgq_s[qo + 12u], v0, v1, v2, v3, xsum, gd23.zw);
+        u3 += q4a_dot16_ns(wuq_s[qo + 12u], v0, v1, v2, v3, xsum, ud23.zw);
+    }
+    g0 = simd_sum(g0); g1 = simd_sum(g1); g2 = simd_sum(g2); g3 = simd_sum(g3);
+    u0 = simd_sum(u0); u1 = simd_sum(u1); u2 = simd_sum(u2); u3 = simd_sum(u3);
+    if (lane == 0u) {
+        ulong out_off = ulong(slot) * n_ff + r0;
+        moe_act[out_off] = silu_f(g0) * u0;
+        if (ok1) moe_act[out_off + 1u] = silu_f(g1) * u1;
+        if (ok2) moe_act[out_off + 2u] = silu_f(g2) * u2;
+        if (ok3) moe_act[out_off + 3u] = silu_f(g3) * u3;
+    }
+}
+
+kernel void mcpo_moe_gu_q4_k_m1_rt(
+    constant uint *cfg [[buffer(0)]],
+    device const block_q4_K *w_gate_exps [[buffer(1)]],
+    device const block_q4_K *w_up_exps [[buffer(2)]],
+    device const block_q4_K *w_gate_sh [[buffer(3)]],
+    device const block_q4_K *w_up_sh [[buffer(4)]],
+    device const float *x [[buffer(5)]],
+    device const float *r_logits [[buffer(6)]],
+    device int *top_ids [[buffer(7)]],
+    device float *top_w [[buffer(8)]],
+    device float *moe_act [[buffer(9)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_ff = cfg[0];
+    uint dim = cfg[1];
+    uint topk = cfg[2];
+    uint n_exp = cfg[3];
+    uint slot = tgpig.y;
+    threadgroup int s_exp;
+    if (slot < topk) {
+        if (sg == 0u) {
+            bool write_all = (tgpig.x == 0u && slot == 0u);
+            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            if (lane == 0u) s_exp = eid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint nb = dim >> 8;
+    uint r0 = (tgpig.x * 4u + sg) * 2u;
+    if (r0 >= n_ff) return;
+    bool ok1 = (r0 + 1u) < n_ff;
+    int eid = (slot < topk) ? s_exp : 0;
+
+    device const block_q4_K *wg_base = (slot < topk) ? (w_gate_exps + ulong(eid) * n_ff * nb) : w_gate_sh;
+    device const block_q4_K *wu_base = (slot < topk) ? (w_up_exps + ulong(eid) * n_ff * nb) : w_up_sh;
+    device const block_q4_K *wg0 = wg_base + ulong(r0) * nb;
+    device const block_q4_K *wg1 = ok1 ? (wg0 + nb) : wg0;
+    device const block_q4_K *wu0 = wu_base + ulong(r0) * nb;
+    device const block_q4_K *wu1 = ok1 ? (wu0 + nb) : wu0;
+
+    uint j = lane >> 3;
+    uint l = (lane & 7u) * 4u;
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (uint b = 0u; b < nb; ++b) {
+        uint xb = b * 256u + j * 64u + l;
+        float4 x0 = *(device const float4 *)(x + xb);
+        float4 x1 = *(device const float4 *)(x + xb + 32u);
+        float s0 = (x0.x + x0.y) + (x0.z + x0.w);
+        float s1 = (x1.x + x1.y) + (x1.z + x1.w);
+        g0 += q4_k_lane_dot(wg0[b], j, l, x0, x1, s0, s1);
+        u0 += q4_k_lane_dot(wu0[b], j, l, x0, x1, s0, s1);
+        if (ok1) {
+            g1 += q4_k_lane_dot(wg1[b], j, l, x0, x1, s0, s1);
+            u1 += q4_k_lane_dot(wu1[b], j, l, x0, x1, s0, s1);
+        }
+    }
+    g0 = simd_sum(g0); g1 = simd_sum(g1);
+    u0 = simd_sum(u0); u1 = simd_sum(u1);
+    if (lane == 0u) {
+        ulong out_off = ulong(slot) * n_ff + r0;
+        moe_act[out_off] = silu_f(g0) * u0;
+        if (ok1) moe_act[out_off + 1u] = silu_f(g1) * u1;
+    }
+}
+
+kernel void mcpo_moe_gu_q8_0_m1_rt(
+    constant uint *cfg [[buffer(0)]],
+    device const block_q8_0 *w_gate_exps [[buffer(1)]],
+    device const block_q8_0 *w_up_exps [[buffer(2)]],
+    device const block_q8_0 *w_gate_sh [[buffer(3)]],
+    device const block_q8_0 *w_up_sh [[buffer(4)]],
+    device const float *x [[buffer(5)]],
+    device const float *r_logits [[buffer(6)]],
+    device int *top_ids [[buffer(7)]],
+    device float *top_w [[buffer(8)]],
+    device float *moe_act [[buffer(9)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_ff = cfg[0];
+    uint dim = cfg[1];
+    uint topk = cfg[2];
+    uint n_exp = cfg[3];
+    uint slot = tgpig.y;
+    threadgroup int s_exp;
+    if (slot < topk) {
+        if (sg == 0u) {
+            bool write_all = (tgpig.x == 0u && slot == 0u);
+            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            if (lane == 0u) s_exp = eid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint nb = dim >> 5;
+    uint r0 = (tgpig.x * 4u + sg) * 2u;
+    if (r0 >= n_ff) return;
+    bool ok1 = (r0 + 1u) < n_ff;
+    int eid = (slot < topk) ? s_exp : 0;
+
+    device const block_q8_0 *wg_base = (slot < topk) ? (w_gate_exps + ulong(eid) * n_ff * nb) : w_gate_sh;
+    device const block_q8_0 *wu_base = (slot < topk) ? (w_up_exps + ulong(eid) * n_ff * nb) : w_up_sh;
+    device const block_q8_0 *wg0 = wg_base + ulong(r0) * nb;
+    device const block_q8_0 *wg1 = ok1 ? (wg0 + nb) : wg0;
+    device const block_q8_0 *wu0 = wu_base + ulong(r0) * nb;
+    device const block_q8_0 *wu1 = ok1 ? (wu0 + nb) : wu0;
+    device const float4 *x4 = (device const float4 *)x;
+
+    uint ib = lane >> 2;
+    uint iq = lane & 3u;
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    for (uint b = ib; b < nb; b += 8u) {
+        uint xi = b * 8u + iq * 2u;
+        float4 x0 = x4[xi], x1 = x4[xi + 1u];
+        g0 += q8_quarter_dot(wg0[b], iq, x0, x1);
+        u0 += q8_quarter_dot(wu0[b], iq, x0, x1);
+        if (ok1) {
+            g1 += q8_quarter_dot(wg1[b], iq, x0, x1);
+            u1 += q8_quarter_dot(wu1[b], iq, x0, x1);
+        }
+    }
+    g0 = simd_sum(g0); g1 = simd_sum(g1);
+    u0 = simd_sum(u0); u1 = simd_sum(u1);
+    if (lane == 0u) {
+        ulong out_off = ulong(slot) * n_ff + r0;
+        moe_act[out_off] = silu_f(g0) * u0;
+        if (ok1) moe_act[out_off + 1u] = silu_f(g1) * u1;
     }
 }
 
@@ -4516,28 +4795,23 @@ kernel void mcpo_moe_gu_q4_k(
     uint dim = cfg[1];
     uint topk = cfg[2];
     uint nb = dim >> 8;
-    uint r0 = (tgpig.x * 2u + sg) * 4u;
+    uint r0 = (tgpig.x * 4u + sg) * 2u;
     uint slot = tgpig.y;
     uint tok = tgpig.z;
     if (r0 >= n_ff) return;
-    bool ok1 = (r0 + 1u) < n_ff, ok2 = (r0 + 2u) < n_ff, ok3 = (r0 + 3u) < n_ff;
+    bool ok1 = (r0 + 1u) < n_ff;
 
     device const block_q4_K *wg_base = (slot < topk) ? (w_gate_exps + ulong(top_ids[ulong(tok) * topk + slot]) * n_ff * nb) : w_gate_sh;
     device const block_q4_K *wu_base = (slot < topk) ? (w_up_exps + ulong(top_ids[ulong(tok) * topk + slot]) * n_ff * nb) : w_up_sh;
     device const block_q4_K *wg0 = wg_base + ulong(r0) * nb;
     device const block_q4_K *wg1 = ok1 ? (wg0 + nb) : wg0;
-    device const block_q4_K *wg2 = ok2 ? (wg0 + 2u * nb) : wg0;
-    device const block_q4_K *wg3 = ok3 ? (wg0 + 3u * nb) : wg0;
     device const block_q4_K *wu0 = wu_base + ulong(r0) * nb;
     device const block_q4_K *wu1 = ok1 ? (wu0 + nb) : wu0;
-    device const block_q4_K *wu2 = ok2 ? (wu0 + 2u * nb) : wu0;
-    device const block_q4_K *wu3 = ok3 ? (wu0 + 3u * nb) : wu0;
     device const float *xt = x + ulong(tok) * dim;
 
     uint j = lane >> 3;
     uint l = (lane & 7u) * 4u;
-    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
     for (uint b = 0u; b < nb; ++b) {
         uint xb = b * 256u + j * 64u + l;
         float4 x0 = *(device const float4 *)(xt + xb);
@@ -4546,21 +4820,17 @@ kernel void mcpo_moe_gu_q4_k(
         float s1 = (x1.x + x1.y) + (x1.z + x1.w);
         g0 += q4_k_lane_dot(wg0[b], j, l, x0, x1, s0, s1);
         u0 += q4_k_lane_dot(wu0[b], j, l, x0, x1, s0, s1);
-        g1 += q4_k_lane_dot(wg1[b], j, l, x0, x1, s0, s1);
-        u1 += q4_k_lane_dot(wu1[b], j, l, x0, x1, s0, s1);
-        g2 += q4_k_lane_dot(wg2[b], j, l, x0, x1, s0, s1);
-        u2 += q4_k_lane_dot(wu2[b], j, l, x0, x1, s0, s1);
-        g3 += q4_k_lane_dot(wg3[b], j, l, x0, x1, s0, s1);
-        u3 += q4_k_lane_dot(wu3[b], j, l, x0, x1, s0, s1);
+        if (ok1) {
+            g1 += q4_k_lane_dot(wg1[b], j, l, x0, x1, s0, s1);
+            u1 += q4_k_lane_dot(wu1[b], j, l, x0, x1, s0, s1);
+        }
     }
-    g0 = simd_sum(g0); g1 = simd_sum(g1); g2 = simd_sum(g2); g3 = simd_sum(g3);
-    u0 = simd_sum(u0); u1 = simd_sum(u1); u2 = simd_sum(u2); u3 = simd_sum(u3);
+    g0 = simd_sum(g0); g1 = simd_sum(g1);
+    u0 = simd_sum(u0); u1 = simd_sum(u1);
     if (lane == 0u) {
         ulong out_off = (ulong(tok) * (topk + 1u) + slot) * n_ff + r0;
         moe_act[out_off] = silu_f(g0) * u0;
         if (ok1) moe_act[out_off + 1u] = silu_f(g1) * u1;
-        if (ok2) moe_act[out_off + 2u] = silu_f(g2) * u2;
-        if (ok3) moe_act[out_off + 3u] = silu_f(g3) * u3;
     }
 }
 
