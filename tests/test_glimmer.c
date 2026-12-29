@@ -1916,6 +1916,81 @@ static void test_mg_metal4_parity(void)
     }
 
     {
+        uint32_t ms[4] = { 5u, 8u, 12u, 16u };
+        uint32_t N = 256u, K = 6656u, G = K >> 8u;
+        uint8_t *wp = malloc((size_t)(N >> 5u) * G * 4096u);
+        uint16_t *wso = malloc((size_t)(N >> 5u) * G * 32u * 4u);
+        uint8_t *wp2 = malloc((size_t)(N >> 5u) * G * 4096u);
+        uint16_t *wso2 = malloc((size_t)(N >> 5u) * G * 32u * 4u);
+        fill_mg_tiled_q4(0, N, K, wp, wso);
+        fill_mg_tiled_q4(0, N, K, wp2, wso2);
+        uint32_t dN = 128u, dK = 256u, dG = dK >> 8u;
+        uint8_t *wpd = malloc((size_t)(dN >> 5u) * dG * 4096u);
+        uint16_t *wsod = malloc((size_t)(dN >> 5u) * dG * 32u * 4u);
+        fill_mg_tiled_q4(0, dN, dK, wpd, wsod);
+        uint32_t Ns[4] = { 128u, 64u, 64u, 128u };
+        uint8_t *wps[4]; uint16_t *wsos[4];
+        for (int p = 0; p < 4; p++) {
+            wps[p] = malloc((size_t)(Ns[p] >> 5u) * G * 4096u);
+            wsos[p] = malloc((size_t)(Ns[p] >> 5u) * G * 32u * 4u);
+            fill_mg_tiled_q4(0, Ns[p], K, wps[p], wsos[p]);
+        }
+        double max_s = 0.0, max_m = 0.0, max_gu = 0.0, max_chain = 0.0;
+        for (int mi = 0; mi < 4; mi++) {
+            uint32_t M = ms[mi];
+            uint16_t *x = malloc((size_t)M * K * 2u);
+            for (size_t i = 0u; i < (size_t)M * K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+            float *xs = malloc((size_t)M * G * sizeof(float));
+            build_mg_xsum(M, K, 0u, x, xs);
+            float *yref = calloc((size_t)M * N, sizeof(float));
+            float *ygot = calloc((size_t)M * N, sizeof(float));
+            ref_mg_tiled_q4(0, M, N, K, 0u, 1.0f, 30.0f, wp, wso, x, yref);
+            CHECK(glimmer_test_mg_q4_single(tc, 7, 0, M, N, K, 0u, 1u, 0u, 1.0f, 30.0f, wp, wso, x, xs, ygot) == 0);
+            double ds = max_abs_diff_f32(yref, ygot, (size_t)M * N);
+            if (ds > max_s) max_s = ds;
+
+            float *mref[4], *mgot[4];
+            for (int p = 0; p < 4; p++) {
+                mref[p] = calloc((size_t)M * Ns[p], sizeof(float));
+                mgot[p] = calloc((size_t)M * Ns[p], sizeof(float));
+                ref_mg_tiled_q4(0, M, Ns[p], K, 0u, 1.0f, 30.0f, wps[p], wsos[p], x, mref[p]);
+            }
+            CHECK(glimmer_test_mg_q4_multi(tc, 5, M, K, 4u, Ns, 1u, (const uint8_t *const *)wps, (const uint16_t *const *)wsos, x, xs, mgot) == 0);
+            for (int p = 0; p < 4; p++) {
+                double dm = max_abs_diff_f32(mref[p], mgot[p], (size_t)M * Ns[p]);
+                if (dm > max_m) max_m = dm;
+                free(mref[p]); free(mgot[p]);
+            }
+
+            float *yg = calloc((size_t)M * N, sizeof(float));
+            float *yu = calloc((size_t)M * N, sizeof(float));
+            ref_mg_tiled_q4(0, M, N, K, 0u, 1.0f, 30.0f, wp, wso, x, yg);
+            ref_mg_tiled_q4(0, M, N, K, 0u, 1.0f, 30.0f, wp2, wso2, x, yu);
+            uint16_t *ob = malloc((size_t)M * N * 2u);
+            float *xso16 = calloc((size_t)M * (N >> 4u), sizeof(float));
+            CHECK(glimmer_test_mg_q4_gu(tc, 7, M, N, K, wp, wso, wp2, wso2, x, xs, ob, xso16) == 0);
+            for (size_t i = 0u; i < (size_t)M * N; i++) {
+                double g = yg[i], u = yu[i];
+                float oref = bf16_to_f32(f32_to_bf16((float)((g / (1.0 + exp(-g))) * u)));
+                double dg = fabs((double)oref - (double)bf16_to_f32(ob[i]));
+                if (dg > max_gu) max_gu = dg;
+            }
+            float *dref = calloc((size_t)M * dN, sizeof(float));
+            float *dgot = calloc((size_t)M * dN, sizeof(float));
+            ref_mg_tiled_q4(0, M, dN, dK, 0u, 1.0f, 30.0f, wpd, wsod, ob, dref);
+            CHECK(glimmer_test_mg_q4_single(tc, 7, 0, M, dN, dK, 3u, 1u, 0u, 1.0f, 30.0f, wpd, wsod, ob, xso16, dgot) == 0);
+            double dc = max_abs_diff_f32(dref, dgot, (size_t)M * dN);
+            if (dc > max_chain) max_chain = dc;
+            free(x); free(xs); free(yref); free(ygot); free(yg); free(yu); free(ob); free(xso16); free(dref); free(dgot);
+        }
+        printf("  candC_c16_ks4      single=%.2e multi=%.2e gu=%.2e gu_dn_xsum16=%.2e (M=5/8/12/16, K=6656)\n",
+               max_s, max_m, max_gu, max_chain);
+        CHECK(max_s < 2e-4 && max_m < 2e-4 && max_gu < 2e-2 && max_chain < 2e-4);
+        for (int p = 0; p < 4; p++) { free(wps[p]); free(wsos[p]); }
+        free(wp); free(wso); free(wp2); free(wso2); free(wpd); free(wsod);
+    }
+
+    {
         uint32_t V = 1024u, K = 1024u, G = K >> 8u;
         uint8_t *wp = malloc((size_t)(V >> 5u) * G * 4096u);
         uint16_t *wso = malloc((size_t)(V >> 5u) * G * 32u * 4u);
@@ -1990,6 +2065,14 @@ static void test_mg_metal4_parity(void)
                         if (d1 > max_bf) max_bf = d1;
                         if (d2 > max_q4_8r) max_q4_8r = d2;
                         if (d3 > max_q4_vs_bf) max_q4_vs_bf = d3;
+                    }
+                    CHECK(glimmer_test_mg_attn_8row(tc, 2, 0u, M, bp, 0u, tm, pb, mb, Q, Kin, Vin, Gate, O8r, NULL) == 0);
+                    CHECK(glimmer_test_mg_attn_8row(tc, 2, 1u, M, bp, 0u, tm, pb, mb, Q, Kin, Vin, Gate, Oq4_8r, NULL) == 0);
+                    for (size_t i = 0u; i < (size_t)M * 4096u; i++) {
+                        double d1 = fabs((double)bf16_to_f32(Oref[i]) - (double)bf16_to_f32(O8r[i]));
+                        double d2 = fabs((double)bf16_to_f32(Oq4[i]) - (double)bf16_to_f32(Oq4_8r[i]));
+                        if (d1 > max_bf) max_bf = d1;
+                        if (d2 > max_q4_8r) max_q4_8r = d2;
                     }
                 }
                 free(Q); free(Gate); free(Kin); free(Vin); free(Oref); free(O8r); free(Oq4); free(Oq4_8r);
