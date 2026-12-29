@@ -349,19 +349,67 @@ struct mcpo_metal_engine {
     mcpo_gpu_audio_t *audio;
 };
 
-static void rset_add(mcpo_metal_engine_t *e, id<MTLBuffer> buf)
+static void rset_init_once(mcpo_metal_engine_t *e)
 {
-    if (!e || !buf || !e->residency_set) return;
+    if (!e || !e->dev || !e->queue || e->residency_set) return;
+    const char *no_rset = getenv("MCPO_NO_RESIDENCY");
+    if (no_rset && atoi(no_rset) > 0) return;
     if (@available(macOS 15.0, *)) {
-        [(id<MTLResidencySet>)e->residency_set addAllocation:buf];
-    }
-}
-
-static void rset_commit(mcpo_metal_engine_t *e)
-{
-    if (!e || !e->residency_set) return;
-    if (@available(macOS 15.0, *)) {
-        [(id<MTLResidencySet>)e->residency_set commit];
+        NSMutableSet<NSValue *> *seen = [NSMutableSet new];
+        NSMutableArray<id<MTLBuffer>> *allocs = [NSMutableArray new];
+        for (id<MTLBuffer> b in e->owned_bufs) {
+            NSValue *k = [NSValue valueWithPointer:(__bridge const void *)b];
+            if (![seen containsObject:k]) {
+                [seen addObject:k];
+                [allocs addObject:b];
+            }
+        }
+        if (e->weight_mode != MCPO_W_Q4A) {
+            for (int i = 0; i < e->llm_wins.n_windows; i++) {
+                id<MTLBuffer> b = e->llm_wins.win_buf[i];
+                if (!b) continue;
+                NSValue *k = [NSValue valueWithPointer:(__bridge const void *)b];
+                if (![seen containsObject:k]) {
+                    [seen addObject:k];
+                    [allocs addObject:b];
+                }
+            }
+        }
+        if (e->vision) {
+            for (int i = 0; i < e->vision->wins.n_windows; i++) {
+                id<MTLBuffer> b = e->vision->wins.win_buf[i];
+                if (!b) continue;
+                NSValue *k = [NSValue valueWithPointer:(__bridge const void *)b];
+                if (![seen containsObject:k]) {
+                    [seen addObject:k];
+                    [allocs addObject:b];
+                }
+            }
+        }
+        if (e->audio) {
+            for (int i = 0; i < e->audio->wins.n_windows; i++) {
+                id<MTLBuffer> b = e->audio->wins.win_buf[i];
+                if (!b) continue;
+                NSValue *k = [NSValue valueWithPointer:(__bridge const void *)b];
+                if (![seen containsObject:k]) {
+                    [seen addObject:k];
+                    [allocs addObject:b];
+                }
+            }
+        }
+        if ([allocs count] == 0) return;
+        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
+        desc.initialCapacity = [allocs count];
+        NSError *rerr = nil;
+        id<MTLResidencySet> rset = [e->dev newResidencySetWithDescriptor:desc error:&rerr];
+        if (!rset) return;
+        for (id<MTLBuffer> b in allocs) {
+            [rset addAllocation:b];
+        }
+        [rset commit];
+        [rset requestResidency];
+        [e->queue addResidencySet:rset];
+        e->residency_set = rset;
     }
 }
 
@@ -371,7 +419,6 @@ static id<MTLBuffer> alloc_buf(mcpo_metal_engine_t *e, size_t bytes)
     id<MTLBuffer> b = [e->dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (b) {
         [e->owned_bufs addObject:b];
-        rset_add(e, b);
     }
     return b;
 }
@@ -564,7 +611,6 @@ static int map_gguf_windows(mcpo_metal_engine_t *e, const gguf_file_t *g, mcpo_m
             w->win_start[w->n_windows] = cur_s;
             w->win_len[w->n_windows] = len;
             w->win_buf[w->n_windows] = mb;
-            rset_add(e, mb);
             w->n_windows++;
             cur_s = a;
             cur_e = b;
@@ -581,7 +627,6 @@ static int map_gguf_windows(mcpo_metal_engine_t *e, const gguf_file_t *g, mcpo_m
         w->win_start[w->n_windows] = cur_s;
         w->win_len[w->n_windows] = len;
         w->win_buf[w->n_windows] = mb;
-        rset_add(e, mb);
         w->n_windows++;
     }
     free(spans);
@@ -2082,18 +2127,6 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->queue = [e->dev newCommandQueue];
     if (!e->queue) { mcpo_metal_destroy(e); return NULL; }
 
-    if (@available(macOS 15.0, *)) {
-        MTLResidencySetDescriptor *desc = [MTLResidencySetDescriptor new];
-        desc.initialCapacity = 512;
-        NSError *rerr = nil;
-        id<MTLResidencySet> rset = [e->dev newResidencySetWithDescriptor:desc error:&rerr];
-        if (rset) {
-            [rset requestResidency];
-            [e->queue addResidencySet:rset];
-            e->residency_set = rset;
-        }
-    }
-
     NSString *src = load_shader_src(sdir, "minicpmo.metal");
     if (!src) {
         fprintf(stderr, "minicpmo: cannot find minicpmo.metal\n");
@@ -2435,22 +2468,125 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         e->audio = load_gpu_audio(e, opts->audio_path);
     }
 
-    rset_commit(e);
+    rset_init_once(e);
     mcpo_metal_reset(e);
     e->load_sec = mcpo_now_sec() - t0;
     return e;
 }
 
+static void clear_wins(mcpo_mmap_wins_t *w)
+{
+    if (!w) return;
+    for (int i = 0; i < MCPO_MAX_WINDOWS; i++) {
+        w->win_buf[i] = nil;
+    }
+    w->n_windows = 0;
+}
+
+static void clear_layer_refs(mcpo_gpu_layer_t *ly)
+{
+    ly->attn_norm.buf = nil; ly->post_norm.buf = nil;
+    ly->attn_qkv.buf = nil; ly->attn_gate.buf = nil; ly->ba_f16.buf = nil;
+    ly->ssm_a.buf = nil; ly->ssm_dt.buf = nil; ly->ssm_conv1d.buf = nil;
+    ly->ssm_norm.buf = nil; ly->ssm_out.buf = nil;
+    ly->attn_q.buf = nil; ly->attn_k.buf = nil; ly->attn_v.buf = nil; ly->attn_o.buf = nil;
+    ly->attn_q_norm.buf = nil; ly->attn_k_norm.buf = nil;
+    ly->router_f16.buf = nil;
+    ly->ffn_gate_exps.buf = nil; ly->ffn_up_exps.buf = nil; ly->ffn_down_exps.buf = nil;
+    ly->ffn_gate_shexp.buf = nil; ly->ffn_up_shexp.buf = nil; ly->ffn_down_shexp.buf = nil;
+    ly->conv_state = nil; ly->ssm_state = nil;
+    ly->v_conv_win = nil; ly->v_conv_out = nil; ly->v_bg = nil;
+    ly->k_cache = nil; ly->v_cache = nil;
+}
+
+static void clear_vision_refs(mcpo_gpu_vision_t *v)
+{
+    if (!v) return;
+    if (v->layers) {
+        for (uint32_t i = 0; i < v->cfg.n_layers; i++) {
+            mcpo_gpu_vit_layer_t *ly = &v->layers[i];
+            ly->ln1w.buf = nil; ly->ln1b.buf = nil;
+            ly->qw.buf = nil; ly->qb.buf = nil; ly->kw.buf = nil; ly->kb.buf = nil;
+            ly->vw.buf = nil; ly->vb.buf = nil; ly->ow.buf = nil; ly->ob.buf = nil;
+            ly->ln2w.buf = nil; ly->ln2b.buf = nil;
+            ly->fc1w.buf = nil; ly->fc1b.buf = nil; ly->fc2w.buf = nil; ly->fc2b.buf = nil;
+        }
+    }
+    v->patch_w.buf = nil; v->patch_b.buf = nil; v->pos_emb.buf = nil;
+    v->m_ln1w.buf = nil; v->m_ln1b.buf = nil;
+    v->m_qw.buf = nil; v->m_qb.buf = nil; v->m_kw.buf = nil; v->m_kb.buf = nil;
+    v->m_vw.buf = nil; v->m_vb.buf = nil; v->m_ow.buf = nil; v->m_ob.buf = nil;
+    v->m_dlnw.buf = nil; v->m_dlnb.buf = nil;
+    v->m_f1w.buf = nil; v->m_f1b.buf = nil; v->m_f2w.buf = nil; v->m_f2b.buf = nil;
+    v->post_lnw.buf = nil; v->post_lnb.buf = nil;
+    v->mm_nw.buf = nil; v->mm_nb.buf = nil;
+    v->mm_uw.buf = nil; v->mm_ub.buf = nil; v->mm_dw.buf = nil; v->mm_db.buf = nil;
+    v->b_patches = nil; v->b_hidden = nil; v->b_normed = nil;
+    v->b_q = nil; v->b_k = nil; v->b_v = nil; v->b_ao = nil;
+    v->b_mlp = nil; v->b_m4 = nil; v->b_m4n = nil; v->b_mres = nil; v->b_out = nil;
+    clear_wins(&v->wins);
+}
+
+static void clear_audio_refs(mcpo_gpu_audio_t *a)
+{
+    if (!a) return;
+    if (a->layers) {
+        for (uint32_t i = 0; i < a->cfg.n_layers; i++) {
+            mcpo_gpu_aud_layer_t *ly = &a->layers[i];
+            ly->ln1w.buf = nil; ly->ln1b.buf = nil;
+            ly->qw.buf = nil; ly->qb.buf = nil; ly->kw.buf = nil;
+            ly->vw.buf = nil; ly->vb.buf = nil; ly->ow.buf = nil; ly->ob.buf = nil;
+            ly->ln2w.buf = nil; ly->ln2b.buf = nil;
+            ly->m0w.buf = nil; ly->m0b.buf = nil; ly->m2w.buf = nil; ly->m2b.buf = nil;
+        }
+    }
+    a->c1w.buf = nil; a->c1b.buf = nil; a->c2w.buf = nil; a->c2b.buf = nil; a->pos_emb.buf = nil;
+    a->post_lnw.buf = nil; a->post_lnb.buf = nil;
+    a->p1w.buf = nil; a->p1b.buf = nil; a->p2w.buf = nil; a->p2b.buf = nil;
+    a->b_mel = nil; a->b_im2col = nil; a->b_c1 = nil; a->b_hidden = nil; a->b_normed = nil;
+    a->b_q = nil; a->b_k = nil; a->b_v = nil; a->b_ao = nil;
+    a->b_mlp = nil; a->b_proj = nil; a->b_pool = nil;
+    clear_wins(&a->wins);
+}
+
 void mcpo_metal_destroy(mcpo_metal_engine_t *e)
 {
     if (!e) return;
-    if (e->residency_set) {
-        if (@available(macOS 15.0, *)) {
-            id<MTLResidencySet> rset = (id<MTLResidencySet>)e->residency_set;
-            [e->queue removeResidencySet:rset];
-            [rset endResidency];
+    @autoreleasepool {
+        if (e->residency_set) {
+            if (@available(macOS 15.0, *)) {
+                id<MTLResidencySet> rset = (id<MTLResidencySet>)e->residency_set;
+                [e->queue removeResidencySet:rset];
+                [rset endResidency];
+            }
+            e->residency_set = nil;
         }
-        e->residency_set = nil;
+        if (e->vision) clear_vision_refs(e->vision);
+        if (e->audio) clear_audio_refs(e->audio);
+        if (e->layers) {
+            for (uint32_t l = 0; l < e->cfg.n_layers; l++) clear_layer_refs(&e->layers[l]);
+        }
+        e->tok_embd.buf = nil;
+        e->output_norm.buf = nil;
+        e->output.buf = nil;
+        clear_wins(&e->llm_wins);
+        e->b_tok_ids = nil; e->b_x = nil; e->b_xn = nil; e->b_qkv = nil; e->b_conv = nil;
+        e->b_z = nil; e->b_alpha = nil; e->b_beta = nil; e->b_bg = nil;
+        e->b_gdn_raw = nil; e->b_gdn_rms = nil; e->b_gdn_out = nil;
+        e->b_qfull = nil; e->b_qrot = nil; e->b_kcur = nil; e->b_vcur = nil;
+        e->b_attn_out = nil; e->b_gqa_part_out = nil; e->b_gqa_part_ml = nil;
+        e->b_rlogits = nil; e->b_router_done = nil; e->b_top_ids = nil; e->b_top_w = nil;
+        e->b_moe_act = nil; e->b_slot_out = nil; e->b_shexp_g = nil; e->b_shexp_u = nil;
+        e->b_shexp_out = nil; e->b_bucket_tok = nil; e->b_bucket_slot = nil;
+        e->b_work_tiles = nil; e->b_ind_gu = nil; e->b_ind_dn = nil;
+        e->b_n_uniq = nil; e->b_u_exp = nil; e->b_u_mask = nil; e->b_u_slot = nil;
+        e->b_logits = nil; e->b_arg_vals = nil; e->b_arg_idxs = nil; e->b_arg_out = nil;
+        e->b_i8_codes = nil; e->b_i8_scales = nil;
+        e->owned_bufs = nil;
+        e->lib = nil;
+        e->m4lib = nil;
+        e->queue = nil;
+        e->dev = nil;
     }
     if (e->vision) {
         free(e->vision->layers);
@@ -2465,7 +2601,6 @@ void mcpo_metal_destroy(mcpo_metal_engine_t *e)
     free(e->layers);
     ai_tokenizer_free(&e->tok);
     gguf_close(&e->gguf);
-    e->owned_bufs = nil;
     free(e);
 }
 
@@ -3014,7 +3149,6 @@ static void ensure_vision_scratch(mcpo_metal_engine_t *e, mcpo_gpu_vision_t *v, 
     v->b_mres = alloc_buf(e, (size_t)(seq / 4u) * D * sizeof(float));
     v->b_out = alloc_buf(e, (size_t)(seq / 16u + 1u) * cfg->out_dim * sizeof(float));
     v->scratch_seq = seq;
-    rset_commit(e);
 }
 
 static void encode_sdpa_bidir(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
@@ -3296,7 +3430,6 @@ static void ensure_audio_scratch(mcpo_metal_engine_t *e, mcpo_gpu_audio_t *a, ui
     a->b_proj = alloc_buf(e, (size_t)t2 * cfg->out_dim * sizeof(float));
     a->b_pool = alloc_buf(e, (size_t)t2 * cfg->out_dim * sizeof(float));
     a->scratch_frames = n_frames;
-    rset_commit(e);
 }
 
 int mcpo_metal_audio_encode_mel(mcpo_metal_engine_t *e, const float *mel, uint32_t n_frames,
