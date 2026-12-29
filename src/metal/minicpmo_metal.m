@@ -238,6 +238,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_gdn_ba_act;
     id<MTLComputePipelineState> p_gdn_conv_step;
     id<MTLComputePipelineState> p_gdn_conv_pf_par;
+    id<MTLComputePipelineState> p_gdn_conv_pf128;
     id<MTLComputePipelineState> p_gdn_conv_commit;
     id<MTLComputePipelineState> p_gdn_conv_pf;
     id<MTLComputePipelineState> p_gdn_rec_dec128;
@@ -1193,14 +1194,25 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             } else {
                 uint32_t c_cfg[6] = { HK, HV, SD, cfg->ssm_conv_kernel, eps_bits, n_tok };
-                [enc setComputePipelineState:e->p_gdn_conv_pf_par];
-                [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:0];
-                [enc setBuffer:e->b_qkv offset:0 atIndex:1];
-                [enc setBuffer:ly->ssm_conv1d.buf offset:ly->ssm_conv1d.off atIndex:2];
-                [enc setBuffer:ly->conv_state offset:0 atIndex:3];
-                [enc setBuffer:e->b_conv offset:0 atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(2u * HK + HV, n_tok, n_seqs)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (SD == 128u && cfg->ssm_conv_kernel == 4u && e->p_gdn_conv_pf128) {
+                    [enc setComputePipelineState:e->p_gdn_conv_pf128];
+                    [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:0];
+                    [enc setBuffer:e->b_qkv offset:0 atIndex:1];
+                    [enc setBuffer:ly->ssm_conv1d.buf offset:ly->ssm_conv1d.off atIndex:2];
+                    [enc setBuffer:ly->conv_state offset:0 atIndex:3];
+                    [enc setBuffer:e->b_conv offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(2u * HK + HV, (n_tok + 15u) / 16u, n_seqs)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:e->p_gdn_conv_pf_par];
+                    [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:0];
+                    [enc setBuffer:e->b_qkv offset:0 atIndex:1];
+                    [enc setBuffer:ly->ssm_conv1d.buf offset:ly->ssm_conv1d.off atIndex:2];
+                    [enc setBuffer:ly->conv_state offset:0 atIndex:3];
+                    [enc setBuffer:e->b_conv offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(2u * HK + HV, n_tok, n_seqs)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 uint32_t cc_cfg[3] = { qkv_dim, cfg->ssm_conv_kernel - 1u, n_tok };
@@ -2192,6 +2204,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_gdn_ba_act = make_pso(e->dev, e->lib, @"mcpo_gdn_ba_act");
     e->p_gdn_conv_step = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_step");
     e->p_gdn_conv_pf_par = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_pf_par");
+    e->p_gdn_conv_pf128 = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_pf128");
     e->p_gdn_conv_commit = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_commit");
     e->p_gdn_conv_pf = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_prefill");
     e->p_gdn_rec_dec128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_dec128");

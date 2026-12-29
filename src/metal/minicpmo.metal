@@ -2841,6 +2841,66 @@ kernel void mcpo_gdn_conv_l2_pf_par(
     }
 }
 
+kernel void mcpo_gdn_conv_l2_pf128(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv_in [[buffer(1)]],
+    device const float *w_conv [[buffer(2)]],
+    device const float *conv_state [[buffer(3)]],
+    device float *conv_out [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    float eps = as_type<float>(cfg[4]);
+    uint n_tok = cfg[5];
+    uint qkv_dim = (2u * hk + hv) * 128u;
+    uint head = tgpig.x;
+    uint t0 = tgpig.y * 16u;
+    uint seq_idx = tgpig.z;
+    if (head >= 2u * hk + hv || t0 >= n_tok) return;
+    uint tn = min(16u, n_tok - t0);
+    uint c0 = head * 128u + lane * 4u;
+    ulong seq_tok_base = ulong(seq_idx) * n_tok;
+
+    device const float4 *wc = (device const float4 *)(w_conv + ulong(c0) * 4ul);
+    float4 wa = wc[0];
+    float4 wb = wc[1];
+    float4 wd = wc[2];
+    float4 we = wc[3];
+    float4 w0 = float4(wa.x, wb.x, wd.x, we.x);
+    float4 w1 = float4(wa.y, wb.y, wd.y, we.y);
+    float4 w2 = float4(wa.z, wb.z, wd.z, we.z);
+    float4 w3 = float4(wa.w, wb.w, wd.w, we.w);
+
+    float4 h0, h1, h2;
+    if (t0 == 0u) {
+        device const float *cs = conv_state + ulong(seq_idx) * 3ul * qkv_dim + ulong(c0) * 3ul;
+        h0 = float4(cs[0], cs[3], cs[6], cs[9]);
+        h1 = float4(cs[1], cs[4], cs[7], cs[10]);
+        h2 = float4(cs[2], cs[5], cs[8], cs[11]);
+    } else {
+        h0 = *(device const float4 *)(qkv_in + (seq_tok_base + t0 - 3u) * qkv_dim + c0);
+        h1 = *(device const float4 *)(qkv_in + (seq_tok_base + t0 - 2u) * qkv_dim + c0);
+        h2 = *(device const float4 *)(qkv_in + (seq_tok_base + t0 - 1u) * qkv_dim + c0);
+    }
+
+    for (uint dt = 0u; dt < tn; ++dt) {
+        ulong tidx = seq_tok_base + t0 + dt;
+        float4 x = *(device const float4 *)(qkv_in + tidx * qkv_dim + c0);
+        float4 acc = fma(h0, w0, fma(h1, w1, fma(h2, w2, x * w3)));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        float4 sv = acc / (1.0f + exp(-acc));
+        if (head < 2u * hk) {
+            float inv = rsqrt(simd_sum(dot(sv, sv)) + eps);
+            sv *= inv;
+        }
+        *(device float4 *)(conv_out + tidx * qkv_dim + c0) = sv;
+    }
+}
+
 kernel void mcpo_gdn_conv_commit(
     constant uint *cfg [[buffer(0)]],
     device const float *qkv_in [[buffer(1)]],
