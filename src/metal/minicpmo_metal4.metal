@@ -2812,10 +2812,14 @@ template [[host_name("mcpo_m4_sdpa_bidir_2")]] kernel void mcpo_m4_sdpa_bidir_t<
 template [[host_name("mcpo_m4_sdpa_bidir_3")]] kernel void mcpo_m4_sdpa_bidir_t<3u>(
     constant uint*, device const float*, device const float*, device const float*, device float*, uint2, ushort, ushort, ushort);
 
-constexpr constant auto MCPO_M4_TILE_I8 = matmul2d_descriptor(
-    16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-constexpr constant auto MCPO_M4_TILE_I8_SET = matmul2d_descriptor(
-    16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr constant auto MCPO_M4_TILE_I8_32 = matmul2d_descriptor(
+    32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr constant auto MCPO_M4_TILE_I8_32_SET = matmul2d_descriptor(
+    32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+constexpr constant auto MCPO_M4_TILE_I8_16 = matmul2d_descriptor(
+    16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr constant auto MCPO_M4_TILE_I8_16_SET = matmul2d_descriptor(
+    16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
 
 static inline char4 m4_nibble_codes(ushort w) {
     uint x = w;
@@ -2823,134 +2827,62 @@ static inline char4 m4_nibble_codes(ushort w) {
     return as_type<char4>((x | (x << 4)) & 0x0F0F0F0Fu);
 }
 
-template <typename LT>
-static inline void m4_load_L_i8(
-    thread LT &L, device const char *codes,
-    ulong o0, bool ok0, ulong o1, bool ok1, uint kcol)
-{
-    char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kcol) : char4(0);
-    char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kcol) : char4(0);
-    L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
-    L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
-}
-
-template <typename DT>
-static inline void m4_i8_accum_dm(
-    thread float (&out0)[16], thread float (&out1)[16],
-    thread const DT &D0, thread const DT &D1, bool has_m1,
-    float4 d0, float4 m0, float4 d1, float4 m1,
-    float2 s00, float2 s01, float2 s10, float2 s11)
-{
-    float4 dv[2] = { d0, d1 };
-    float4 mv[2] = { m0, m1 };
-    float2 s0[2] = { s00, s01 };
-    float2 s1[2] = { s10, s11 };
-    #pragma unroll
-    for (ushort h = 0u; h < 2u; ++h) {
-        #pragma unroll
-        for (ushort i = 0u; i < 2u; ++i) {
-            ushort b = h * 8u + i * 4u;
-            float4 a0 = float4(int4(D0[b], D0[b + 1u], D0[b + 2u], D0[b + 3u]));
-            float4 y0 = fma(dv[h] * s0[i].x, a0, mv[h] * s0[i].y);
-            out0[b] += y0.x; out0[b + 1u] += y0.y; out0[b + 2u] += y0.z; out0[b + 3u] += y0.w;
-            if (has_m1) {
-                float4 a1 = float4(int4(D1[b], D1[b + 1u], D1[b + 2u], D1[b + 3u]));
-                float4 y1 = fma(dv[h] * s1[i].x, a1, mv[h] * s1[i].y);
-                out1[b] += y1.x; out1[b + 1u] += y1.y; out1[b + 2u] += y1.z; out1[b + 3u] += y1.w;
-            }
-        }
-    }
-}
-
-static inline void m4_i8_tile_q4a(
-    device const uchar *W, uint N, uint K,
-    device const char *codes, device const float2 *scales,
-    ulong o0, bool ok0, ulong o1, bool ok1, ulong o2, bool ok2, ulong o3, bool ok3,
-    bool has_m1, uint n0, uint g_start, uint g_step, ushort2 c,
-    thread float (&out0)[16], thread float (&out1)[16])
-{
-    uint ng = K >> 6;
-    uint n_pad = (N + 31u) & ~31u;
-    uint strip = n0 >> 5;
-    uint ch = c.x >> 2;
-    device const ushort *q_all = (device const ushort *)W;
-    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
-
-    matmul2d<MCPO_M4_TILE_I8, execution_simdgroup> op;
-    matmul2d<MCPO_M4_TILE_I8_SET, execution_simdgroup> op_set;
-    auto L = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto R = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto D0 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
-    auto D1 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
-
-    #pragma unroll
-    for (ushort e = 0u; e < 16u; ++e) { out0[e] = 0.0f; out1[e] = 0.0f; }
-
-    ulong so0 = o0 >> 6, so1 = o1 >> 6, so2 = o2 >> 6, so3 = o3 >> 6;
-
-    for (uint g = g_start; g < ng; g += g_step) {
-        ulong gb = ulong(strip) * ng + g;
-        device const ushort *qg = q_all + gb * 512u + ch;
-        ushort4 nb_w[4];
-        #pragma unroll
-        for (ushort j = 0u; j < 4u; ++j) {
-            device const ushort *p = qg + (c.y + 8u * j) * 16u;
-            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-        }
-        #pragma unroll
-        for (ushort qk = 0u; qk < 4u; ++qk) {
-            uint kcol = g * 64u + qk * 16u + c.x;
-            #pragma unroll
-            for (ushort j = 0u; j < 4u; ++j) {
-                char4 wv = m4_nibble_codes(nb_w[j][qk]);
-                R[4u * j + 0u] = wv.x; R[4u * j + 1u] = wv.y; R[4u * j + 2u] = wv.z; R[4u * j + 3u] = wv.w;
-            }
-            m4_load_L_i8(L, codes, o0, ok0, o1, ok1, kcol);
-            if (qk == 0u) op_set.run(L, R, D0); else op.run(L, R, D0);
-            if (has_m1) {
-                m4_load_L_i8(L, codes, o2, ok2, o3, ok3, kcol);
-                if (qk == 0u) op_set.run(L, R, D1); else op.run(L, R, D1);
-            }
-        }
-        device const half2 *dmg = dm_all + gb * 32u + c.x;
-        half4 h0a = *(device const half4 *)(dmg);
-        half4 h0b = *(device const half4 *)(dmg + 2u);
-        half4 h1a = *(device const half4 *)(dmg + 16u);
-        half4 h1b = *(device const half4 *)(dmg + 18u);
-        float4 d0 = float4(h0a.x, h0a.z, h0b.x, h0b.z);
-        float4 m0 = float4(h0a.y, h0a.w, h0b.y, h0b.w);
-        float4 d1 = float4(h1a.x, h1a.z, h1b.x, h1b.z);
-        float4 m1 = float4(h1a.y, h1a.w, h1b.y, h1b.w);
-        float2 s00 = ok0 ? scales[so0 + g] : float2(0.0f);
-        float2 s01 = ok1 ? scales[so1 + g] : float2(0.0f);
-        float2 s10 = ok2 ? scales[so2 + g] : float2(0.0f);
-        float2 s11 = ok3 ? scales[so3 + g] : float2(0.0f);
-        m4_i8_accum_dm(out0, out1, D0, D1, has_m1, d0, m0, d1, m1, s00, s01, s10, s11);
-    }
-}
-
 kernel void mcpo_m4_layout_probe_i8(
     device uint *bad [[buffer(0)]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort width [[threads_per_simdgroup]])
 {
-    matmul2d<MCPO_M4_TILE_I8, execution_simdgroup> op;
-    auto L = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto R = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
-    auto D = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
     ushort2 c = m4_lane_at(lane);
-    uint n = (width != 32u || L.get_capacity() != 8u || R.get_capacity() != 16u || D.get_capacity() != 16u) ? 1u : 0u;
-    for (ushort e = 0u; e < 8u; ++e) {
-        auto i = L.get_multidimensional_index(e);
-        n += (int(i[0]) != c.x + e % 4 || int(i[1]) != c.y + (e / 4) * 8);
+    uint n = (width != 32u) ? 1u : 0u;
+    {
+        matmul2d<MCPO_M4_TILE_I8_32, execution_simdgroup> op;
+        auto L = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto R = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto D = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+        n += (L.get_capacity() != 32u || R.get_capacity() != 32u || D.get_capacity() != 32u);
+        for (ushort e = 0u; e < 32u; ++e) {
+            auto il = L.get_multidimensional_index(e);
+            int ek = c.x + (e % 4) + ((e / 8) % 2) * 16;
+            int em = c.y + ((e / 4) % 2) * 8 + (e / 16) * 16;
+            n += (int(il[0]) != ek || int(il[1]) != em);
+        }
+        for (ushort e = 0u; e < 32u; ++e) {
+            auto ir = R.get_multidimensional_index(e);
+            int ek = c.x + (e % 4) + (e / 16) * 16;
+            int en = c.y + ((e / 4) % 4) * 8;
+            n += (int(ir[0]) != ek || int(ir[1]) != en);
+        }
+        for (ushort e = 0u; e < 32u; ++e) {
+            auto id = D.get_multidimensional_index(e);
+            int en = c.x + (e % 4) + ((e / 8) % 2) * 16;
+            int em = c.y + ((e / 4) % 2) * 8 + (e / 16) * 16;
+            n += (int(id[0]) != en || int(id[1]) != em);
+        }
     }
-    for (ushort e = 0u; e < 16u; ++e) {
-        auto i = R.get_multidimensional_index(e);
-        n += (int(i[0]) != c.x + e % 4 || int(i[1]) != c.y + (e / 4) * 8);
-    }
-    for (ushort e = 0u; e < 16u; ++e) {
-        auto i = D.get_multidimensional_index(e);
-        n += (int(i[0]) != c.x + (e / 8) * 16 + e % 4 || int(i[1]) != c.y + (e / 4 % 2) * 8);
+    {
+        matmul2d<MCPO_M4_TILE_I8_16, execution_simdgroup> op;
+        auto L = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto R = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto D = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+        n += (L.get_capacity() != 16u || R.get_capacity() != 32u || D.get_capacity() != 16u);
+        for (ushort e = 0u; e < 16u; ++e) {
+            auto il = L.get_multidimensional_index(e);
+            int ek = c.x + (e % 4) + (e / 8) * 16;
+            int em = c.y + ((e / 4) % 2) * 8;
+            n += (int(il[0]) != ek || int(il[1]) != em);
+        }
+        for (ushort e = 0u; e < 32u; ++e) {
+            auto ir = R.get_multidimensional_index(e);
+            int ek = c.x + (e % 4) + (e / 16) * 16;
+            int en = c.y + ((e / 4) % 4) * 8;
+            n += (int(ir[0]) != ek || int(ir[1]) != en);
+        }
+        for (ushort e = 0u; e < 16u; ++e) {
+            auto id = D.get_multidimensional_index(e);
+            int en = c.x + (e % 4) + (e / 8) * 16;
+            int em = c.y + ((e / 4) % 2) * 8;
+            n += (int(id[0]) != en || int(id[1]) != em);
+        }
     }
     bad[lane] = n;
 }
@@ -2995,15 +2927,109 @@ kernel void mcpo_m4_i8_gemm_q4a(
     uint m0 = tg.y * 32u;
     uint n0 = (tg.x * 4u + sg) * 32u;
     if (m0 >= M || n0 >= N) return;
-    bool has_m1 = (m0 + 16u) < M;
+    uint ng = K >> 6;
+    uint n_pad = (N + 31u) & ~31u;
+    uint strip = n0 >> 5;
     ushort2 c = m4_lane_at(lane);
+    uint ch = c.x >> 2;
+    device const ushort *q_all = (device const ushort *)W;
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
+
+    matmul2d<MCPO_M4_TILE_I8_32_SET, execution_simdgroup> ops;
+    matmul2d<MCPO_M4_TILE_I8_32, execution_simdgroup> opa;
+    auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+    float out[32];
+    #pragma unroll
+    for (ushort e = 0u; e < 32u; ++e) out[e] = 0.0f;
+
     uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
     bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
     ulong o0 = ulong(r0) * K, o1 = ulong(r1) * K, o2 = ulong(r2) * K, o3 = ulong(r3) * K;
-    float out0[16], out1[16];
-    m4_i8_tile_q4a(W, N, K, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, 0u, 1u, c, out0, out1);
-    m4_store_dense(out0, C, M, N, m0, n0, add_res, c);
-    if (has_m1) m4_store_dense(out1, C, M, N, m0 + 16u, n0, add_res, c);
+    ulong so0 = o0 >> 6, so1 = o1 >> 6, so2 = o2 >> 6, so3 = o3 >> 6;
+
+    for (uint g = 0u; g < ng; ++g) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        ushort4 nw[4];
+        #pragma unroll
+        for (ushort j = 0u; j < 4u; ++j) {
+            device const ushort *p = qg + (c.y + 8u * j) * 16u;
+            nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+        }
+        #pragma unroll
+        for (ushort hk = 0u; hk < 2u; ++hk) {
+            uint kc0 = g * 64u + hk * 32u + c.x;
+            uint kc1 = kc0 + 16u;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+            }
+            char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+            char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+            char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+            char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+            char4 c0 = ok2 ? *(device const char4 *)(codes + o2 + kc0) : char4(0);
+            char4 c1 = ok3 ? *(device const char4 *)(codes + o3 + kc0) : char4(0);
+            char4 d0 = ok2 ? *(device const char4 *)(codes + o2 + kc1) : char4(0);
+            char4 d1 = ok3 ? *(device const char4 *)(codes + o3 + kc1) : char4(0);
+            L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+            L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+            L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+            L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+            L[16] = c0.x; L[17] = c0.y; L[18] = c0.z; L[19] = c0.w;
+            L[20] = c1.x; L[21] = c1.y; L[22] = c1.z; L[23] = c1.w;
+            L[24] = d0.x; L[25] = d0.y; L[26] = d0.z; L[27] = d0.w;
+            L[28] = d1.x; L[29] = d1.y; L[30] = d1.z; L[31] = d1.w;
+            if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+        }
+        device const half2 *dmg = dm_all + gb * 32u + c.x;
+        half4 h0a = *(device const half4 *)(dmg);
+        half4 h0b = *(device const half4 *)(dmg + 2u);
+        half4 h1a = *(device const half4 *)(dmg + 16u);
+        half4 h1b = *(device const half4 *)(dmg + 18u);
+        float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+        float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+        float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+        float2 sv1[2] = { ok2 ? scales[so2 + g] : float2(0.0f), ok3 ? scales[so3 + g] : float2(0.0f) };
+        #pragma unroll
+        for (ushort h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (ushort i = 0u; i < 2u; ++i) {
+                ushort b0 = h * 8u + i * 4u;
+                ushort b1 = 16u + b0;
+                float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                float4 y1 = fma(dv[h] * sv1[i].x, float4(int4(D[b1], D[b1 + 1u], D[b1 + 2u], D[b1 + 3u])), mv[h] * sv1[i].y);
+                out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                out[b1] += y1.x; out[b1 + 1u] += y1.y; out[b1 + 2u] += y1.z; out[b1 + 3u] += y1.w;
+            }
+        }
+    }
+    if (add_res) {
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+            uint r = m0 + c.y + ((e >> 2) & 1u) * 8u;
+            uint col = n0 + c.x + (e >> 3) * 16u + (e & 3u);
+            if (col < N) {
+                if (r < M) C[ulong(r) * N + col] += out[e];
+                if ((r + 16u) < M) C[ulong(r + 16u) * N + col] += out[16u + e];
+            }
+        }
+    } else {
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+            uint r = m0 + c.y + ((e >> 2) & 1u) * 8u;
+            uint col = n0 + c.x + (e >> 3) * 16u + (e & 3u);
+            if (col < N) {
+                if (r < M) C[ulong(r) * N + col] = out[e];
+                if ((r + 16u) < M) C[ulong(r + 16u) * N + col] = out[16u + e];
+            }
+        }
+    }
 }
 
 kernel void mcpo_m4_i8_pf_shexp_gu_q4a(
@@ -3022,16 +3048,116 @@ kernel void mcpo_m4_i8_pf_shexp_gu_q4a(
     uint n0 = tg.x * 32u;
     if (m0 >= M || n0 >= n_ff) return;
     uint cnt = min(32u, M - m0);
-    bool has_m1 = cnt > 16u;
+    uint ng = dim >> 6;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    uint strip = tg.x;
     device const uchar *W = (sg >= 2u) ? w_up : w_gate;
     ushort2 c = m4_lane_at(lane);
+    uint ch = c.x >> 2;
+    device const ushort *q_all = (device const ushort *)W;
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (dim >> 1));
+
+    matmul2d<MCPO_M4_TILE_I8_32_SET, execution_simdgroup> ops;
+    matmul2d<MCPO_M4_TILE_I8_32, execution_simdgroup> opa;
+    auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+    float out[32];
+    #pragma unroll
+    for (ushort e = 0u; e < 32u; ++e) out[e] = 0.0f;
+
     uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
     bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
     ulong o0 = ulong(r0) * dim, o1 = ulong(r1) * dim, o2 = ulong(r2) * dim, o3 = ulong(r3) * dim;
-    float out0[16], out1[16];
-    m4_i8_tile_q4a(W, n_ff, dim, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, sg & 1u, 2u, c, out0, out1);
+    ulong so0 = o0 >> 6, so1 = o1 >> 6, so2 = o2 >> 6, so3 = o3 >> 6;
+
+    for (uint g = (sg & 1u); g < ng; g += 2u) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        ushort4 nw[4];
+        #pragma unroll
+        for (ushort j = 0u; j < 4u; ++j) {
+            device const ushort *p = qg + (c.y + 8u * j) * 16u;
+            nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+        }
+        #pragma unroll
+        for (ushort hk = 0u; hk < 2u; ++hk) {
+            uint kc0 = g * 64u + hk * 32u + c.x;
+            uint kc1 = kc0 + 16u;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+            }
+            char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+            char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+            char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+            char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+            char4 c0 = ok2 ? *(device const char4 *)(codes + o2 + kc0) : char4(0);
+            char4 c1 = ok3 ? *(device const char4 *)(codes + o3 + kc0) : char4(0);
+            char4 d0 = ok2 ? *(device const char4 *)(codes + o2 + kc1) : char4(0);
+            char4 d1 = ok3 ? *(device const char4 *)(codes + o3 + kc1) : char4(0);
+            L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+            L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+            L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+            L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+            L[16] = c0.x; L[17] = c0.y; L[18] = c0.z; L[19] = c0.w;
+            L[20] = c1.x; L[21] = c1.y; L[22] = c1.z; L[23] = c1.w;
+            L[24] = d0.x; L[25] = d0.y; L[26] = d0.z; L[27] = d0.w;
+            L[28] = d1.x; L[29] = d1.y; L[30] = d1.z; L[31] = d1.w;
+            if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+        }
+        device const half2 *dmg = dm_all + gb * 32u + c.x;
+        half4 h0a = *(device const half4 *)(dmg);
+        half4 h0b = *(device const half4 *)(dmg + 2u);
+        half4 h1a = *(device const half4 *)(dmg + 16u);
+        half4 h1b = *(device const half4 *)(dmg + 18u);
+        float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+        float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+        float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+        float2 sv1[2] = { ok2 ? scales[so2 + g] : float2(0.0f), ok3 ? scales[so3 + g] : float2(0.0f) };
+        #pragma unroll
+        for (ushort h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (ushort i = 0u; i < 2u; ++i) {
+                ushort b0 = h * 8u + i * 4u;
+                ushort b1 = 16u + b0;
+                float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                float4 y1 = fma(dv[h] * sv1[i].x, float4(int4(D[b1], D[b1 + 1u], D[b1 + 2u], D[b1 + 3u])), mv[h] * sv1[i].y);
+                out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                out[b1] += y1.x; out[b1 + 1u] += y1.y; out[b1 + 2u] += y1.z; out[b1 + 3u] += y1.w;
+            }
+        }
+    }
     threadgroup float red[4][16][32];
-    m4_reduce_shexp_gu(out0, out1, red, moe_act, m0, cnt, n_ff, topk, n0, sg, lane, c);
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) red[sg][c.y + ((e >> 2) & 1u) * 8u][c.x + (e >> 3) * 16u + (e & 3u)] = out[e];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint cnt0 = min(cnt, 16u);
+    uint col = n0 + lane;
+    for (uint r = sg; r < cnt0; r += 4u) {
+        if (col < n_ff) {
+            float gv = red[0][r][lane] + red[1][r][lane];
+            float uv = red[2][r][lane] + red[3][r][lane];
+            moe_act[(ulong(m0 + r) * (topk + 1u) + topk) * n_ff + col] = m4_silu(gv) * uv;
+        }
+    }
+    if (cnt > 16u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) red[sg][c.y + ((e >> 2) & 1u) * 8u][c.x + (e >> 3) * 16u + (e & 3u)] = out[16u + e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint cnt1 = cnt - 16u;
+        for (uint r = sg; r < cnt1; r += 4u) {
+            if (col < n_ff) {
+                float gv = red[0][r][lane] + red[1][r][lane];
+                float uv = red[2][r][lane] + red[3][r][lane];
+                moe_act[(ulong(m0 + 16u + r) * (topk + 1u) + topk) * n_ff + col] = m4_silu(gv) * uv;
+            }
+        }
+    }
 }
 
 kernel void mcpo_m4_i8_pf_shexp_dn_q4a(
@@ -3049,18 +3175,106 @@ kernel void mcpo_m4_i8_pf_shexp_dn_q4a(
     uint m0 = tg.y * 32u;
     uint n0 = (tg.x * 4u + sg) * 32u;
     if (m0 >= M || n0 >= dim) return;
-    bool has_m1 = (m0 + 16u) < M;
+    uint ng = n_ff >> 6;
+    uint n_pad = (dim + 31u) & ~31u;
+    uint strip = n0 >> 5;
     ushort2 c = m4_lane_at(lane);
+    uint ch = c.x >> 2;
+    device const ushort *q_all = (device const ushort *)w_dn;
+    device const half2 *dm_all = (device const half2 *)(w_dn + ulong(n_pad) * (n_ff >> 1));
+
+    matmul2d<MCPO_M4_TILE_I8_32_SET, execution_simdgroup> ops;
+    matmul2d<MCPO_M4_TILE_I8_32, execution_simdgroup> opa;
+    auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+    float out[32];
+    #pragma unroll
+    for (ushort e = 0u; e < 32u; ++e) out[e] = 0.0f;
+
     uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
     bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
     ulong o0 = ok0 ? (ulong(r0) * (topk + 1u) + topk) * n_ff : 0ul;
     ulong o1 = ok1 ? (ulong(r1) * (topk + 1u) + topk) * n_ff : 0ul;
     ulong o2 = ok2 ? (ulong(r2) * (topk + 1u) + topk) * n_ff : 0ul;
     ulong o3 = ok3 ? (ulong(r3) * (topk + 1u) + topk) * n_ff : 0ul;
-    float out0[16], out1[16];
-    m4_i8_tile_q4a(w_dn, dim, n_ff, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, 0u, 1u, c, out0, out1);
-    m4_store_shexp_dn(out0, slot_out, top_w, M, dim, topk, m0, n0, c);
-    if (has_m1) m4_store_shexp_dn(out1, slot_out, top_w, M, dim, topk, m0 + 16u, n0, c);
+    ulong so0 = o0 >> 6, so1 = o1 >> 6, so2 = o2 >> 6, so3 = o3 >> 6;
+
+    for (uint g = 0u; g < ng; ++g) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        ushort4 nw[4];
+        #pragma unroll
+        for (ushort j = 0u; j < 4u; ++j) {
+            device const ushort *p = qg + (c.y + 8u * j) * 16u;
+            nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+        }
+        #pragma unroll
+        for (ushort hk = 0u; hk < 2u; ++hk) {
+            uint kc0 = g * 64u + hk * 32u + c.x;
+            uint kc1 = kc0 + 16u;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+            }
+            char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+            char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+            char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+            char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+            char4 c0 = ok2 ? *(device const char4 *)(codes + o2 + kc0) : char4(0);
+            char4 c1 = ok3 ? *(device const char4 *)(codes + o3 + kc0) : char4(0);
+            char4 d0 = ok2 ? *(device const char4 *)(codes + o2 + kc1) : char4(0);
+            char4 d1 = ok3 ? *(device const char4 *)(codes + o3 + kc1) : char4(0);
+            L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+            L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+            L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+            L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+            L[16] = c0.x; L[17] = c0.y; L[18] = c0.z; L[19] = c0.w;
+            L[20] = c1.x; L[21] = c1.y; L[22] = c1.z; L[23] = c1.w;
+            L[24] = d0.x; L[25] = d0.y; L[26] = d0.z; L[27] = d0.w;
+            L[28] = d1.x; L[29] = d1.y; L[30] = d1.z; L[31] = d1.w;
+            if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+        }
+        device const half2 *dmg = dm_all + gb * 32u + c.x;
+        half4 h0a = *(device const half4 *)(dmg);
+        half4 h0b = *(device const half4 *)(dmg + 2u);
+        half4 h1a = *(device const half4 *)(dmg + 16u);
+        half4 h1b = *(device const half4 *)(dmg + 18u);
+        float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+        float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+        float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+        float2 sv1[2] = { ok2 ? scales[so2 + g] : float2(0.0f), ok3 ? scales[so3 + g] : float2(0.0f) };
+        #pragma unroll
+        for (ushort h = 0u; h < 2u; ++h) {
+            #pragma unroll
+            for (ushort i = 0u; i < 2u; ++i) {
+                ushort b0 = h * 8u + i * 4u;
+                ushort b1 = 16u + b0;
+                float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                float4 y1 = fma(dv[h] * sv1[i].x, float4(int4(D[b1], D[b1 + 1u], D[b1 + 2u], D[b1 + 3u])), mv[h] * sv1[i].y);
+                out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                out[b1] += y1.x; out[b1 + 1u] += y1.y; out[b1 + 2u] += y1.z; out[b1 + 3u] += y1.w;
+            }
+        }
+    }
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) {
+        uint r = m0 + c.y + ((e >> 2) & 1u) * 8u;
+        uint col = n0 + c.x + (e >> 3) * 16u + (e & 3u);
+        if (col < dim) {
+            if (r < M) {
+                ulong sidx = ulong(r) * (topk + 1u) + topk;
+                slot_out[sidx * dim + col] = out[e] * top_w[sidx];
+            }
+            if ((r + 16u) < M) {
+                ulong sidx = ulong(r + 16u) * (topk + 1u) + topk;
+                slot_out[sidx * dim + col] = out[16u + e] * top_w[sidx];
+            }
+        }
+    }
 }
 
 kernel void mcpo_m4_i8_pf_moe_gu_q4a(
@@ -3082,21 +3296,198 @@ kernel void mcpo_m4_i8_pf_moe_gu_q4a(
     uint exp_id = wt.x, off = wt.y, cnt = wt.z;
     uint n0 = tg.x * 32u;
     if (n0 >= n_ff) return;
-    bool has_m1 = cnt > 16u;
+    uint ng = dim >> 6;
     uint n_pad = (n_ff + 31u) & ~31u;
-    ulong exp_stride = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * (dim >> 6) * 4u;
+    uint strip = tg.x;
+    ulong exp_stride = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
     device const uchar *W = ((sg >= 2u) ? w_up_exps : w_gate_exps) + ulong(exp_id) * exp_stride;
     ushort2 c = m4_lane_at(lane);
-    uint r0 = c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
-    bool ok0 = r0 < cnt, ok1 = r1 < cnt, ok2 = r2 < cnt, ok3 = r3 < cnt;
+    uint ch = c.x >> 2;
+    device const ushort *q_all = (device const ushort *)W;
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (dim >> 1));
+
+    threadgroup float red[4][16][32];
+    uint r0 = c.y, r1 = r0 + 8u;
+    bool ok0 = r0 < cnt, ok1 = r1 < cnt;
     ulong o0 = ok0 ? ulong(b_tok[off + r0]) * dim : 0ul;
     ulong o1 = ok1 ? ulong(b_tok[off + r1]) * dim : 0ul;
-    ulong o2 = ok2 ? ulong(b_tok[off + r2]) * dim : 0ul;
-    ulong o3 = ok3 ? ulong(b_tok[off + r3]) * dim : 0ul;
-    float out0[16], out1[16];
-    m4_i8_tile_q4a(W, n_ff, dim, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, sg & 1u, 2u, c, out0, out1);
-    threadgroup float red[4][16][32];
-    m4_reduce_moe_gu(out0, out1, red, b_tok, b_slot, moe_act, off, cnt, n_ff, topk, n0, sg, lane, c);
+    ulong so0 = o0 >> 6, so1 = o1 >> 6;
+
+    if (cnt <= 16u) {
+        matmul2d<MCPO_M4_TILE_I8_16_SET, execution_simdgroup> ops;
+        matmul2d<MCPO_M4_TILE_I8_16, execution_simdgroup> opa;
+        auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+        float out[16];
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) out[e] = 0.0f;
+
+        for (uint g = (sg & 1u); g < ng; g += 2u) {
+            ulong gb = ulong(strip) * ng + g;
+            device const ushort *qg = q_all + gb * 512u + ch;
+            ushort4 nw[4];
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                device const ushort *p = qg + (c.y + 8u * j) * 16u;
+                nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+            }
+            #pragma unroll
+            for (ushort hk = 0u; hk < 2u; ++hk) {
+                uint kc0 = g * 64u + hk * 32u + c.x;
+                uint kc1 = kc0 + 16u;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                    char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                    R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                    R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+                }
+                char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+                char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+                char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+                char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+                L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+                L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+                L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+                L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+                if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+            }
+            device const half2 *dmg = dm_all + gb * 32u + c.x;
+            half4 h0a = *(device const half4 *)(dmg);
+            half4 h0b = *(device const half4 *)(dmg + 2u);
+            half4 h1a = *(device const half4 *)(dmg + 16u);
+            half4 h1b = *(device const half4 *)(dmg + 18u);
+            float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+            float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+            float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+            #pragma unroll
+            for (ushort h = 0u; h < 2u; ++h) {
+                #pragma unroll
+                for (ushort i = 0u; i < 2u; ++i) {
+                    ushort b0 = h * 8u + i * 4u;
+                    float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                    out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) red[sg][c.y + ((e >> 2) & 1u) * 8u][c.x + (e >> 3) * 16u + (e & 3u)] = out[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint col = n0 + lane;
+        for (uint r = sg; r < cnt; r += 4u) {
+            if (col < n_ff) {
+                float gv = red[0][r][lane] + red[1][r][lane];
+                float uv = red[2][r][lane] + red[3][r][lane];
+                uint tok = b_tok[off + r];
+                uint slot = b_slot[off + r];
+                moe_act[(ulong(tok) * (topk + 1u) + slot) * n_ff + col] = m4_silu(gv) * uv;
+            }
+        }
+    } else {
+        matmul2d<MCPO_M4_TILE_I8_32_SET, execution_simdgroup> ops;
+        matmul2d<MCPO_M4_TILE_I8_32, execution_simdgroup> opa;
+        auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+        float out[32];
+        #pragma unroll
+        for (ushort e = 0u; e < 32u; ++e) out[e] = 0.0f;
+
+        uint r2 = r0 + 16u, r3 = r0 + 24u;
+        bool ok2 = r2 < cnt, ok3 = r3 < cnt;
+        ulong o2 = ok2 ? ulong(b_tok[off + r2]) * dim : 0ul;
+        ulong o3 = ok3 ? ulong(b_tok[off + r3]) * dim : 0ul;
+        ulong so2 = o2 >> 6, so3 = o3 >> 6;
+
+        for (uint g = (sg & 1u); g < ng; g += 2u) {
+            ulong gb = ulong(strip) * ng + g;
+            device const ushort *qg = q_all + gb * 512u + ch;
+            ushort4 nw[4];
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                device const ushort *p = qg + (c.y + 8u * j) * 16u;
+                nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+            }
+            #pragma unroll
+            for (ushort hk = 0u; hk < 2u; ++hk) {
+                uint kc0 = g * 64u + hk * 32u + c.x;
+                uint kc1 = kc0 + 16u;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                    char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                    R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                    R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+                }
+                char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+                char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+                char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+                char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+                char4 c0 = ok2 ? *(device const char4 *)(codes + o2 + kc0) : char4(0);
+                char4 c1 = ok3 ? *(device const char4 *)(codes + o3 + kc0) : char4(0);
+                char4 d0 = ok2 ? *(device const char4 *)(codes + o2 + kc1) : char4(0);
+                char4 d1 = ok3 ? *(device const char4 *)(codes + o3 + kc1) : char4(0);
+                L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+                L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+                L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+                L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+                L[16] = c0.x; L[17] = c0.y; L[18] = c0.z; L[19] = c0.w;
+                L[20] = c1.x; L[21] = c1.y; L[22] = c1.z; L[23] = c1.w;
+                L[24] = d0.x; L[25] = d0.y; L[26] = d0.z; L[27] = d0.w;
+                L[28] = d1.x; L[29] = d1.y; L[30] = d1.z; L[31] = d1.w;
+                if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+            }
+            device const half2 *dmg = dm_all + gb * 32u + c.x;
+            half4 h0a = *(device const half4 *)(dmg);
+            half4 h0b = *(device const half4 *)(dmg + 2u);
+            half4 h1a = *(device const half4 *)(dmg + 16u);
+            half4 h1b = *(device const half4 *)(dmg + 18u);
+            float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+            float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+            float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+            float2 sv1[2] = { ok2 ? scales[so2 + g] : float2(0.0f), ok3 ? scales[so3 + g] : float2(0.0f) };
+            #pragma unroll
+            for (ushort h = 0u; h < 2u; ++h) {
+                #pragma unroll
+                for (ushort i = 0u; i < 2u; ++i) {
+                    ushort b0 = h * 8u + i * 4u;
+                    ushort b1 = 16u + b0;
+                    float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                    float4 y1 = fma(dv[h] * sv1[i].x, float4(int4(D[b1], D[b1 + 1u], D[b1 + 2u], D[b1 + 3u])), mv[h] * sv1[i].y);
+                    out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                    out[b1] += y1.x; out[b1 + 1u] += y1.y; out[b1 + 2u] += y1.z; out[b1 + 3u] += y1.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) red[sg][c.y + ((e >> 2) & 1u) * 8u][c.x + (e >> 3) * 16u + (e & 3u)] = out[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint col = n0 + lane;
+        for (uint r = sg; r < 16u; r += 4u) {
+            if (col < n_ff) {
+                float gv = red[0][r][lane] + red[1][r][lane];
+                float uv = red[2][r][lane] + red[3][r][lane];
+                uint tok = b_tok[off + r];
+                uint slot = b_slot[off + r];
+                moe_act[(ulong(tok) * (topk + 1u) + slot) * n_ff + col] = m4_silu(gv) * uv;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) red[sg][c.y + ((e >> 2) & 1u) * 8u][c.x + (e >> 3) * 16u + (e & 3u)] = out[16u + e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint cnt1 = cnt - 16u;
+        for (uint r = sg; r < cnt1; r += 4u) {
+            if (col < n_ff) {
+                float gv = red[0][r][lane] + red[1][r][lane];
+                float uv = red[2][r][lane] + red[3][r][lane];
+                uint tok = b_tok[off + 16u + r];
+                uint slot = b_slot[off + 16u + r];
+                moe_act[(ulong(tok) * (topk + 1u) + slot) * n_ff + col] = m4_silu(gv) * uv;
+            }
+        }
+    }
 }
 
 kernel void mcpo_m4_i8_pf_moe_dn_q4a(
@@ -3118,19 +3509,185 @@ kernel void mcpo_m4_i8_pf_moe_dn_q4a(
     uint exp_id = wt.x, off = wt.y, cnt = wt.z;
     uint n0 = (tg.x * 4u + sg) * 32u;
     if (n0 >= dim) return;
-    bool has_m1 = cnt > 16u;
+    uint ng = n_ff >> 6;
     uint n_pad = (dim + 31u) & ~31u;
-    ulong exp_stride = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * (n_ff >> 6) * 4u;
+    uint strip = n0 >> 5;
+    ulong exp_stride = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * ng * 4u;
     device const uchar *wd = w_dn_exps + ulong(exp_id) * exp_stride;
     ushort2 c = m4_lane_at(lane);
-    uint r0 = c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
-    bool ok0 = r0 < cnt, ok1 = r1 < cnt, ok2 = r2 < cnt, ok3 = r3 < cnt;
+    uint ch = c.x >> 2;
+    device const ushort *q_all = (device const ushort *)wd;
+    device const half2 *dm_all = (device const half2 *)(wd + ulong(n_pad) * (n_ff >> 1));
+
+    uint r0 = c.y, r1 = r0 + 8u;
+    bool ok0 = r0 < cnt, ok1 = r1 < cnt;
     ulong o0 = ok0 ? (ulong(b_tok[off + r0]) * (topk + 1u) + b_slot[off + r0]) * n_ff : 0ul;
     ulong o1 = ok1 ? (ulong(b_tok[off + r1]) * (topk + 1u) + b_slot[off + r1]) * n_ff : 0ul;
-    ulong o2 = ok2 ? (ulong(b_tok[off + r2]) * (topk + 1u) + b_slot[off + r2]) * n_ff : 0ul;
-    ulong o3 = ok3 ? (ulong(b_tok[off + r3]) * (topk + 1u) + b_slot[off + r3]) * n_ff : 0ul;
-    float out0[16], out1[16];
-    m4_i8_tile_q4a(wd, dim, n_ff, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, 0u, 1u, c, out0, out1);
-    m4_store_moe_dn(out0, slot_out, top_w, b_tok, b_slot, off, cnt, dim, topk, 0u, n0, c);
-    if (has_m1) m4_store_moe_dn(out1, slot_out, top_w, b_tok, b_slot, off, cnt, dim, topk, 16u, n0, c);
+    ulong so0 = o0 >> 6, so1 = o1 >> 6;
+
+    if (cnt <= 16u) {
+        matmul2d<MCPO_M4_TILE_I8_16_SET, execution_simdgroup> ops;
+        matmul2d<MCPO_M4_TILE_I8_16, execution_simdgroup> opa;
+        auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+        float out[16];
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) out[e] = 0.0f;
+
+        for (uint g = 0u; g < ng; ++g) {
+            ulong gb = ulong(strip) * ng + g;
+            device const ushort *qg = q_all + gb * 512u + ch;
+            ushort4 nw[4];
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                device const ushort *p = qg + (c.y + 8u * j) * 16u;
+                nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+            }
+            #pragma unroll
+            for (ushort hk = 0u; hk < 2u; ++hk) {
+                uint kc0 = g * 64u + hk * 32u + c.x;
+                uint kc1 = kc0 + 16u;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                    char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                    R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                    R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+                }
+                char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+                char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+                char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+                char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+                L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+                L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+                L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+                L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+                if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+            }
+            device const half2 *dmg = dm_all + gb * 32u + c.x;
+            half4 h0a = *(device const half4 *)(dmg);
+            half4 h0b = *(device const half4 *)(dmg + 2u);
+            half4 h1a = *(device const half4 *)(dmg + 16u);
+            half4 h1b = *(device const half4 *)(dmg + 18u);
+            float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+            float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+            float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+            #pragma unroll
+            for (ushort h = 0u; h < 2u; ++h) {
+                #pragma unroll
+                for (ushort i = 0u; i < 2u; ++i) {
+                    ushort b0 = h * 8u + i * 4u;
+                    float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                    out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+            uint r = c.y + ((e >> 2) & 1u) * 8u;
+            uint col = n0 + c.x + (e >> 3) * 16u + (e & 3u);
+            if (r < cnt && col < dim) {
+                uint tok = b_tok[off + r];
+                uint slot = b_slot[off + r];
+                ulong sidx = ulong(tok) * (topk + 1u) + slot;
+                slot_out[sidx * dim + col] = out[e] * top_w[sidx];
+            }
+        }
+    } else {
+        matmul2d<MCPO_M4_TILE_I8_32_SET, execution_simdgroup> ops;
+        matmul2d<MCPO_M4_TILE_I8_32, execution_simdgroup> opa;
+        auto L = ops.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto R = ops.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        auto D = ops.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+        float out[32];
+        #pragma unroll
+        for (ushort e = 0u; e < 32u; ++e) out[e] = 0.0f;
+
+        uint r2 = r0 + 16u, r3 = r0 + 24u;
+        bool ok2 = r2 < cnt, ok3 = r3 < cnt;
+        ulong o2 = ok2 ? (ulong(b_tok[off + r2]) * (topk + 1u) + b_slot[off + r2]) * n_ff : 0ul;
+        ulong o3 = ok3 ? (ulong(b_tok[off + r3]) * (topk + 1u) + b_slot[off + r3]) * n_ff : 0ul;
+        ulong so2 = o2 >> 6, so3 = o3 >> 6;
+
+        for (uint g = 0u; g < ng; ++g) {
+            ulong gb = ulong(strip) * ng + g;
+            device const ushort *qg = q_all + gb * 512u + ch;
+            ushort4 nw[4];
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                device const ushort *p = qg + (c.y + 8u * j) * 16u;
+                nw[j] = ushort4(p[0], p[4], p[8], p[12]);
+            }
+            #pragma unroll
+            for (ushort hk = 0u; hk < 2u; ++hk) {
+                uint kc0 = g * 64u + hk * 32u + c.x;
+                uint kc1 = kc0 + 16u;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    char4 w0 = m4_nibble_codes(nw[j][hk * 2u]);
+                    char4 w1 = m4_nibble_codes(nw[j][hk * 2u + 1u]);
+                    R[4u * j + 0u] = w0.x; R[4u * j + 1u] = w0.y; R[4u * j + 2u] = w0.z; R[4u * j + 3u] = w0.w;
+                    R[16u + 4u * j + 0u] = w1.x; R[16u + 4u * j + 1u] = w1.y; R[16u + 4u * j + 2u] = w1.z; R[16u + 4u * j + 3u] = w1.w;
+                }
+                char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kc0) : char4(0);
+                char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kc0) : char4(0);
+                char4 b0 = ok0 ? *(device const char4 *)(codes + o0 + kc1) : char4(0);
+                char4 b1 = ok1 ? *(device const char4 *)(codes + o1 + kc1) : char4(0);
+                char4 c0 = ok2 ? *(device const char4 *)(codes + o2 + kc0) : char4(0);
+                char4 c1 = ok3 ? *(device const char4 *)(codes + o3 + kc0) : char4(0);
+                char4 d0 = ok2 ? *(device const char4 *)(codes + o2 + kc1) : char4(0);
+                char4 d1 = ok3 ? *(device const char4 *)(codes + o3 + kc1) : char4(0);
+                L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+                L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+                L[8] = b0.x; L[9] = b0.y; L[10] = b0.z; L[11] = b0.w;
+                L[12] = b1.x; L[13] = b1.y; L[14] = b1.z; L[15] = b1.w;
+                L[16] = c0.x; L[17] = c0.y; L[18] = c0.z; L[19] = c0.w;
+                L[20] = c1.x; L[21] = c1.y; L[22] = c1.z; L[23] = c1.w;
+                L[24] = d0.x; L[25] = d0.y; L[26] = d0.z; L[27] = d0.w;
+                L[28] = d1.x; L[29] = d1.y; L[30] = d1.z; L[31] = d1.w;
+                if (hk == 0u) ops.run(L, R, D); else opa.run(L, R, D);
+            }
+            device const half2 *dmg = dm_all + gb * 32u + c.x;
+            half4 h0a = *(device const half4 *)(dmg);
+            half4 h0b = *(device const half4 *)(dmg + 2u);
+            half4 h1a = *(device const half4 *)(dmg + 16u);
+            half4 h1b = *(device const half4 *)(dmg + 18u);
+            float4 dv[2] = { float4(h0a.x, h0a.z, h0b.x, h0b.z), float4(h1a.x, h1a.z, h1b.x, h1b.z) };
+            float4 mv[2] = { float4(h0a.y, h0a.w, h0b.y, h0b.w), float4(h1a.y, h1a.w, h1b.y, h1b.w) };
+            float2 sv0[2] = { ok0 ? scales[so0 + g] : float2(0.0f), ok1 ? scales[so1 + g] : float2(0.0f) };
+            float2 sv1[2] = { ok2 ? scales[so2 + g] : float2(0.0f), ok3 ? scales[so3 + g] : float2(0.0f) };
+            #pragma unroll
+            for (ushort h = 0u; h < 2u; ++h) {
+                #pragma unroll
+                for (ushort i = 0u; i < 2u; ++i) {
+                    ushort b0 = h * 8u + i * 4u;
+                    ushort b1 = 16u + b0;
+                    float4 y0 = fma(dv[h] * sv0[i].x, float4(int4(D[b0], D[b0 + 1u], D[b0 + 2u], D[b0 + 3u])), mv[h] * sv0[i].y);
+                    float4 y1 = fma(dv[h] * sv1[i].x, float4(int4(D[b1], D[b1 + 1u], D[b1 + 2u], D[b1 + 3u])), mv[h] * sv1[i].y);
+                    out[b0] += y0.x; out[b0 + 1u] += y0.y; out[b0 + 2u] += y0.z; out[b0 + 3u] += y0.w;
+                    out[b1] += y1.x; out[b1 + 1u] += y1.y; out[b1 + 2u] += y1.z; out[b1 + 3u] += y1.w;
+                }
+            }
+        }
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+            uint r = c.y + ((e >> 2) & 1u) * 8u;
+            uint col = n0 + c.x + (e >> 3) * 16u + (e & 3u);
+            if (col < dim) {
+                if (r < cnt) {
+                    uint tok = b_tok[off + r];
+                    uint slot = b_slot[off + r];
+                    ulong sidx = ulong(tok) * (topk + 1u) + slot;
+                    slot_out[sidx * dim + col] = out[e] * top_w[sidx];
+                }
+                if ((r + 16u) < cnt) {
+                    uint tok = b_tok[off + 16u + r];
+                    uint slot = b_slot[off + 16u + r];
+                    ulong sidx = ulong(tok) * (topk + 1u) + slot;
+                    slot_out[sidx * dim + col] = out[16u + e] * top_w[sidx];
+                }
+            }
+        }
+    }
 }
