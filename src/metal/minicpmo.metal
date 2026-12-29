@@ -3799,14 +3799,13 @@ kernel void mcpo_gqa_decode_splitk(
     uint t1 = min(t0 + chunk, n_kv);
 
     uint hd4 = hd >> 2;
-    uint epl4 = hd4 >> 5;
+    bool ok0 = (lane < hd4);
+    bool has2 = (hd4 > 32u);
     device const float4 *q4 = (device const float4 *)(q + (ulong(seq_idx) * n_heads + h) * hd);
-    float4 qv[2];
-    float4 acc[2];
-    for (uint e = 0u; e < epl4; ++e) {
-        qv[e] = q4[lane + e * 32u];
-        acc[e] = float4(0.0f);
-    }
+    float4 q0 = ok0 ? q4[lane] : float4(0.0f);
+    float4 q1 = has2 ? q4[lane + 32u] : float4(0.0f);
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
 
     float m = -1e30f;
     float l = 0.0f;
@@ -3816,22 +3815,23 @@ kernel void mcpo_gqa_decode_splitk(
         ulong off = seq_kv_base + (ulong(t) * n_kv_heads + kvh) * hd;
         device const half4 *k4 = (device const half4 *)(k_cache + off);
         device const half4 *v4 = (device const half4 *)(v_cache + off);
-        float d = 0.0f;
-        for (uint e = 0u; e < epl4; ++e) d += dot(qv[e], float4(k4[lane + e * 32u]));
+        float d = ok0 ? dot(q0, float4(k4[lane])) : 0.0f;
+        if (has2) d += dot(q1, float4(k4[lane + 32u]));
         float s = simd_sum(d) * scale;
         float m_new = max(m, s);
         float alpha = exp(m - m_new);
         float p = exp(s - m_new);
         l = l * alpha + p;
-        for (uint e = 0u; e < epl4; ++e) acc[e] = acc[e] * alpha + p * float4(v4[lane + e * 32u]);
+        if (ok0) a0 = fma(a0, alpha, p * float4(v4[lane]));
+        if (has2) a1 = fma(a1, alpha, p * float4(v4[lane + 32u]));
         m = m_new;
     }
 
     threadgroup float tm[4], tl[4];
     threadgroup float4 ta0[4][32], ta1[4][32];
     if (lane == 0u) { tm[sg] = m; tl[sg] = l; }
-    ta0[sg][lane] = acc[0];
-    if (epl4 > 1u) ta1[sg][lane] = acc[1];
+    ta0[sg][lane] = a0;
+    if (has2) ta1[sg][lane] = a1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
@@ -3843,7 +3843,7 @@ kernel void mcpo_gqa_decode_splitk(
             float w = (tl[s] > 0.0f) ? exp(tm[s] - mg) : 0.0f;
             ltot += tl[s] * w;
             o0 += ta0[s][lane] * w;
-            if (epl4 > 1u) o1 += ta1[s][lane] * w;
+            if (has2) o1 += ta1[s][lane] * w;
         }
         ulong pidx = (ulong(seq_idx) * n_heads + h) * n_splits + sp;
         if (lane == 0u) {
@@ -3851,8 +3851,8 @@ kernel void mcpo_gqa_decode_splitk(
             part_ml[pidx * 2u + 1u] = ltot;
         }
         device float4 *po = (device float4 *)(part_out + pidx * hd);
-        po[lane] = o0;
-        if (epl4 > 1u) po[lane + 32u] = o1;
+        if (ok0) po[lane] = o0;
+        if (has2) po[lane + 32u] = o1;
     }
 }
 
@@ -3878,7 +3878,8 @@ kernel void mcpo_gqa_combine_gate(
         if (part_ml[(base_p + s) * 2u + 1u] > 0.0f) mg = max(mg, part_ml[(base_p + s) * 2u]);
     }
     uint hd4 = hd >> 2;
-    uint epl4 = hd4 >> 5;
+    bool ok0 = (lane < hd4);
+    bool has2 = (hd4 > 32u);
     float ltot = 0.0f;
     float4 o0 = float4(0.0f), o1 = float4(0.0f);
     for (uint s = 0u; s < n_splits; ++s) {
@@ -3887,14 +3888,14 @@ kernel void mcpo_gqa_combine_gate(
         float w = exp(part_ml[(base_p + s) * 2u] - mg);
         ltot += ls * w;
         device const float4 *po = (device const float4 *)(part_out + (base_p + s) * hd);
-        o0 += po[lane] * w;
-        if (epl4 > 1u) o1 += po[lane + 32u] * w;
+        if (ok0) o0 += po[lane] * w;
+        if (has2) o1 += po[lane + 32u] * w;
     }
     float inv_l = ltot > 0.0f ? (1.0f / ltot) : 0.0f;
     device const float4 *g4 = (device const float4 *)(qfull + (ulong(seq_idx) * n_heads + h) * (2u * hd) + hd);
     device float4 *dst = (device float4 *)(out + (ulong(seq_idx) * n_heads + h) * hd);
-    dst[lane] = (o0 * inv_l) * (1.0f / (1.0f + exp(-g4[lane])));
-    if (epl4 > 1u) dst[lane + 32u] = (o1 * inv_l) * (1.0f / (1.0f + exp(-g4[lane + 32u])));
+    if (ok0) dst[lane] = (o0 * inv_l) * (1.0f / (1.0f + exp(-g4[lane])));
+    if (has2) dst[lane + 32u] = (o1 * inv_l) * (1.0f / (1.0f + exp(-g4[lane + 32u])));
 }
 
 kernel void mcpo_gqa_decode_1split_gate(
@@ -3921,57 +3922,59 @@ kernel void mcpo_gqa_decode_1split_gate(
     float scale = rsqrt(float(hd));
 
     uint hd4 = hd >> 2;
-    uint epl4 = hd4 >> 5;
+    bool ok0 = (lane < hd4);
+    bool has2 = (hd4 > 32u);
     device const float4 *q4 = (device const float4 *)(q + (ulong(seq_idx) * n_heads + h) * hd);
-    float4 qv[2];
-    float4 acc[2];
-    for (uint e = 0u; e < epl4; ++e) {
-        qv[e] = q4[lane + e * 32u];
-        acc[e] = float4(0.0f);
-    }
+    float4 q0 = ok0 ? q4[lane] : float4(0.0f);
+    float4 q1 = has2 ? q4[lane + 32u] : float4(0.0f);
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
 
     float m = -1e30f;
     float l = 0.0f;
     ulong seq_kv_base = ulong(seq_idx) * max_ctx * n_kv_heads * hd;
 
-    for (uint t = sg; t < n_kv; t += 4u) {
+    for (uint t = sg; t < n_kv; t += 8u) {
         ulong off = seq_kv_base + (ulong(t) * n_kv_heads + kvh) * hd;
         device const half4 *k4 = (device const half4 *)(k_cache + off);
         device const half4 *v4 = (device const half4 *)(v_cache + off);
-        float d = 0.0f;
-        for (uint e = 0u; e < epl4; ++e) d += dot(qv[e], float4(k4[lane + e * 32u]));
+        float d = ok0 ? dot(q0, float4(k4[lane])) : 0.0f;
+        if (has2) d += dot(q1, float4(k4[lane + 32u]));
         float s = simd_sum(d) * scale;
         float m_new = max(m, s);
         float alpha = exp(m - m_new);
         float p = exp(s - m_new);
         l = l * alpha + p;
-        for (uint e = 0u; e < epl4; ++e) acc[e] = acc[e] * alpha + p * float4(v4[lane + e * 32u]);
+        if (ok0) a0 = fma(a0, alpha, p * float4(v4[lane]));
+        if (has2) a1 = fma(a1, alpha, p * float4(v4[lane + 32u]));
         m = m_new;
     }
 
-    threadgroup float tm[4], tl[4];
-    threadgroup float4 ta0[4][32], ta1[4][32];
+    threadgroup float tm[8], tl[8];
+    threadgroup float4 ta0[8][32], ta1[8][32];
     if (lane == 0u) { tm[sg] = m; tl[sg] = l; }
-    ta0[sg][lane] = acc[0];
-    if (epl4 > 1u) ta1[sg][lane] = acc[1];
+    ta0[sg][lane] = a0;
+    if (has2) ta1[sg][lane] = a1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
-        float mg = max(max(tm[0], tm[1]), max(tm[2], tm[3]));
+        float mg0 = max(max(tm[0], tm[1]), max(tm[2], tm[3]));
+        float mg1 = max(max(tm[4], tm[5]), max(tm[6], tm[7]));
+        float mg = max(mg0, mg1);
         float ltot = 0.0f;
         float4 o0 = float4(0.0f), o1 = float4(0.0f);
         #pragma unroll
-        for (uint s = 0u; s < 4u; ++s) {
+        for (uint s = 0u; s < 8u; ++s) {
             float w = (tl[s] > 0.0f) ? exp(tm[s] - mg) : 0.0f;
             ltot += tl[s] * w;
             o0 += ta0[s][lane] * w;
-            if (epl4 > 1u) o1 += ta1[s][lane] * w;
+            if (has2) o1 += ta1[s][lane] * w;
         }
         float inv_l = ltot > 0.0f ? (1.0f / ltot) : 0.0f;
         device const float4 *g4 = (device const float4 *)(qfull + (ulong(seq_idx) * n_heads + h) * (2u * hd) + hd);
         device float4 *dst = (device float4 *)(out + (ulong(seq_idx) * n_heads + h) * hd);
-        dst[lane] = (o0 * inv_l) * (1.0f / (1.0f + exp(-g4[lane])));
-        if (epl4 > 1u) dst[lane + 32u] = (o1 * inv_l) * (1.0f / (1.0f + exp(-g4[lane + 32u])));
+        if (ok0) dst[lane] = (o0 * inv_l) * (1.0f / (1.0f + exp(-g4[lane])));
+        if (has2) dst[lane + 32u] = (o1 * inv_l) * (1.0f / (1.0f + exp(-g4[lane + 32u])));
     }
 }
 

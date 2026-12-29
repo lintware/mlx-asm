@@ -1392,7 +1392,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 uint32_t n_kv = pos0 + 1u;
                 uint32_t n_splits = e->metal4_active
                     ? ((n_kv > 512u) ? 4u : ((n_kv > 256u) ? 2u : 1u))
-                    : ((n_kv > 512u) ? MCPO_GQA_MAX_SPLITS : ((n_kv > 128u) ? 4u : 1u));
+                    : ((n_kv > 512u) ? MCPO_GQA_MAX_SPLITS : ((n_kv > 256u) ? 4u : 1u));
                 uint32_t gqa_cfg[6] = {
                     cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, n_kv, e->max_ctx, n_splits
                 };
@@ -1405,7 +1405,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                     [enc setBuffer:ly->v_cache offset:0 atIndex:4];
                     [enc setBuffer:e->b_attn_out offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->n_heads, n_seqs, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 } else {
                     [enc setComputePipelineState:e->p_gqa_splitk];
@@ -4220,7 +4220,7 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                 [enc setBuffer:ly->k_cache offset:0 atIndex:3];
                 [enc setBuffer:ly->v_cache offset:0 atIndex:4];
                 [enc setBuffer:e->b_attn_out offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(cfg->n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(cfg->n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
         });
         rows[nr++] = (rf_row_t){ "gqa_sdpa_gate(ctx=128)", b, fl, ms, n_gqa };
