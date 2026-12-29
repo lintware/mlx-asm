@@ -4936,6 +4936,232 @@ static void gl_handle_generation(gl_srv_ctx_t *srv, int fd, const char *body, in
 }
 
 typedef struct {
+    int    fd;
+    int    stream;
+    int    write_err;
+    char   req_id[64];
+    char   model[64];
+    long   created;
+    sbuf_t acc;
+} gl_comp_state_t;
+
+static int gl_comp_token_cb(int32_t token_id, const char *piece, size_t piece_len,
+                            int n_gen, double elapsed_sec, void *user_ctx)
+{
+    (void)token_id;
+    (void)elapsed_sec;
+    gl_comp_state_t *cs = (gl_comp_state_t *)user_ctx;
+    if (cs->write_err) return 1;
+    if ((n_gen & 15) == 0 && socket_peer_closed(cs->fd)) {
+        cs->write_err = 1;
+        return 1;
+    }
+    if (!cs->stream) {
+        if (piece_len > 0) sb_append_n(&cs->acc, piece, piece_len);
+        return 0;
+    }
+    sbuf_t ev;
+    sb_init(&ev, piece_len + 192);
+    char pfx[160];
+    snprintf(pfx, sizeof(pfx),
+        "data: {\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":",
+        cs->req_id, cs->created);
+    sb_append(&ev, pfx);
+    sb_append_json_str(&ev, cs->model, strlen(cs->model));
+    sb_append(&ev, ",\"choices\":[{\"text\":");
+    sb_append_json_str(&ev, piece, piece_len);
+    sb_append(&ev, ",\"index\":0,\"finish_reason\":null}]}\n\n");
+    if (send_all(cs->fd, ev.data, ev.len) != 0) cs->write_err = 1;
+    sb_free(&ev);
+    return cs->write_err ? 1 : 0;
+}
+
+static void gl_handle_completion(gl_srv_ctx_t *srv, int fd, const char *body)
+{
+    const char *p = js_skip_ws(body);
+    if (!p || *p != '{') {
+        const char *err = "{\"error\":{\"message\":\"Invalid JSON request body\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        return;
+    }
+    p++;
+    sbuf_t prompt_sb;
+    sb_init(&prompt_sb, 512);
+    char model[64] = "muse-glimmer-1.5";
+    glimmer_gen_params_t gp = {0};
+    gp.temperature = 0.0f;
+    gp.top_p = 1.0f;
+    gp.top_k = 0;
+    gp.max_tokens = 256;
+    gp.seed = 0;
+    int stream = 0;
+    int has_prompt = 0;
+
+    while (*p) {
+        p = js_skip_ws(p);
+        if (*p == '}') break;
+        if (*p != '\"') { sb_free(&prompt_sb); goto bad_req; }
+        sbuf_t key;
+        sb_init(&key, 32);
+        p = js_parse_str(p, &key);
+        if (!p) { sb_free(&key); sb_free(&prompt_sb); goto bad_req; }
+        p = js_skip_ws(p);
+        if (*p != ':') { sb_free(&key); sb_free(&prompt_sb); goto bad_req; }
+        p = js_skip_ws(p + 1);
+        if (strcmp(key.data, "prompt") == 0 && *p == '\"') {
+            p = js_parse_str(p, &prompt_sb);
+            has_prompt = 1;
+        } else if (strcmp(key.data, "model") == 0 && *p == '\"') {
+            sbuf_t ms; sb_init(&ms, 64);
+            p = js_parse_str(p, &ms);
+            if (ms.len > 0) snprintf(model, sizeof(model), "%s", ms.data);
+            sb_free(&ms);
+        } else if (strcmp(key.data, "max_tokens") == 0) {
+            int mt = atoi(p);
+            if (mt > 0) gp.max_tokens = mt;
+            p = js_skip_val(p);
+        } else if (strcmp(key.data, "temperature") == 0) {
+            gp.temperature = (float)strtod(p, NULL);
+            p = js_skip_val(p);
+        } else if (strcmp(key.data, "top_p") == 0) {
+            gp.top_p = (float)strtod(p, NULL);
+            p = js_skip_val(p);
+        } else if (strcmp(key.data, "top_k") == 0) {
+            gp.top_k = atoi(p);
+            p = js_skip_val(p);
+        } else if (strcmp(key.data, "seed") == 0) {
+            gp.seed = (uint64_t)strtoull(p, NULL, 10);
+            p = js_skip_val(p);
+        } else if (strcmp(key.data, "stream") == 0) {
+            stream = (strncmp(p, "true", 4) == 0);
+            p = js_skip_val(p);
+        } else {
+            p = js_skip_val(p);
+        }
+        sb_free(&key);
+        if (!p) { sb_free(&prompt_sb); goto bad_req; }
+        p = js_skip_ws(p);
+        if (*p == ',') p++;
+    }
+
+    if (!has_prompt || prompt_sb.len == 0) {
+        sb_free(&prompt_sb);
+        goto bad_req;
+    }
+
+    uint32_t max_ctx = glimmer_engine_max_ctx(srv->eng);
+    int32_t *prompt_ids = malloc((size_t)max_ctx * sizeof(int32_t));
+    if (!prompt_ids) {
+        sb_free(&prompt_sb);
+        const char *err = "{\"error\":{\"message\":\"Out of memory\"}}";
+        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+        return;
+    }
+    size_t n_prompt = glimmer_engine_tokenize(srv->eng, prompt_sb.data, prompt_sb.len, prompt_ids, max_ctx, 1);
+    sb_free(&prompt_sb);
+    if (n_prompt == 0 || n_prompt + 4 >= max_ctx) {
+        free(prompt_ids);
+        const char *err = "{\"error\":{\"message\":\"Prompt exceeds context window or is empty\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+        return;
+    }
+
+    gl_comp_state_t cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.fd = fd;
+    cs.stream = stream;
+    cs.created = (long)time(NULL);
+    snprintf(cs.req_id, sizeof(cs.req_id), "cmpl-%lx",
+             (unsigned long)cs.created ^ (unsigned long)(uintptr_t)&cs);
+    snprintf(cs.model, sizeof(cs.model), "%s", model);
+    sb_init(&cs.acc, 1024);
+
+    if (stream) {
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        if (send_all(fd, sse_hdr, strlen(sse_hdr)) != 0) cs.write_err = 1;
+    }
+
+    glimmer_gen_stats_t gs = {0};
+    int rc = cs.write_err
+        ? -1
+        : glimmer_engine_generate(srv->eng, prompt_ids, n_prompt, &gp, gl_comp_token_cb, &cs, &gs);
+    free(prompt_ids);
+
+    if (rc == 0) {
+        pthread_mutex_lock(&srv->stats_mu);
+        srv->req_count++;
+        srv->total_prompt_toks += gs.prompt_tokens;
+        srv->total_cached_toks += gs.cached_tokens;
+        srv->total_gen_toks += (uint64_t)gs.gen_tokens;
+        srv->last_prefill_tps = gs.prefill_tps;
+        srv->last_decode_tps = gs.decode_tps;
+        pthread_mutex_unlock(&srv->stats_mu);
+    }
+
+    const char *fin = (gs.stop_reason == 1) ? "stop" : "length";
+    if (rc != 0 && !stream) {
+        const char *err = "{\"error\":{\"message\":\"Inference engine error\"}}";
+        send_http_resp(fd, 500, "Internal Server Error", "application/json", err, strlen(err));
+    } else if (rc != 0 && stream && !cs.write_err) {
+        const char *ev = "data: {\"error\":{\"message\":\"Inference engine error\"}}\n\ndata: [DONE]\n\n";
+        send_all(fd, ev, strlen(ev));
+    } else if (stream && !cs.write_err) {
+        sbuf_t tl; sb_init(&tl, 512);
+        char pfx[160];
+        snprintf(pfx, sizeof(pfx),
+            "data: {\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":",
+            cs.req_id, cs.created);
+        sb_append(&tl, pfx);
+        sb_append_json_str(&tl, cs.model, strlen(cs.model));
+        char sfx[384];
+        snprintf(sfx, sizeof(sfx),
+            ",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":\"%s\"}],"
+            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
+            "\"mlx_asm_stats\":{\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}\n\n"
+            "data: [DONE]\n\n",
+            fin, gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+            gs.prefill_tps, gs.decode_tps, gs.accept_rate);
+        sb_append(&tl, sfx);
+        send_all(fd, tl.data, tl.len);
+        sb_free(&tl);
+    } else if (!stream) {
+        sbuf_t resp; sb_init(&resp, cs.acc.len + 512);
+        char pfx[160];
+        snprintf(pfx, sizeof(pfx),
+            "{\"id\":\"%s\",\"object\":\"text_completion\",\"created\":%ld,\"model\":",
+            cs.req_id, cs.created);
+        sb_append(&resp, pfx);
+        sb_append_json_str(&resp, cs.model, strlen(cs.model));
+        sb_append(&resp, ",\"choices\":[{\"text\":");
+        sb_append_json_str(&resp, cs.acc.data, cs.acc.len);
+        char sfx[384];
+        snprintf(sfx, sizeof(sfx),
+            ",\"index\":0,\"finish_reason\":\"%s\"}],"
+            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%d,\"total_tokens\":%zu},"
+            "\"mlx_asm_stats\":{\"prefill_tps\":%.2f,\"decode_tps\":%.2f,\"accept_rate\":%.1f}}",
+            fin, gs.prompt_tokens, gs.gen_tokens, gs.prompt_tokens + (size_t)gs.gen_tokens,
+            gs.prefill_tps, gs.decode_tps, gs.accept_rate);
+        sb_append(&resp, sfx);
+        send_http_resp(fd, 200, "OK", "application/json", resp.data, resp.len);
+        sb_free(&resp);
+    }
+    sb_free(&cs.acc);
+    return;
+
+bad_req:
+    {
+        const char *err = "{\"error\":{\"message\":\"Invalid JSON request body\"}}";
+        send_http_resp(fd, 400, "Bad Request", "application/json", err, strlen(err));
+    }
+}
+
+typedef struct {
     gl_srv_ctx_t *srv;
     int           fd;
 } gl_conn_arg_t;
@@ -5067,6 +5293,9 @@ static void *gl_conn_thread(void *arg)
     } else if (strcmp(method, "POST") == 0 &&
                (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
         gl_handle_generation(srv, fd, buf + hdr_len, 0);
+    } else if (strcmp(method, "POST") == 0 &&
+               (strcmp(path, "/v1/completions") == 0 || strcmp(path, "/completions") == 0)) {
+        gl_handle_completion(srv, fd, buf + hdr_len);
     } else if (strcmp(method, "POST") == 0 && strcmp(path, "/v1/messages") == 0) {
         gl_handle_generation(srv, fd, buf + hdr_len, 1);
     } else {

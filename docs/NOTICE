@@ -1,0 +1,45 @@
+Third-Party Notices
+
+This repository includes Metal compute kernels and tiled 4-bit weight layout
+routines adapted from justrach/nanoattention v0.3.92
+(commit 34a0a5cc5f6607840632674537c7adaa08119cec):
+
+- Tiled fractional_q4 (group size 256) and affine gs=64 weight repacking
+  (mg_repack_q4_tiles, mg_quant_bf16_q4_gs64_tiles)
+- 1-row split-K Metal 3.2 4-bit GEMV kernels
+  (mg_q4_gemv_m1, mg_q4_multi_m1, mg_q4_gate_up_swiglu_m1)
+- 8-row and 16-row register-direct simdgroup_matrix<bfloat, 8, 8> 4-bit GEMM
+  kernels (candC_bf_u2_n64, candC_bf_multi_u2_n64, candC_bf_gu_fused_n32,
+  candC_bf_m16_u2_n64, candC_bf_m16_multi_u2_n64, candC_bf_m16_gu_fused_n32,
+  and gs=64 variants)
+- BF16 embedding, RMSNorm, fused post-norm/residual/pre-norm, RoPE/KV ring,
+  GQA 16:1 attention (cand_attn_m1_16q_4sg_sal, cand_attn_m8_16q_4sg_sal,
+  cand_attn_m8_16q_4sg_2p, mg_attn_gqa16_direct, mg_attn_gqa16_prefill,
+  mg_attn_gqa16_split, mg_attn_gqa16_split_m8, mg_attn_gqa16_merge_gate),
+  two-stage argmax/top-16, DFlash2 draft kernels, tree selection, and KV/trace
+  compaction kernels
+- Metal 4 matmul2d staged prefill and cooperative tensor kernels
+
+justrach/nanoattention is licensed under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 justrach
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
