@@ -1609,6 +1609,112 @@ kernel void mcpo_lm_argmax_q8_0_nt1(
     }
 }
 
+kernel void mcpo_mm_q4a_lm_argmax_s1(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *W [[buffer(1)]],
+    device const float *X [[buffer(2)]],
+    device float *p_vals [[buffer(3)]],
+    device int *p_idxs [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint n_tgs [[threadgroups_per_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint N = cfg[0];
+    uint K = cfg[1];
+    uint M = cfg[2];
+    uint nb = K >> 5;
+    uint n_tiles = (N + 63u) >> 6;
+    uint t_beg = uint((ulong(tg_id) * n_tiles) / n_tgs);
+    uint t_end = uint((ulong(tg_id + 1u) * n_tiles) / n_tgs);
+    uint r_beg = t_beg << 6;
+    uint r_end = min(N, t_end << 6);
+
+    ushort fr = mma_fm(lane), fc = mma_fn(lane);
+    uint c = fc >> 1;
+    device const uint4 *wq_all = (device const uint4 *)W;
+    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+
+    float bv0 = -INFINITY, bv1 = -INFINITY;
+    int bi0 = 0, bi1 = 0;
+
+    threadgroup half As[2 * 1024];
+    uint buf = 0u;
+
+    for (uint r_tile = r_beg; r_tile < r_end; r_tile += 64u) {
+        uint r_base = r_tile + sg * 16u;
+        uint r0 = min(r_base + fr, N - 1u);
+        uint r1 = min(r_base + 8u + fr, N - 1u);
+        device const uint4 *wq0 = wq_all + ulong(r0) * nb;
+        device const half2 *wd0 = wd_all + ulong(r0) * (nb >> 1);
+        device const uint4 *wq1 = wq_all + ulong(r1) * nb;
+        device const half2 *wd1 = wd_all + ulong(r1) * (nb >> 1);
+
+        simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint k0 = 0u; k0 < K; k0 += 128u) {
+            threadgroup half *cur_As = As + buf * 1024u;
+            mcpo_q4a_fill_as_k128(X, K, M, k0, tid, 128u, cur_As);
+            uint bi = (k0 >> 5) + c;
+            uint4 q0 = wq0[bi], q1 = wq1[bi];
+            half2 dm0 = wd0[bi >> 1], dm1 = wd1[bi >> 1];
+            half s0 = dm0.x * 16.0h, m0 = fma(-16.0h, dm0.x, dm0.y);
+            half s1 = dm1.x * 16.0h, m1 = fma(-16.0h, dm1.x, dm1.y);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma unroll
+            for (uint j = 0u; j < 16u; ++j) {
+                simdgroup_half8x8 Xm, W0, W1;
+                simdgroup_load(Xm, cur_As + j * 64u, 8u, ulong2(0), false);
+                uint widx = j >> 2, shf = (j & 3u) << 3;
+                half2 w0 = q4a_deq2_h2((q0[widx] >> shf) & 0xFFu, s0, m0);
+                half2 w1 = q4a_deq2_h2((q1[widx] >> shf) & 0xFFu, s1, m1);
+                W0.thread_elements()[0] = w0.x; W0.thread_elements()[1] = w0.y;
+                W1.thread_elements()[0] = w1.x; W1.thread_elements()[1] = w1.y;
+                simdgroup_multiply_accumulate(mc0, W0, Xm, mc0);
+                simdgroup_multiply_accumulate(mc1, W1, Xm, mc1);
+            }
+            buf ^= 1u;
+        }
+        uint row0 = r_base + fr;
+        uint row1 = r_base + 8u + fr;
+        if (row0 < r_end) {
+            float v0 = mc0.thread_elements()[0];
+            float v1 = mc0.thread_elements()[1];
+            if (v0 > bv0 || (v0 == bv0 && int(row0) < bi0)) { bv0 = v0; bi0 = int(row0); }
+            if (v1 > bv1 || (v1 == bv1 && int(row0) < bi1)) { bv1 = v1; bi1 = int(row0); }
+        }
+        if (row1 < r_end) {
+            float v0 = mc1.thread_elements()[0];
+            float v1 = mc1.thread_elements()[1];
+            if (v0 > bv0 || (v0 == bv0 && int(row1) < bi0)) { bv0 = v0; bi0 = int(row1); }
+            if (v1 > bv1 || (v1 == bv1 && int(row1) < bi1)) { bv1 = v1; bi1 = int(row1); }
+        }
+    }
+
+    threadgroup float tv[8][32];
+    threadgroup int ti[8][32];
+    uint slot = sg * 8u + fr;
+    tv[fc][slot] = bv0;
+    ti[fc][slot] = bi0;
+    tv[fc + 1u][slot] = bv1;
+    ti[fc + 1u][slot] = bi1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = sg; t < M; t += 4u) {
+        float v = tv[t][lane];
+        int idx = ti[t][lane];
+        float mx = simd_max(v);
+        int cand = (v == mx) ? idx : 0x7FFFFFFF;
+        int best_i = simd_min(cand);
+        if (lane == 0u) {
+            p_vals[ulong(t) * n_tgs + tg_id] = mx;
+            p_idxs[ulong(t) * n_tgs + tg_id] = best_i;
+        }
+    }
+}
+
 kernel void mcpo_lm_argmax_q4a_s1(
     constant uint *cfg [[buffer(0)]],
     device const uchar *W [[buffer(1)]],

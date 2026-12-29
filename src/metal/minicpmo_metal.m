@@ -10,7 +10,7 @@
 
 #define MCPO_MAX_WINDOWS 64
 #define MCPO_PF_CHUNK 512u
-#define MCPO_ARGMAX_PARTS 960u
+#define MCPO_ARGMAX_PARTS 1024u
 #define MCPO_GQA_MAX_SPLITS 8u
 #define MCPO_MAX_WORK_TILES 2048u
 
@@ -213,6 +213,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_lm_arg_q4_k_nt1;
     id<MTLComputePipelineState> p_lm_arg_q8_0_nt1;
     id<MTLComputePipelineState> p_lm_arg_q4a;
+    id<MTLComputePipelineState> p_lm_arg_q4a_mm;
     id<MTLComputePipelineState> p_lm_arg_q6_k;
     id<MTLComputePipelineState> p_lm_arg_q4_k;
     id<MTLComputePipelineState> p_lm_arg_q8_0;
@@ -1388,6 +1389,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         id<MTLComputePipelineState> p_fused = nil;
+        int use_mm_arg = 0;
         if (run_argmax && !need_logits && out_rows <= 8u) {
             if (out_rows == 1u) {
                 if (e->output.is_q4a) p_fused = e->p_lm_arg_q4a_nt1;
@@ -1395,7 +1397,14 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 else if (e->output.ggml_type == GGUF_TYPE_Q4_K) p_fused = e->p_lm_arg_q4_k_nt1;
                 else if (e->output.ggml_type == GGUF_TYPE_Q8_0) p_fused = e->p_lm_arg_q8_0_nt1;
             } else {
-                if (e->output.is_q4a) p_fused = e->p_lm_arg_q4a;
+                if (e->output.is_q4a) {
+                    if ((D & 127u) == 0u && e->p_lm_arg_q4a_mm) {
+                        p_fused = e->p_lm_arg_q4a_mm;
+                        use_mm_arg = 1;
+                    } else {
+                        p_fused = e->p_lm_arg_q4a;
+                    }
+                }
                 else if (e->output.ggml_type == GGUF_TYPE_Q6_K) p_fused = e->p_lm_arg_q6_k;
                 else if (e->output.ggml_type == GGUF_TYPE_Q4_K) p_fused = e->p_lm_arg_q4_k;
                 else if (e->output.ggml_type == GGUF_TYPE_Q8_0) p_fused = e->p_lm_arg_q8_0;
@@ -1404,7 +1413,8 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
 
         if (p_fused) {
             uint32_t lm_cfg[3] = { cfg->vocab_size, D, out_rows };
-            uint32_t n_parts = cfg->vocab_size < MCPO_ARGMAX_PARTS ? cfg->vocab_size : MCPO_ARGMAX_PARTS;
+            uint32_t max_parts = use_mm_arg ? ((cfg->vocab_size + 63u) >> 6) : cfg->vocab_size;
+            uint32_t n_parts = max_parts < MCPO_ARGMAX_PARTS ? max_parts : MCPO_ARGMAX_PARTS;
             uint32_t lm_thr = (out_rows == 1u) ? 64u : 128u;
             [enc setComputePipelineState:p_fused];
             [enc setBytes:lm_cfg length:sizeof(lm_cfg) atIndex:0];
@@ -1666,6 +1676,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_lm_arg_q4_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4_k_nt1");
     e->p_lm_arg_q8_0_nt1 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q8_0_nt1");
     e->p_lm_arg_q4a = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4a_s1");
+    e->p_lm_arg_q4a_mm = make_pso(e->dev, e->lib, @"mcpo_mm_q4a_lm_argmax_s1");
     e->p_lm_arg_q6_k = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q6_k_s1");
     e->p_lm_arg_q4_k = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4_k_s1");
     e->p_lm_arg_q8_0 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q8_0_s1");
