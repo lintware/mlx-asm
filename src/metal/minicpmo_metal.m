@@ -1794,7 +1794,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
 
             size_t csz = (size_t)e->max_batch * hist * qkv_dim * sizeof(float);
             size_t ssz = (size_t)e->max_batch * e->cfg.ssm_dt_rank * e->cfg.ssm_state_size *
-                         e->cfg.ssm_state_size * sizeof(float);
+                         e->cfg.ssm_state_size * sizeof(uint16_t);
             ly->conv_state = alloc_buf(e, csz);
             ly->ssm_state = alloc_buf(e, ssz);
         } else {
@@ -1963,7 +1963,7 @@ int mcpo_metal_prefill_tokens(mcpo_metal_engine_t *e, const int32_t *tokens, siz
         int is_last = (done + chunk == n_tok);
         memcpy([e->b_tok_ids contents], tokens + done, chunk * sizeof(int32_t));
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
             [enc setComputePipelineState:e->p_embed];
@@ -2001,7 +2001,7 @@ int mcpo_metal_prefill_embeds(mcpo_metal_engine_t *e, const float *embeds, size_
         int is_last = (done + chunk == n_tok);
         memcpy([e->b_x contents], embeds + done * D, (size_t)chunk * D * sizeof(float));
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_llm_forward(e, enc, chunk, 1u, e->pos, is_last, is_last && out_next_tok != NULL,
                                out_next_tok == NULL);
@@ -2024,7 +2024,7 @@ int mcpo_metal_decode_step(mcpo_metal_engine_t *e, int32_t token_id, int32_t *ou
     uint32_t rb = (uint32_t)mcpo_ggml_row_bytes(e->tok_embd.ggml_type, D);
     ((int32_t *)[e->b_tok_ids contents])[0] = token_id;
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
         [enc setComputePipelineState:e->p_embed];
@@ -2150,7 +2150,7 @@ int mcpo_metal_generate_batch(mcpo_metal_engine_t *e, uint32_t batch_size,
 
     uint32_t qkv_dim = (2u * e->cfg.ssm_group_count + e->cfg.ssm_dt_rank) * e->cfg.ssm_state_size;
     size_t conv_seq_bytes = (size_t)(e->cfg.ssm_conv_kernel - 1u) * qkv_dim * sizeof(float);
-    size_t ssm_seq_bytes = (size_t)e->cfg.ssm_dt_rank * e->cfg.ssm_state_size * e->cfg.ssm_state_size * sizeof(float);
+    size_t ssm_seq_bytes = (size_t)e->cfg.ssm_dt_rank * e->cfg.ssm_state_size * e->cfg.ssm_state_size * sizeof(uint16_t);
     size_t kv_seq_bytes = (size_t)e->max_ctx * e->cfg.n_kv_heads * e->cfg.head_dim * sizeof(uint16_t);
     size_t kv_used_bytes = (size_t)e->pos * e->cfg.n_kv_heads * e->cfg.head_dim * sizeof(uint16_t);
 
@@ -2183,7 +2183,7 @@ int mcpo_metal_generate_batch(mcpo_metal_engine_t *e, uint32_t batch_size,
     for (int step = 1; step < max_tokens && e->pos < e->max_ctx; step++) {
         memcpy([e->b_tok_ids contents], cur_toks, batch_size * sizeof(int32_t));
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [e->queue commandBuffer];
+            id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
             [enc setComputePipelineState:e->p_embed];

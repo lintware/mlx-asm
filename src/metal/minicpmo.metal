@@ -1955,7 +1955,7 @@ kernel void mcpo_gdn_rec_dec128_fused(
     constant uint *cfg [[buffer(0)]],
     device const float *conv_out [[buffer(1)]],
     device const float *bg [[buffer(2)]],
-    device float *ssm_state [[buffer(3)]],
+    device half *ssm_state [[buffer(3)]],
     device const float *w_snorm [[buffer(4)]],
     device const float *z [[buffer(5)]],
     device float *gdn_raw [[buffer(6)]],
@@ -1983,8 +1983,8 @@ kernel void mcpo_gdn_rec_dec128_fused(
     threadgroup float sy[8];
 
     ulong st_base = (ulong(seq_idx) * hv + head) * 16384ul + ulong(row) * 128ul;
-    device float4 *s4 = (device float4 *)(ssm_state + st_base);
-    float4 ls = s4[lane];
+    device half4 *s4 = (device half4 *)(ssm_state + st_base);
+    float4 ls = float4(s4[lane]);
     float beta = bgt[head];
     float g_exp = exp(bgt[hv + head]);
     float v_r = co[(2u * hk + head) * 128u + row];
@@ -1995,7 +1995,7 @@ kernel void mcpo_gdn_rec_dec128_fused(
     float s_k = simd_sum(dot(ls, kv));
     ls = fma(kv, (v_r - s_k) * beta, ls);
     float y = simd_sum(dot(ls, qv)) * scale;
-    s4[lane] = ls;
+    s4[lane] = half4(ls);
     if (lane == 0u) {
         ulong out_idx = ulong(seq_idx) * v_dim + head * 128u + row;
         float zv = z[out_idx];
@@ -2013,7 +2013,7 @@ kernel void mcpo_gdn_rec_dec128(
     constant uint *cfg [[buffer(0)]],
     device const float *conv_out [[buffer(1)]],
     device const float *bg [[buffer(2)]],
-    device float *ssm_state [[buffer(3)]],
+    device half *ssm_state [[buffer(3)]],
     device float *gdn_raw [[buffer(4)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -2032,11 +2032,11 @@ kernel void mcpo_gdn_rec_dec128(
     float scale = rsqrt(128.0f);
 
     ulong st_base = (ulong(seq_idx) * hv + head) * 16384ul + ulong(row) * 128ul;
-    device float4 *s4 = (device float4 *)(ssm_state + st_base);
+    device half4 *s4 = (device half4 *)(ssm_state + st_base);
     device const float *co = conv_out + ulong(seq_idx) * qkv_dim;
     device const float *bgt = bg + ulong(seq_idx) * (2u * hv);
 
-    float4 ls = s4[lane];
+    float4 ls = float4(s4[lane]);
     float beta = bgt[head];
     float g_exp = exp(bgt[hv + head]);
     float v_r = co[(2u * hk + head) * 128u + row];
@@ -2048,14 +2048,14 @@ kernel void mcpo_gdn_rec_dec128(
     ls = fma(kv, (v_r - s_k) * beta, ls);
     float y = simd_sum(dot(ls, qv));
     if (lane == 0u) gdn_raw[ulong(seq_idx) * v_dim + head * 128u + row] = y * scale;
-    s4[lane] = ls;
+    s4[lane] = half4(ls);
 }
 
 kernel void mcpo_gdn_rec_pf128(
     constant uint *cfg [[buffer(0)]],
     device const float *conv_out [[buffer(1)]],
     device const float *bg [[buffer(2)]],
-    device float *ssm_state [[buffer(3)]],
+    device half *ssm_state [[buffer(3)]],
     device float *gdn_raw [[buffer(4)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]],
@@ -2077,8 +2077,8 @@ kernel void mcpo_gdn_rec_pf128(
     float scale = rsqrt(128.0f);
 
     ulong st_base = (ulong(seq_idx) * hv + head) * 16384ul + ulong(row) * 128ul;
-    device float4 *s4 = (device float4 *)(ssm_state + st_base);
-    float4 ls = s4[lane];
+    device half4 *s4 = (device half4 *)(ssm_state + st_base);
+    float4 ls = float4(s4[lane]);
 
     threadgroup float4 sq[16][32];
     threadgroup float4 sk[16][32];
@@ -2122,14 +2122,14 @@ kernel void mcpo_gdn_rec_pf128(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    s4[lane] = ls;
+    s4[lane] = half4(ls);
 }
 
 kernel void mcpo_gdn_recurrence(
     constant uint *cfg [[buffer(0)]],
     device const float *conv_out [[buffer(1)]],
     device const float *bg [[buffer(2)]],
-    device float *ssm_state [[buffer(3)]],
+    device half *ssm_state [[buffer(3)]],
     device float *gdn_raw [[buffer(4)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
@@ -2153,7 +2153,7 @@ kernel void mcpo_gdn_recurrence(
     uint epl = sd >> 5;
 
     float ls[4];
-    for (uint e = 0u; e < epl; ++e) ls[e] = ssm_state[st_base + lane * epl + e];
+    for (uint e = 0u; e < epl; ++e) ls[e] = float(ssm_state[st_base + lane * epl + e]);
 
     for (uint t = 0u; t < n_tok; ++t) {
         ulong tok_idx = ulong(seq_idx) * n_tok + t;
@@ -2184,7 +2184,7 @@ kernel void mcpo_gdn_recurrence(
         if (lane == 0u) gdn_raw[tok_idx * v_dim + head * sd + row] = y * scale;
     }
 
-    for (uint e = 0u; e < epl; ++e) ssm_state[st_base + lane * epl + e] = ls[e];
+    for (uint e = 0u; e < epl; ++e) ssm_state[st_base + lane * epl + e] = half(ls[e]);
 }
 
 kernel void mcpo_gdn_norm_gated(
