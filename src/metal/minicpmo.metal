@@ -188,6 +188,43 @@ static inline float q6_k_lane8_dot_s(device const block_q6_K &blk, uint half_idx
     return float(blk.d) * fma(float(sc[0]), d0, fma(float(sc[2]), d1, fma(float(sc[4]), d2, float(sc[6]) * d3)));
 }
 
+static inline float q6_k_lane16_dot_s(device const block_q6_K &blk, uint half_idx, uint l,
+                                      float4 x0, float4 x1, float4 x2, float4 x3,
+                                      float m0, float m1, float m2, float m3) {
+    device const ushort *p_ql0 = (device const ushort *)(blk.ql + half_idx * 64u + l);
+    device const ushort *p_ql1 = p_ql0 + 16u;
+    device const ushort *p_qh  = (device const ushort *)(blk.qh + half_idx * 32u + l);
+    device const char *sc = blk.scales + half_idx * 8u + (l >> 4);
+    ushort a0 = p_ql0[0], a1 = p_ql0[1];
+    ushort b0 = p_ql1[0], b1 = p_ql1[1];
+    ushort h0 = p_qh[0],  h1 = p_qh[1];
+    float4 q0 = float4(
+        float((a0 & 0x0Fu) | ((h0 & 0x03u) << 4)),
+        float(((a0 >> 8) & 0x0Fu) | (((h0 >> 8) & 0x03u) << 4)),
+        float((a1 & 0x0Fu) | ((h1 & 0x03u) << 4)),
+        float(((a1 >> 8) & 0x0Fu) | (((h1 >> 8) & 0x03u) << 4)));
+    float4 q1 = float4(
+        float((b0 & 0x0Fu) | (((h0 >> 2) & 0x03u) << 4)),
+        float(((b0 >> 8) & 0x0Fu) | (((h0 >> 10) & 0x03u) << 4)),
+        float((b1 & 0x0Fu) | (((h1 >> 2) & 0x03u) << 4)),
+        float(((b1 >> 8) & 0x0Fu) | (((h1 >> 10) & 0x03u) << 4)));
+    float4 q2 = float4(
+        float(((a0 >> 4) & 0x0Fu) | (((h0 >> 4) & 0x03u) << 4)),
+        float(((a0 >> 12) & 0x0Fu) | (((h0 >> 12) & 0x03u) << 4)),
+        float(((a1 >> 4) & 0x0Fu) | (((h1 >> 4) & 0x03u) << 4)),
+        float(((a1 >> 12) & 0x0Fu) | (((h1 >> 12) & 0x03u) << 4)));
+    float4 q3 = float4(
+        float(((b0 >> 4) & 0x0Fu) | (((h0 >> 6) & 0x03u) << 4)),
+        float(((b0 >> 12) & 0x0Fu) | (((h0 >> 14) & 0x03u) << 4)),
+        float(((b1 >> 4) & 0x0Fu) | (((h1 >> 6) & 0x03u) << 4)),
+        float(((b1 >> 12) & 0x0Fu) | (((h1 >> 14) & 0x03u) << 4)));
+    float d0 = dot(q0, x0) + m0;
+    float d1 = dot(q1, x1) + m1;
+    float d2 = dot(q2, x2) + m2;
+    float d3 = dot(q3, x3) + m3;
+    return float(blk.d) * fma(float(sc[0]), d0, fma(float(sc[2]), d1, fma(float(sc[4]), d2, float(sc[6]) * d3)));
+}
+
 static inline float q6_k_lane8_dot(device const block_q6_K &blk, uint half_idx, uint l,
                                    float2 x0, float2 x1, float2 x2, float2 x3) {
     return q6_k_lane8_dot_s(blk, half_idx, l, x0, x1, x2, x3,
@@ -1074,8 +1111,9 @@ kernel void mcpo_lm_argmax_q6_k_nt1(
     uint N = cfg[0];
     uint K = cfg[1];
     uint nb = K >> 8;
-    uint half_idx = lane >> 4;
-    uint l = (lane & 15u) * 2u;
+    uint ib = lane >> 4;
+    uint half_idx = (lane >> 3) & 1u;
+    uint l = (lane & 7u) * 4u;
     uint chunk = (N + n_tgs - 1u) / n_tgs;
     uint r_beg = tg_id * chunk;
     uint r_end = min(N, r_beg + chunk);
@@ -1090,20 +1128,20 @@ kernel void mcpo_lm_argmax_q6_k_nt1(
         device const block_q6_K *w2 = ok2 ? (w0 + 2u * nb) : w0;
         device const block_q6_K *w3 = ok3 ? (w0 + 3u * nb) : w0;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint b = 0u; b < nb; ++b) {
+        for (uint b = ib; b < nb; b += 2u) {
             device const float *xt = X + b * 256u + half_idx * 128u + l;
-            float2 x0 = *(device const float2 *)(xt);
-            float2 x1 = *(device const float2 *)(xt + 32u);
-            float2 x2 = *(device const float2 *)(xt + 64u);
-            float2 x3 = *(device const float2 *)(xt + 96u);
-            float m0 = -32.0f * (x0.x + x0.y);
-            float m1 = -32.0f * (x1.x + x1.y);
-            float m2 = -32.0f * (x2.x + x2.y);
-            float m3 = -32.0f * (x3.x + x3.y);
-            a0 += q6_k_lane8_dot_s(w0[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
-            a1 += q6_k_lane8_dot_s(w1[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
-            a2 += q6_k_lane8_dot_s(w2[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
-            a3 += q6_k_lane8_dot_s(w3[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            float4 x0 = *(device const float4 *)(xt);
+            float4 x1 = *(device const float4 *)(xt + 32u);
+            float4 x2 = *(device const float4 *)(xt + 64u);
+            float4 x3 = *(device const float4 *)(xt + 96u);
+            float m0 = -32.0f * ((x0.x + x0.y) + (x0.z + x0.w));
+            float m1 = -32.0f * ((x1.x + x1.y) + (x1.z + x1.w));
+            float m2 = -32.0f * ((x2.x + x2.y) + (x2.z + x2.w));
+            float m3 = -32.0f * ((x3.x + x3.y) + (x3.z + x3.w));
+            a0 += q6_k_lane16_dot_s(w0[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            a1 += q6_k_lane16_dot_s(w1[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            a2 += q6_k_lane16_dot_s(w2[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            a3 += q6_k_lane16_dot_s(w3[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
         if (lane == 0u) {
@@ -3071,8 +3109,9 @@ kernel void mcpo_moe_dn_add_q6_k(
     if (r0 >= dim) return;
     bool ok1 = (r0 + 1u) < dim;
 
-    uint half_idx = lane >> 4;
-    uint l = (lane & 15u) * 2u;
+    uint ib = lane >> 4;
+    uint half_idx = (lane >> 3) & 1u;
+    uint l = (lane & 7u) * 4u;
     device const int *ids = top_ids + ulong(tok) * topk;
     device const float *ws = top_w + ulong(tok) * n_slots;
     float tot0 = 0.0f, tot1 = 0.0f;
@@ -3085,18 +3124,18 @@ kernel void mcpo_moe_dn_add_q6_k(
         device const block_q6_K *w0 = wb + ulong(r0) * nb;
         device const block_q6_K *w1 = ok1 ? (w0 + nb) : w0;
         float a0 = 0.0f, a1 = 0.0f;
-        for (uint b = 0u; b < nb; ++b) {
+        for (uint b = ib; b < nb; b += 2u) {
             device const float *xp = xt + b * 256u + half_idx * 128u + l;
-            float2 x0 = *(device const float2 *)(xp);
-            float2 x1 = *(device const float2 *)(xp + 32u);
-            float2 x2 = *(device const float2 *)(xp + 64u);
-            float2 x3 = *(device const float2 *)(xp + 96u);
-            float m0 = -32.0f * (x0.x + x0.y);
-            float m1 = -32.0f * (x1.x + x1.y);
-            float m2 = -32.0f * (x2.x + x2.y);
-            float m3 = -32.0f * (x3.x + x3.y);
-            a0 += q6_k_lane8_dot_s(w0[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
-            if (ok1) a1 += q6_k_lane8_dot_s(w1[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            float4 x0 = *(device const float4 *)(xp);
+            float4 x1 = *(device const float4 *)(xp + 32u);
+            float4 x2 = *(device const float4 *)(xp + 64u);
+            float4 x3 = *(device const float4 *)(xp + 96u);
+            float m0 = -32.0f * ((x0.x + x0.y) + (x0.z + x0.w));
+            float m1 = -32.0f * ((x1.x + x1.y) + (x1.z + x1.w));
+            float m2 = -32.0f * ((x2.x + x2.y) + (x2.z + x2.w));
+            float m3 = -32.0f * ((x3.x + x3.y) + (x3.z + x3.w));
+            a0 += q6_k_lane16_dot_s(w0[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            if (ok1) a1 += q6_k_lane16_dot_s(w1[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
         }
         tot0 = fma(a0, wgt, tot0);
         tot1 = fma(a1, wgt, tot1);
