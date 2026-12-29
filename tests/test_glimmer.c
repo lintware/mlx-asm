@@ -1796,6 +1796,116 @@ static void test_mg_metal4_parity(void)
         free(Q); free(Gate); free(Kc); free(Vc); free(O3); free(O4); free(Xs3); free(Xs4);
     }
 
+    if (caps & 16u) {
+        uint32_t N = 160u, K = 2048u, G = K >> 8u;
+        uint8_t *wp = malloc((size_t)(N >> 5u) * G * 4096u);
+        uint16_t *wso = malloc((size_t)(N >> 5u) * G * 32u * 4u);
+        fill_mg_tiled_q4(0, N, K, wp, wso);
+        uint32_t ms[] = { 5u, 8u, 12u, 16u };
+        double max_s = 0.0, max_m = 0.0, max_gu = 0.0, max_gux = 0.0;
+        for (int mi = 0; mi < 4; mi++) {
+            uint32_t M = ms[mi];
+            uint16_t *x = malloc((size_t)M * K * 2u);
+            for (size_t i = 0u; i < (size_t)M * K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+            float *xs0 = malloc((size_t)M * G * sizeof(float));
+            float *xs1 = malloc((size_t)M * (K >> 6u) * sizeof(float));
+            float *xs2 = malloc((size_t)M * (K >> 5u) * sizeof(float));
+            build_mg_xsum(M, K, 0u, x, xs0);
+            build_mg_xsum(M, K, 1u, x, xs1);
+            build_mg_xsum(M, K, 2u, x, xs2);
+            float *yref = calloc((size_t)M * N, sizeof(float));
+            float *ygot = calloc((size_t)M * N, sizeof(float));
+            for (uint32_t sc = 0u; sc <= 1u; sc++) {
+                ref_mg_tiled_q4(0, M, N, K, sc, 1.0f, 30.0f, wp, wso, x, yref);
+                for (uint32_t xm = 0u; xm <= 2u; xm++) {
+                    const float *xs = (xm == 2u) ? xs2 : ((xm == 1u) ? xs1 : xs0);
+                    CHECK(glimmer_test_mg_q4_single(tc, 8, 0, M, N, K, xm, 1u, sc, 1.0f, 30.0f, wp, wso, x, xs, ygot) == 0);
+                    double d0 = max_abs_diff_f32(yref, ygot, (size_t)M * N);
+                    if (d0 > max_s) max_s = d0;
+                    CHECK(glimmer_test_mg_q4_single(tc, 9, 0, M, N, K, xm, 1u, sc, 1.0f, 30.0f, wp, wso, x, xs, ygot) == 0);
+                    double d1 = max_abs_diff_f32(yref, ygot, (size_t)M * N);
+                    if (d1 > max_s) max_s = d1;
+                }
+            }
+            free(x); free(xs0); free(xs1); free(xs2); free(yref); free(ygot);
+        }
+        free(wp); free(wso);
+
+        uint32_t Ns[4] = { 128u, 64u, 64u, 128u };
+        uint8_t *wps[4];
+        uint16_t *wsos[4];
+        for (int p = 0; p < 4; p++) {
+            wps[p] = malloc((size_t)(Ns[p] >> 5u) * G * 4096u);
+            wsos[p] = malloc((size_t)(Ns[p] >> 5u) * G * 32u * 4u);
+            fill_mg_tiled_q4(0, Ns[p], K, wps[p], wsos[p]);
+        }
+        for (int mi = 0; mi < 4; mi++) {
+            uint32_t M = ms[mi];
+            uint16_t *x = malloc((size_t)M * K * 2u);
+            for (size_t i = 0u; i < (size_t)M * K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+            float *xs = malloc((size_t)M * G * sizeof(float));
+            build_mg_xsum(M, K, 0u, x, xs);
+            float *yref[4], *ygot[4];
+            for (int p = 0; p < 4; p++) {
+                yref[p] = calloc((size_t)M * Ns[p], sizeof(float));
+                ygot[p] = calloc((size_t)M * Ns[p], sizeof(float));
+                ref_mg_tiled_q4(0, M, Ns[p], K, 0u, 1.0f, 30.0f, wps[p], wsos[p], x, yref[p]);
+            }
+            for (uint32_t ks = 4u; ks <= 8u; ks += 4u) {
+                if (M <= 8u && ks == 8u) continue;
+                CHECK(glimmer_test_mg_q4_multi(tc, 6, M, K, 4u, Ns, ks, (const uint8_t *const *)wps, (const uint16_t *const *)wsos, x, xs, ygot) == 0);
+                for (int p = 0; p < 4; p++) {
+                    double d = max_abs_diff_f32(yref[p], ygot[p], (size_t)M * Ns[p]);
+                    if (d > max_m) max_m = d;
+                }
+            }
+            free(x); free(xs);
+            for (int p = 0; p < 4; p++) { free(yref[p]); free(ygot[p]); }
+        }
+        for (int p = 0; p < 4; p++) { free(wps[p]); free(wsos[p]); }
+
+        uint32_t gN = 128u;
+        uint8_t *wpg = malloc((size_t)(gN >> 5u) * G * 4096u);
+        uint16_t *wsog = malloc((size_t)(gN >> 5u) * G * 32u * 4u);
+        uint8_t *wpu = malloc((size_t)(gN >> 5u) * G * 4096u);
+        uint16_t *wsou = malloc((size_t)(gN >> 5u) * G * 32u * 4u);
+        fill_mg_tiled_q4(0, gN, K, wpg, wsog);
+        fill_mg_tiled_q4(0, gN, K, wpu, wsou);
+        for (int mi = 0; mi < 4; mi++) {
+            uint32_t M = ms[mi];
+            uint16_t *x = malloc((size_t)M * K * 2u);
+            for (size_t i = 0u; i < (size_t)M * K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+            float *xs = malloc((size_t)M * G * sizeof(float));
+            build_mg_xsum(M, K, 0u, x, xs);
+            float *yg = calloc((size_t)M * gN, sizeof(float));
+            float *yu = calloc((size_t)M * gN, sizeof(float));
+            ref_mg_tiled_q4(0, M, gN, K, 0u, 1.0f, 30.0f, wpg, wsog, x, yg);
+            ref_mg_tiled_q4(0, M, gN, K, 0u, 1.0f, 30.0f, wpu, wsou, x, yu);
+            uint16_t *ob = malloc((size_t)M * gN * 2u);
+            float *xso = calloc((size_t)M * (gN >> 5u), sizeof(float));
+            CHECK(glimmer_test_mg_q4_gu(tc, 8, M, gN, K, wpg, wsog, wpu, wsou, x, xs, ob, xso) == 0);
+            for (size_t i = 0u; i < (size_t)M * gN; i++) {
+                double g = yg[i], u = yu[i];
+                double rf = (double)bf16_to_f32(f32_to_bf16((float)((g / (1.0 + exp(-g))) * u)));
+                double d = fabs(rf - (double)bf16_to_f32(ob[i]));
+                if (d > max_gu) max_gu = d;
+            }
+            for (uint32_t m = 0u; m < M; m++) {
+                for (uint32_t nt = 0u; nt < (gN >> 5u); nt++) {
+                    double s = 0.0;
+                    for (uint32_t c = 0u; c < 32u; c++) s += (double)bf16_to_f32(ob[(size_t)m * gN + nt * 32u + c]);
+                    double d = fabs(s - (double)xso[(size_t)m * (gN >> 5u) + nt]);
+                    if (d > max_gux) max_gux = d;
+                }
+            }
+            free(x); free(xs); free(yg); free(yu); free(ob); free(xso);
+        }
+        free(wpg); free(wsog); free(wpu); free(wsou);
+        printf("  mg_m4_nosal_dec    single=%.2e multi=%.2e gu=%.2e gu_xsum=%.2e (M=5/8/12/16, N=160, xsum=0/1/2, sc=0/1)\n",
+               max_s, max_m, max_gu, max_gux);
+        CHECK(max_s < 2e-4 && max_m < 2e-4 && max_gu < 2e-2 && max_gux < 1e-4);
+    }
+
     {
         uint32_t N = 160u, K = 2048u, G = K >> 8u;
         uint8_t *wp = malloc((size_t)(N >> 5u) * G * 4096u);
