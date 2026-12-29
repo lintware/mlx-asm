@@ -1864,6 +1864,58 @@ static void test_mg_metal4_parity(void)
     }
 
     {
+        uint32_t N = 256u, K = 4096u, G = K >> 8u;
+        uint8_t *wp = malloc((size_t)(N >> 5u) * G * 4096u);
+        uint16_t *wso = malloc((size_t)(N >> 5u) * G * 32u * 4u);
+        uint8_t *wp2 = malloc((size_t)(N >> 5u) * G * 4096u);
+        uint16_t *wso2 = malloc((size_t)(N >> 5u) * G * 32u * 4u);
+        fill_mg_tiled_q4(0, N, K, wp, wso);
+        fill_mg_tiled_q4(0, N, K, wp2, wso2);
+        uint16_t *x = malloc((size_t)K * 2u);
+        for (uint32_t i = 0u; i < K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+        float *yref = calloc(N, sizeof(float));
+        float *ygot = calloc(N, sizeof(float));
+        ref_mg_tiled_q4(0, 1u, N, K, 0u, 1.0f, 30.0f, wp, wso, x, yref);
+        CHECK(glimmer_test_mg_q4_single(tc, 6, 0, 1u, N, K, 0u, 1u, 0u, 1.0f, 30.0f, wp, wso, x, NULL, ygot) == 0);
+        double max_s = max_abs_diff_f32(yref, ygot, N);
+
+        uint32_t Ns[4] = { 128u, 64u, 64u, 128u };
+        uint8_t *wps[4]; uint16_t *wsos[4]; float *mref[4]; float *mgot[4];
+        for (int p = 0; p < 4; p++) {
+            wps[p] = malloc((size_t)(Ns[p] >> 5u) * G * 4096u);
+            wsos[p] = malloc((size_t)(Ns[p] >> 5u) * G * 32u * 4u);
+            fill_mg_tiled_q4(0, Ns[p], K, wps[p], wsos[p]);
+            mref[p] = calloc(Ns[p], sizeof(float));
+            mgot[p] = calloc(Ns[p], sizeof(float));
+            ref_mg_tiled_q4(0, 1u, Ns[p], K, 0u, 1.0f, 30.0f, wps[p], wsos[p], x, mref[p]);
+        }
+        CHECK(glimmer_test_mg_q4_multi(tc, 4, 1u, K, 4u, Ns, 1u, (const uint8_t *const *)wps, (const uint16_t *const *)wsos, x, NULL, mgot) == 0);
+        double max_m = 0.0;
+        for (int p = 0; p < 4; p++) {
+            double d = max_abs_diff_f32(mref[p], mgot[p], Ns[p]);
+            if (d > max_m) max_m = d;
+            free(wps[p]); free(wsos[p]); free(mref[p]); free(mgot[p]);
+        }
+
+        float *yg = calloc(N, sizeof(float));
+        float *yu = calloc(N, sizeof(float));
+        ref_mg_tiled_q4(0, 1u, N, K, 0u, 1.0f, 30.0f, wp, wso, x, yg);
+        ref_mg_tiled_q4(0, 1u, N, K, 0u, 1.0f, 30.0f, wp2, wso2, x, yu);
+        uint16_t *ob = malloc((size_t)N * 2u);
+        CHECK(glimmer_test_mg_q4_gu(tc, 6, 1u, N, K, wp, wso, wp2, wso2, x, NULL, ob, NULL) == 0);
+        double max_gu = 0.0;
+        for (uint32_t i = 0u; i < N; i++) {
+            double g = yg[i], u = yu[i];
+            float oref = bf16_to_f32(f32_to_bf16((float)((g / (1.0 + exp(-g))) * u)));
+            double d = fabs((double)oref - (double)bf16_to_f32(ob[i]));
+            if (d > max_gu) max_gu = d;
+        }
+        printf("  m1_nosal_kernels   single=%.2e multi=%.2e gu=%.2e (N=%u K=%u)\n", max_s, max_m, max_gu, N, K);
+        CHECK(max_s < 2e-4 && max_m < 2e-4 && max_gu < 2e-2);
+        free(wp); free(wso); free(wp2); free(wso2); free(x); free(yref); free(ygot); free(yg); free(yu); free(ob);
+    }
+
+    {
         uint32_t V = 1024u, K = 1024u, G = K >> 8u;
         uint8_t *wp = malloc((size_t)(V >> 5u) * G * 4096u);
         uint16_t *wso = malloc((size_t)(V >> 5u) * G * 32u * 4u);
@@ -1978,6 +2030,21 @@ static void test_mg_metal4_parity(void)
         printf("  cand_attn_batch8u  bf_err=%.2e q4_err=%.2e xs_err=%.2e (8 slots, pos=17..191)\n",
                max_bf, max_q4, max_xs);
         CHECK(max_bf < 2e-3 && max_q4 < 2e-3 && max_xs < 2e-2);
+
+        double max_m1_bf = 0.0, max_m1_q4 = 0.0;
+        uint32_t m1_pos = 127u;
+        for (uint32_t sl = 0u; sl <= 1u; sl++) {
+            for (uint32_t iq = 0u; iq <= 1u; iq++) {
+                CHECK(glimmer_test_mg_attn_batch_m1(tc, 0, iq, 1u, &m1_pos, sl, Q, Kh, Vh, Gate, Oref, NULL) == 0);
+                CHECK(glimmer_test_mg_attn_batch_m1(tc, 2, iq, 1u, &m1_pos, sl, Q, Kh, Vh, Gate, Obat, NULL) == 0);
+                for (size_t i = 0u; i < 4096u; i++) {
+                    double d = fabs((double)bf16_to_f32(Oref[i]) - (double)bf16_to_f32(Obat[i]));
+                    if (iq == 0u) { if (d > max_m1_bf) max_m1_bf = d; } else { if (d > max_m1_q4) max_m1_q4 = d; }
+                }
+            }
+        }
+        printf("  cand_attn_m1_32tg  bf_err=%.2e q4_err=%.2e (pos=%u, sl=0/1)\n", max_m1_bf, max_m1_q4, m1_pos);
+        CHECK(max_m1_bf < 2e-3 && max_m1_q4 < 2e-3);
         free(Q); free(Gate); free(Kh); free(Vh); free(Oref); free(Obat); free(Xref); free(Xbat);
     }
 

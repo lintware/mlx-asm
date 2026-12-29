@@ -1103,6 +1103,7 @@ static int gl_cost_fit_table(const gl_cost_fit_t *f, double *ms_by_draft, int n)
     int mgDraftAdaptive;
     uint32_t mgDraftKOv;
     int mgKvQ4Global;
+    int mgRoofline;
     double profMgDraftMs;
     double profMgTargetMs;
 }
@@ -1361,9 +1362,12 @@ static int gl_cost_fit_table(const gl_cost_fit_t *f, double *ms_by_draft, int n)
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgPostResPreNorm;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgPostResPreNormV4;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4GemvM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4GemvM1NoSal;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4GemvM1Argmax;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4MultiM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4MultiM1NoSal;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4GuM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgQ4GuM1NoSal;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgBf16Gemv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgQkRopeKv;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgQkRopeKvBatch;
@@ -1373,6 +1377,7 @@ static int gl_cost_fit_table(const gl_cost_fit_t *f, double *ms_by_draft, int n)
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgAttnSplitM8;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgAttnMergeGate;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgCandAttnM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgCandAttnM1NoSal;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgCandAttnM1Batch;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgCandAttnM8_2p;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgCandAttnM8Sal;
@@ -2038,9 +2043,12 @@ static int gl_compile_shaders(GlimmerCtx *ctx, const char *shader_path)
         ctx.pMgPostResPreNorm    = gl_make_pso(ctx.dev, ctx.lib, @"mg_post_res_prenorm_f32");
         ctx.pMgPostResPreNormV4  = gl_make_pso(ctx.dev, ctx.lib, @"mg_post_res_prenorm_dec_v4");
         ctx.pMgQ4GemvM1          = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_gemv_m1");
+        ctx.pMgQ4GemvM1NoSal     = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_gemv_m1_nosal");
         ctx.pMgQ4GemvM1Argmax    = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_gemv_m1_argmax");
         ctx.pMgQ4MultiM1         = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_multi_m1");
+        ctx.pMgQ4MultiM1NoSal    = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_multi_m1_nosal");
         ctx.pMgQ4GuM1            = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_gate_up_swiglu_m1");
+        ctx.pMgQ4GuM1NoSal       = gl_make_pso(ctx.dev, ctx.lib, @"mg_q4_gu_m1_nosal");
         ctx.pMgBf16Gemv          = gl_make_pso(ctx.dev, ctx.lib, @"mg_bf16_gemv");
         ctx.pMgQkRopeKv          = gl_make_pso(ctx.dev, ctx.lib, @"mg_qk_norm_rope_kv");
         ctx.pMgQkRopeKvBatch     = gl_make_pso(ctx.dev, ctx.lib, @"mg_qk_norm_rope_kv_batch");
@@ -2050,6 +2058,7 @@ static int gl_compile_shaders(GlimmerCtx *ctx, const char *shader_path)
         ctx.pMgAttnSplitM8       = gl_make_pso(ctx.dev, ctx.lib, @"mg_attn_gqa16_split_m8");
         ctx.pMgAttnMergeGate     = gl_make_pso(ctx.dev, ctx.lib, @"mg_attn_gqa16_merge_gate");
         ctx.pMgCandAttnM1        = gl_make_pso(ctx.dev, ctx.lib, @"cand_attn_m1_16q_4sg_sal");
+        ctx.pMgCandAttnM1NoSal   = gl_make_pso(ctx.dev, ctx.lib, @"cand_attn_m1_32tg_nosal");
         ctx.pMgCandAttnM1Batch   = gl_make_pso(ctx.dev, ctx.lib, @"cand_attn_m1_batch_sal");
         ctx.pMgCandAttnM8_2p     = gl_make_pso(ctx.dev, ctx.lib, @"cand_attn_m8_16q_4sg_2p");
         ctx.pMgCandAttnM8Sal     = gl_make_pso(ctx.dev, ctx.lib, @"cand_attn_m8_16q_4sg_sal");
@@ -5688,12 +5697,14 @@ static int gl_mg_load_tiled(GlimmerCtx *ctx, const gl_parsed_cfg_t *pc)
         const char *en3 = getenv("MLXASM_CANDC_N32");
         const char *ead = getenv("MLXASM_DRAFT_ADAPTIVE");
         const char *edk = getenv("MLXASM_DRAFT_K");
+        const char *erf = getenv("MLXASM_ROOFLINE");
         ctx->mgUse8RowMma     = (ctx.pMgCandAttn8RowMma && e8r && atoi(e8r) != 0) ? 1 : 0;
         ctx->mgUseBatchAttn   = (ctx.pMgQkRopeKvBatch && ctx.pMgCandAttnM1Batch && (!eba || atoi(eba) != 0)) ? 1 : 0;
         ctx->mgUseFusedArgmax = (!efa || atoi(efa) != 0) ? 1 : 0;
         ctx->mgUseCandCN32    = (ctx.pCandCN32 && ctx.pCandCMultiN32 && (en3 ? (atoi(en3) != 0) : ctx->mgLargeGpu)) ? 1 : 0;
         ctx->mgDraftAdaptive  = (!ead || atoi(ead) != 0) ? 1 : 0;
         ctx->mgDraftKOv       = (edk && atoi(edk) >= 2) ? (uint32_t)atoi(edk) : 0u;
+        ctx->mgRoofline       = (erf && atoi(erf) != 0) ? atoi(erf) : 0;
     }
     ctx->mgMaxChunk = ctx->mgLargeGpu ? 1024u : 512u;
     uint32_t mc = ctx->mgMaxChunk;
@@ -5937,6 +5948,13 @@ static void mg_enc_q4_single(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:4];
             [enc setBytes:&p length:sizeof(p) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (ctx->mgLargeGpu && ctx.pMgQ4GemvM1NoSal && (N & 3u) == 0u) {
+            [enc setComputePipelineState:ctx.pMgQ4GemvM1NoSal];
+            [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             [enc setComputePipelineState:ctx.pMgQ4GemvM1];
             [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
@@ -6073,6 +6091,16 @@ static void mg_enc_q4_multi(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:7];
             [enc setBytes:&p length:sizeof(p) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(totN >> 5u, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (ctx->mgLargeGpu && ctx.pMgQ4MultiM1NoSal && (totN & 3u) == 0u) {
+            [enc setComputePipelineState:ctx.pMgQ4MultiM1NoSal];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             [enc setComputePipelineState:ctx.pMgQ4MultiM1];
             [enc setBuffer:xBfBuf offset:0 atIndex:0];
@@ -6212,6 +6240,13 @@ static void mg_enc_q4_gu(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
             [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
             [enc setBytes:&p length:sizeof(p) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (ctx->mgLargeGpu && ctx.pMgQ4GuM1NoSal && (N & 3u) == 0u) {
+            [enc setComputePipelineState:ctx.pMgQ4GuM1NoSal];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             p.u[4] = 1u;
             [enc setComputePipelineState:ctx.pMgQ4GuM1];
@@ -6359,6 +6394,20 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
     }
 
     if (mB == 1u && !useTreeMask && kvLen >= 64u) {
+        if (totalM == 1u && kvLen <= 192u && ctx->mgLargeGpu && ctx.pMgCandAttnM1NoSal) {
+            p.u[1] = basePos;
+            p.u[2] = isSl;
+            p.u[8] = isQ4;
+            [enc setComputePipelineState:ctx.pMgCandAttnM1NoSal];
+            [enc setBuffer:ctx.bMgQ offset:(NSUInteger)qOff atIndex:0];
+            [enc setBuffer:kvBuf offset:(NSUInteger)ctx->mgKvKOff[li] atIndex:1];
+            [enc setBuffer:kvBuf offset:(NSUInteger)ctx->mgKvVOff[li] atIndex:2];
+            [enc setBuffer:ctx.bMgGate offset:(NSUInteger)qOff atIndex:3];
+            [enc setBuffer:ctx.bMgAttnBf offset:(NSUInteger)outOff atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            return 0u;
+        }
         uint32_t nSp = (!isSl && kvLen >= 16384u) ? 128u
                      : (!isSl && kvLen >= 4096u)  ? 64u
                      : (kvLen >= 2048u)           ? 32u
@@ -6633,6 +6682,173 @@ static void mg_enc_lm_head_argmax(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> 
     [enc dispatchThreadgroups:MTLSizeMake(M, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 }
 
+enum {
+    RF_T_EMBED = 0,
+    RF_T_QKVG = 1,
+    RF_T_QKROPE = 2,
+    RF_T_ATTN_SWA = 3,
+    RF_T_ATTN_GLB = 4,
+    RF_T_OPROJ = 5,
+    RF_T_NORM1 = 6,
+    RF_T_FFN_GU = 7,
+    RF_T_FFN_DN = 8,
+    RF_T_NORM2 = 9,
+    RF_T_LMHEAD = 10,
+    RF_D_COMMIT = 11,
+    RF_D_EMBED = 12,
+    RF_D_DYNCONV = 13,
+    RF_D_QKVO = 14,
+    RF_D_ATTN = 15,
+    RF_D_FFN = 16,
+    RF_D_LMHEAD = 17,
+    RF_D_TOPK = 18,
+    RF_N_PHASES = 19
+};
+
+typedef struct {
+    int active;
+    uint32_t slotMask;
+    id<MTLCommandBuffer> __strong *cbPtr;
+    id<MTLComputeCommandEncoder> __strong *encPtr;
+    double sec[RF_N_PHASES];
+    uint32_t calls[RF_N_PHASES];
+    uint32_t doneMask;
+    double lastUnsplitGpu[4];
+    double lastUnsplitWall[4];
+    uint32_t lastUnsplitSig[4];
+    uint32_t lastUnsplitCnt[4];
+} mg_roof_state_t;
+
+static mg_roof_state_t s_mg_roof;
+
+static void mg_roof_mark(GlimmerCtx *ctx, int idx)
+{
+    if (!s_mg_roof.active || idx < 0 || idx >= RF_N_PHASES) return;
+    id<MTLComputeCommandEncoder> enc = *s_mg_roof.encPtr;
+    id<MTLCommandBuffer> cb = *s_mg_roof.cbPtr;
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusCompleted) {
+        double dt = cb.GPUEndTime - cb.GPUStartTime;
+        if (dt > 0.0) s_mg_roof.sec[idx] += dt;
+        s_mg_roof.calls[idx]++;
+    }
+    id<MTLCommandBuffer> ncb = [ctx.queue commandBuffer];
+    id<MTLComputeCommandEncoder> nenc = [ncb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    mg_enc_use_resources(ctx, nenc, s_mg_roof.slotMask);
+    *s_mg_roof.cbPtr = ncb;
+    *s_mg_roof.encPtr = nenc;
+}
+
+#define MG_ROOF(ctx, enc_var, idx) do { if (__builtin_expect(s_mg_roof.active, 0)) { mg_roof_mark((ctx), (idx)); (enc_var) = *s_mg_roof.encPtr; } } while (0)
+
+static void mg_roof_print(GlimmerCtx *ctx, const char *tag, uint32_t nAct, uint32_t totalM,
+                          uint32_t propM, uint32_t avgPos, int hasDraft,
+                          double unsplitGpuMs, double unsplitWallMs)
+{
+    double H = (double)ctx->desc.hidden_size;
+    double FF = (double)ctx->desc.intermediate_size;
+    double Qw = (double)(ctx->desc.n_heads * ctx->desc.head_dim);
+    double KVw = (double)(ctx->desc.n_kv_heads * ctx->desc.head_dim);
+    double V = (double)ctx->desc.vocab_size;
+    double nL = (double)ctx->desc.n_layers;
+    double nSwa = 0.0, nGlb = 0.0;
+    for (uint32_t li = 0u; li < ctx->desc.n_layers; li++) {
+        if (ctx.layers[li].isSliding) nSwa += 1.0; else nGlb += 1.0;
+    }
+    double b256 = 0.5 + 4.0 / 256.0;
+    double b64 = 0.5 + 4.0 / 64.0;
+    double swaKv = (avgPos + 1u > 2048u) ? 2048.0 : (double)(avgPos + 1u);
+    double glbKv = (double)(avgPos + 1u);
+    double glbB = ctx->mgKvQ4Global ? 160.0 : 512.0;
+
+    double gb[RF_N_PHASES];
+    double gf[RF_N_PHASES];
+    memset(gb, 0, sizeof(gb));
+    memset(gf, 0, sizeof(gf));
+
+    gb[RF_T_QKVG]     = nL * (2.0 * Qw + 2.0 * KVw) * H * b256 / 1e9;
+    gf[RF_T_QKVG]     = 2.0 * totalM * nL * (2.0 * Qw + 2.0 * KVw) * H / 1e9;
+    gb[RF_T_ATTN_SWA] = (double)nAct * nSwa * swaKv * 2.0 * 512.0 / 1e9;
+    gf[RF_T_ATTN_SWA] = 4.0 * totalM * nSwa * swaKv * Qw / 1e9;
+    gb[RF_T_ATTN_GLB] = (double)nAct * nGlb * glbKv * 2.0 * glbB / 1e9;
+    gf[RF_T_ATTN_GLB] = 4.0 * totalM * nGlb * glbKv * Qw / 1e9;
+    gb[RF_T_OPROJ]    = nL * H * Qw * b256 / 1e9;
+    gf[RF_T_OPROJ]    = 2.0 * totalM * nL * H * Qw / 1e9;
+    gb[RF_T_FFN_GU]   = nL * 2.0 * FF * H * b256 / 1e9;
+    gf[RF_T_FFN_GU]   = 2.0 * totalM * nL * 2.0 * FF * H / 1e9;
+    gb[RF_T_FFN_DN]   = nL * H * FF * b256 / 1e9;
+    gf[RF_T_FFN_DN]   = 2.0 * totalM * nL * H * FF / 1e9;
+    uint32_t lmRows   = (totalM > 16u) ? 1u : totalM;
+    gb[RF_T_LMHEAD]   = V * H * b256 / 1e9;
+    gf[RF_T_LMHEAD]   = 2.0 * lmRows * V * H / 1e9;
+
+    if (hasDraft) {
+        double dL = (double)ctx->ddesc.n_layers;
+        double dH = (double)ctx->ddesc.hidden_size;
+        double dFF = (double)ctx->ddesc.intermediate_size;
+        double dQw = (double)(ctx->ddesc.n_heads * ctx->ddesc.head_dim);
+        double dKVw = (double)(ctx->ddesc.n_kv_heads * ctx->ddesc.head_dim);
+        double dynW = (double)(4u * (ctx->ddesc.hidden_size / (ctx->ddesc.conv_group_size ? ctx->ddesc.conv_group_size : 16u)));
+        double dB = ctx->mgDraftIsGs64 ? b64 : b256;
+        gb[RF_D_COMMIT]  = (dH * 5.0 * dH * b256 + dL * 2.0 * dKVw * dH * dB) / 1e9;
+        gb[RF_D_DYNCONV] = dL * 2.0 * dynW * dH * b64 / 1e9;
+        gf[RF_D_DYNCONV] = 2.0 * totalM * dL * 2.0 * dynW * dH / 1e9;
+        gb[RF_D_QKVO]    = dL * ((dQw + 2.0 * dKVw) * dH + dH * dQw) * dB / 1e9;
+        gf[RF_D_QKVO]    = 2.0 * totalM * dL * ((dQw + 2.0 * dKVw) * dH + dH * dQw) / 1e9;
+        gb[RF_D_FFN]     = dL * 3.0 * dFF * dH * dB / 1e9;
+        gf[RF_D_FFN]     = 2.0 * totalM * dL * 3.0 * dFF * dH / 1e9;
+        gb[RF_D_LMHEAD]  = V * dH * b256 / 1e9;
+        gf[RF_D_LMHEAD]  = 2.0 * propM * V * dH / 1e9;
+    }
+
+    static const char *const names[RF_N_PHASES] = {
+        "T:embed+norm0", "T:QKV+Gate(52L)", "T:QKRope+KVw(52L)",
+        "T:Attn_SWA(39L)", "T:Attn_Glb(13L)", "T:O_proj(52L)",
+        "T:PostAttnNorm", "T:FFN_GU(52L)", "T:FFN_Down(52L)",
+        "T:PostFfnNorm", "T:lm_head+argm",
+        "D:compact+commit", "D:embed+norm0", "D:dyn+conv(10x)",
+        "D:QKV+O(5L)", "D:Attn(5L)", "D:FFN(5L)",
+        "D:lm_head", "D:top16+sel"
+    };
+
+    double sumMs = 0.0, sumGB = 0.0, sumGF = 0.0;
+    for (int i = 0; i < RF_N_PHASES; i++) {
+        sumMs += s_mg_roof.sec[i] * 1e3;
+        if (s_mg_roof.calls[i] > 0u) {
+            sumGB += gb[i];
+            sumGF += gf[i];
+        }
+    }
+    fprintf(stderr,
+            "\n[ROOFLINE %s nAct=%u M=%u prop=%u pos=%u m4=%d kvq4=%d]\n"
+            "  %-18s %8s %6s %7s %8s %8s %8s %5s\n",
+            tag, nAct, totalM, propM, avgPos, ctx->hasMgMetal4 ? 1 : 0, ctx->mgKvQ4Global,
+            "Phase", "ms", "share", "GB", "GB/s", "GFLOP", "TFLOP/s", "calls");
+    for (int i = 0; i < RF_N_PHASES; i++) {
+        if (s_mg_roof.calls[i] == 0u) continue;
+        double ms = s_mg_roof.sec[i] * 1e3;
+        double gbs = (ms > 0.0 && gb[i] > 0.0) ? (gb[i] / (ms * 1e-3)) : 0.0;
+        double tfs = (ms > 0.0 && gf[i] > 0.0) ? (gf[i] / (ms * 1e-3) * 1e-3) : 0.0;
+        fprintf(stderr, "  %-18s %8.3f %5.1f%% %7.3f %8.1f %8.1f %8.2f %5u\n",
+                names[i], ms, sumMs > 0.0 ? ms / sumMs * 100.0 : 0.0,
+                gb[i], gbs, gf[i], tfs, s_mg_roof.calls[i]);
+    }
+    double sumGbs = sumMs > 0.0 ? sumGB / (sumMs * 1e-3) : 0.0;
+    double sumTfs = sumMs > 0.0 ? sumGF / (sumMs * 1e-3) * 1e-3 : 0.0;
+    fprintf(stderr, "  %-18s %8.3f 100.0%% %7.3f %8.1f %8.1f %8.2f\n",
+            "SUM_PHASES", sumMs, sumGB, sumGbs, sumGF, sumTfs);
+    if (unsplitGpuMs > 0.0) {
+        double uGbs = sumGB / (unsplitGpuMs * 1e-3);
+        double uTfs = sumGF / (unsplitGpuMs * 1e-3) * 1e-3;
+        fprintf(stderr,
+                "  UNSPLIT_GPU=%.3fms (%.1f GB/s, %.2f TF/s) | BUBBLE(unsplit-sum)=%+.3fms | WALL=%.3fms (host=%+.3fms)\n",
+                unsplitGpuMs, uGbs, uTfs, unsplitGpuMs - sumMs, unsplitWallMs, unsplitWallMs - unsplitGpuMs);
+    }
+    fflush(stderr);
+}
+
 static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
                                         uint32_t nAct, const uint32_t *slots, const uint32_t *mBs,
                                         const uint32_t *basePos, const uint32_t *rowOffs,
@@ -6654,6 +6870,7 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
     GlimmerLayer *ly0 = ctx.layers[0];
     mg_enc_rmsnorm(ctx, enc, ctx.bMgH, 0ULL, ly0.inputNorm, totalM, ctx->desc.rms_norm_eps, 1u, 0u, 0u);
     gl_enc_barrier(enc);
+    MG_ROOF(ctx, enc, RF_T_EMBED);
 
     int fuse_final_norm = ((logitsMode == 1u || logitsMode == 3u) && totalM >= 1u && totalM <= 16u);
     uint32_t mergeSp[GL_MAX_SLOTS];
@@ -6681,6 +6898,7 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
                         ctx.bMgQ, 0ULL, ctx.bMgK, 0ULL, ctx.bMgV, 0ULL, ctx.bMgGate, 0ULL,
                         0ULL, 0ULL, totalM, H, 4u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_T_QKVG);
 
         if (all_m1_batch) {
             uint32_t isSl = ly.isSliding ? 1u : 0u;
@@ -6702,6 +6920,7 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
             [enc setBytes:batch_sp length:(nAct * 2u * sizeof(uint32_t)) atIndex:12];
             [enc dispatchThreadgroups:MTLSizeMake(17u, nAct, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
             gl_enc_barrier(enc);
+            MG_ROOF(ctx, enc, RF_T_QKROPE);
 
             uint32_t maxKv = (isSl && max_bpos >= 2048u) ? 2048u : (max_bpos + 1u);
             uint32_t nSp = (!isSl && maxKv >= 4096u) ? 32u
@@ -6733,11 +6952,13 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
             [enc setBytes:batch_sp length:(nAct * 2u * sizeof(uint32_t)) atIndex:12];
             [enc dispatchThreadgroups:MTLSizeMake(2u, nAct, nSp) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
             gl_enc_barrier(enc);
+            MG_ROOF(ctx, enc, isSl ? RF_T_ATTN_SWA : RF_T_ATTN_GLB);
         } else {
             for (uint32_t k = 0u; k < nAct; k++) {
                 mg_enc_qk_rope_kv_lane(ctx, enc, slots[k], li, mBs[k], basePos[k], rowOffs[k], usePosBuf[k]);
             }
             gl_enc_barrier(enc);
+            MG_ROOF(ctx, enc, RF_T_QKROPE);
 
             int any_merge = 0;
             for (uint32_t k = 0u; k < nAct; k++) {
@@ -6754,23 +6975,28 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
                 }
                 gl_enc_barrier(enc);
             }
+            MG_ROOF(ctx, enc, ly.isSliding ? RF_T_ATTN_SWA : RF_T_ATTN_GLB);
         }
 
         mg_enc_q4_single(ctx, enc, ctx.bMgTargetDescs, db + 4u, 0,
                          ctx.bMgAttnBf, 0ULL, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                          ctx.bMgSub, 0ULL, totalM, H, Qw, 0u, 0u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_T_OPROJ);
 
         mg_enc_post_res_prenorm(ctx, enc, ly.postAttnNorm, ly.preFfnNorm, totalM, 1u, 1u, 99u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_T_NORM1);
 
         mg_enc_q4_gu(ctx, enc, ctx.bMgTargetDescs, db + 5u, 0, ctx.bMgXnBf, totalM, FF, H);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_T_FFN_GU);
 
         mg_enc_q4_single(ctx, enc, ctx.bMgTargetDescs, db + 7u, 0,
                          ctx.bMgFfnBf, 0ULL, ctx.bMgXt16B, ctx.bMgXSumFfn, (totalM >= 2u && totalM <= 16u) ? 2u : 0u,
                          ctx.bMgSub, 0ULL, totalM, H, FF, 0u, 0u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_T_FFN_DN);
 
         uint32_t tSlot = (recordTrace && ly.draftTapSlot >= 0) ? (uint32_t)ly.draftTapSlot : 99u;
         if (li + 1u < nL) {
@@ -6782,6 +7008,7 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
             mg_enc_post_res_prenorm(ctx, enc, ly.postFfnNorm, ly.postFfnNorm, totalM, 1u, 0u, tSlot);
         }
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_T_NORM2);
     }
 
     if (logitsMode == 2u) return;
@@ -6800,6 +7027,7 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
             gl_enc_barrier(enc);
             mg_enc_argmax(ctx, enc, totalM);
         }
+        MG_ROOF(ctx, enc, RF_T_LMHEAD);
     } else if (nFin == 1u) {
         uint64_t rowOff = (uint64_t)finRowIdx[0] * (uint64_t)H * 4ULL;
         mg_enc_rmsnorm(ctx, enc, ctx.bMgH, rowOff, ctx.finalNorm, 1u, ctx->desc.rms_norm_eps, 0u, 0u, 0u);
@@ -6809,6 +7037,7 @@ static void mg_enc_target_forward_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnc
                          ctx.bMgLogits, 0ULL, 1u, V, H, 1u, 1u);
         gl_enc_barrier(enc);
         mg_enc_argmax(ctx, enc, 1u);
+        MG_ROOF(ctx, enc, RF_T_LMHEAD);
     } else if (nFin >= 2u) {
         mg_params_t gp;
         memset(&gp, 0, sizeof(gp));
@@ -7055,6 +7284,7 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
             mg_enc_rmsnorm(ctx, enc, ctx.bMgH, 0ULL, dly.inputNorm, blockR,
                            ctx->ddesc.rms_norm_eps, 0u, 1u, 1u);
             gl_enc_barrier(enc);
+            MG_ROOF(ctx, enc, RF_D_EMBED);
         }
 
         mg_enc_q4_single(ctx, enc, ctx.bMgDraftDescs, 41u + dl * 2u, 1,
@@ -7081,12 +7311,14 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         [enc setBytes:&c0p length:sizeof(c0p) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(H >> 8u, blockR, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_DYNCONV);
 
         mg_enc_q4_multi(ctx, enc, ctx.bMgDraftDescs, db, ctx->mgDraftIsGs64,
                         3u, 6144u, ctx.bMgDXcBf, ctx.bMgXt16A,
                         ctx.bMgQ, 0ULL, ctx.bMgDK, 0ULL, ctx.bMgDV, 0ULL, ctx.bMgDV, 0ULL,
                         0ULL, 0ULL, blockR, H, 4u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_QKVO);
 
         mg_params_t qp;
         memset(&qp, 0, sizeof(qp));
@@ -7138,11 +7370,13 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         [enc setBytes:&ap length:sizeof(ap) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(8u, blockR, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_ATTN);
 
         mg_enc_q4_single(ctx, enc, ctx.bMgDraftDescs, db + 3u, ctx->mgDraftIsGs64,
                          ctx.bMgAttnBf, 0ULL, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                          ctx.bMgDConvTmp, 0ULL, blockR, H, 4096u, 0u, 0u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_QKVO);
 
         mg_params_t c1p;
         memset(&c1p, 0, sizeof(c1p));
@@ -7184,6 +7418,7 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         [enc setBytes:&c0p length:sizeof(c0p) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(H >> 8u, blockR, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_DYNCONV);
 
         mg_enc_q4_gu(ctx, enc, ctx.bMgDraftDescs, db + 4u, ctx->mgDraftIsGs64, ctx.bMgDXcBf, blockR, FF, H);
         gl_enc_barrier(enc);
@@ -7192,6 +7427,7 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
                          ctx.bMgFfnBf, 0ULL, ctx.bMgXt16B, ctx.bMgXSumFfn, (blockR >= 2u && blockR <= 16u) ? 2u : 0u,
                          ctx.bMgDConvTmp, 0ULL, blockR, H, FF, 0u, 0u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_FFN);
 
         mg_params_t m1p;
         memset(&m1p, 0, sizeof(m1p));
@@ -7216,11 +7452,13 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         [enc setBytes:&m1p length:sizeof(m1p) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(blockR, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_DYNCONV);
     }
 
     mg_enc_q4_single(ctx, enc, ctx.bMgTargetDescs, ctx->desc.n_layers * 8u, 0,
                      ctx.bMgXnBf, 0ULL, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                      ctx.bMgLogits, 0ULL, propP, V, H, 0u, 1u);
+    MG_ROOF(ctx, enc, RF_D_LMHEAD);
 
     if (ctx.draftSelProj && ctx.draftPredCb && ctx.draftSuccCb) {
         mg_params_t hp;
@@ -7309,6 +7547,7 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         [enc setBytes:&sp length:sizeof(sp) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(512u, 1u, 1u)];
     }
+    MG_ROOF(ctx, enc, RF_D_TOPK);
 }
 
 static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
@@ -7343,6 +7582,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             mg_enc_rmsnorm(ctx, enc, ctx.bMgH, 0ULL, dly.inputNorm, totalRows,
                            ctx->ddesc.rms_norm_eps, 0u, 1u, 1u);
             gl_enc_barrier(enc);
+            MG_ROOF(ctx, enc, RF_D_EMBED);
         }
 
         mg_enc_q4_single(ctx, enc, ctx.bMgDraftDescs, 41u + dl * 2u, 1,
@@ -7372,12 +7612,14 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             [enc dispatchThreadgroups:MTLSizeMake(H >> 8u, totalRows, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         }
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_DYNCONV);
 
         mg_enc_q4_multi(ctx, enc, ctx.bMgDraftDescs, db, ctx->mgDraftIsGs64,
                         3u, 6144u, ctx.bMgDXcBf, ctx.bMgXt16A,
                         ctx.bMgQ, 0ULL, ctx.bMgDK, 0ULL, ctx.bMgDV, 0ULL, ctx.bMgDV, 0ULL,
                         0ULL, 0ULL, totalRows, H, 4u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_QKVO);
 
         for (uint32_t k = 0u; k < nAct; k++) {
             uint32_t rowOff = k * blockR;
@@ -7438,11 +7680,13 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             [enc dispatchThreadgroups:MTLSizeMake(8u, blockR, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         }
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_ATTN);
 
         mg_enc_q4_single(ctx, enc, ctx.bMgDraftDescs, db + 3u, ctx->mgDraftIsGs64,
                          ctx.bMgAttnBf, 0ULL, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                          ctx.bMgDConvTmp, 0ULL, totalRows, H, 4096u, 0u, 0u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_QKVO);
 
         {
             mg_params_t c1p;
@@ -7497,6 +7741,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             [enc dispatchThreadgroups:MTLSizeMake(H >> 8u, totalRows, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         }
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_DYNCONV);
 
         mg_enc_q4_gu(ctx, enc, ctx.bMgDraftDescs, db + 4u, ctx->mgDraftIsGs64, ctx.bMgDXcBf, totalRows, FF, H);
         gl_enc_barrier(enc);
@@ -7505,6 +7750,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
                          ctx.bMgFfnBf, 0ULL, ctx.bMgXt16B, ctx.bMgXSumFfn, 2u,
                          ctx.bMgDConvTmp, 0ULL, totalRows, H, FF, 0u, 0u);
         gl_enc_barrier(enc);
+        MG_ROOF(ctx, enc, RF_D_FFN);
 
         {
             GlimmerBufRef *nextNorm = isLast ? ctx.draftFinalNorm : ctx.draftLayers[dl + 1u].inputNorm;
@@ -7531,12 +7777,14 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             [enc setBytes:&m1p length:sizeof(m1p) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(totalRows, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
             gl_enc_barrier(enc);
+            MG_ROOF(ctx, enc, RF_D_DYNCONV);
         }
     }
 
     mg_enc_q4_single(ctx, enc, ctx.bMgTargetDescs, ctx->desc.n_layers * 8u, 0,
                      ctx.bMgXnBf, 0ULL, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                      ctx.bMgLogits, 0ULL, totalProp, V, H, 0u, 1u);
+    MG_ROOF(ctx, enc, RF_D_LMHEAD);
 
     if (ctx.draftSelProj && ctx.draftPredCb && ctx.draftSuccCb) {
         mg_params_t hp;
@@ -7635,6 +7883,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             }
         }
     }
+    MG_ROOF(ctx, enc, RF_D_TOPK);
 }
 
 static int gl_req_push_token(gl_req_t *r, int32_t tid, double dt)
@@ -8024,22 +8273,47 @@ static void *gl_worker_main(void *arg)
                                 int32_t tid = r->prompt_ids[pos + i];
                                 tok_dst[i] = (tid >= 0 && (uint32_t)tid < ctx->desc.vocab_size) ? (uint32_t)tid : 0u;
                             }
+                            double t_cb0 = gl_now_sec();
                             id<MTLCommandBuffer> cb_pf = [ctx.queue commandBuffer];
                             id<MTLComputeCommandEncoder> enc = [cb_pf computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                             mg_enc_use_resources(ctx, enc, 1u << r->slot);
+                            int do_pf_roof = (ctx->mgRoofline && chunk >= 64u &&
+                                              s_mg_roof.lastUnsplitCnt[0] >= 1u && !(s_mg_roof.doneMask & 1u));
+                            if (do_pf_roof) {
+                                memset(s_mg_roof.sec, 0, sizeof(s_mg_roof.sec));
+                                memset(s_mg_roof.calls, 0, sizeof(s_mg_roof.calls));
+                                s_mg_roof.active = 1;
+                                s_mg_roof.slotMask = 1u << r->slot;
+                                s_mg_roof.cbPtr = &cb_pf;
+                                s_mg_roof.encPtr = &enc;
+                            }
                             mg_enc_target_forward(ctx, enc, (uint32_t)r->slot, chunk, pos,
                                                   is_last ? 0u : 2u, chunk - 1u,
                                                   do_pf_draft ? 1u : 0u, 0u, 0ULL);
                             if (do_pf_draft) {
                                 gl_enc_barrier(enc);
                                 mg_enc_draft_commit(ctx, enc, (uint32_t)r->slot, chunk, pos, 0u);
+                                MG_ROOF(ctx, enc, RF_D_COMMIT);
                             }
+                            if (do_pf_roof) s_mg_roof.active = 0;
                             [enc endEncoding];
                             [cb_pf commit];
                             [cb_pf waitUntilCompleted];
+                            double t_cbw = (gl_now_sec() - t_cb0) * 1e3;
                             if (cb_pf.status != MTLCommandBufferStatusCompleted) { pf_ok = 0; break; }
                             double dt = cb_pf.GPUEndTime - cb_pf.GPUStartTime;
                             if (dt > 0.0) ctx->profPfTarget += dt;
+                            if (ctx->mgRoofline && chunk >= 64u) {
+                                if (do_pf_roof) {
+                                    s_mg_roof.doneMask |= 1u;
+                                    mg_roof_print(ctx, "PREFILL", 1u, chunk, 0u, pos, 0,
+                                                  s_mg_roof.lastUnsplitGpu[0], s_mg_roof.lastUnsplitWall[0]);
+                                } else {
+                                    s_mg_roof.lastUnsplitGpu[0] = dt * 1e3;
+                                    s_mg_roof.lastUnsplitWall[0] = t_cbw;
+                                    s_mg_roof.lastUnsplitCnt[0]++;
+                                }
+                            }
                             pos += chunk;
                             if (is_last) {
                                 ctx->lastLogitRow = 0u;
@@ -8283,9 +8557,22 @@ static void *gl_worker_main(void *arg)
                         ctx->profDecTarget += dt2;
                     }
                 } else {
+                    uint32_t rf_sig = (nAct << 16u) | totalM;
+                    int rf_slot = (nAct == 1u && totalM <= 8u) ? 2 : 3;
+                    int do_df_roof = (ctx->mgRoofline && s_mg_roof.lastUnsplitSig[rf_slot] == rf_sig &&
+                                      s_mg_roof.lastUnsplitCnt[rf_slot] == 2u);
+                    double t_cb0 = gl_now_sec();
                     id<MTLCommandBuffer> cb_v = [ctx.queue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb_v computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                     mg_enc_use_resources(ctx, enc, slot_mask);
+                    if (do_df_roof) {
+                        memset(s_mg_roof.sec, 0, sizeof(s_mg_roof.sec));
+                        memset(s_mg_roof.calls, 0, sizeof(s_mg_roof.calls));
+                        s_mg_roof.active = 1;
+                        s_mg_roof.slotMask = slot_mask;
+                        s_mg_roof.cbPtr = &cb_v;
+                        s_mg_roof.encPtr = &enc;
+                    }
                     if (nAct == 1u) {
                         if (b_reqs[0]->pending_compact_depth > 0u) {
                             mg_enc_compact_kv_trace(ctx, enc, b_slots[0], b_reqs[0]->pending_compact_pos,
@@ -8298,6 +8585,7 @@ static void *gl_worker_main(void *arg)
                                                 b_reqs[0]->pending_draft_pos, 0u);
                             gl_enc_barrier(enc);
                             b_reqs[0]->pending_draft_commit = 0u;
+                            MG_ROOF(ctx, enc, RF_D_COMMIT);
                         }
                     } else if (any_cmp || total_c > 0u) {
                         for (uint32_t k = 0u; k < nAct; k++) {
@@ -8319,15 +8607,18 @@ static void *gl_worker_main(void *arg)
                             }
                             gl_enc_barrier(enc);
                         }
+                        MG_ROOF(ctx, enc, RF_D_COMMIT);
                     }
                     mg_enc_draft_propose_batch(ctx, enc, nAct, b_slots, anchorToks, anchorPos,
                                                blockR, treeBudget, histPacks, useTrees);
                     gl_enc_barrier(enc);
                     mg_enc_target_forward_batch(ctx, enc, nAct, b_slots, mBs, anchorPos, rowOffs,
                                                 useTrees, useTrees, totalM, 3u, 0u, NULL, 1u, 0ULL);
+                    if (do_df_roof) s_mg_roof.active = 0;
                     [enc endEncoding];
                     [cb_v commit];
                     [cb_v waitUntilCompleted];
+                    double t_cbw = (gl_now_sec() - t_cb0) * 1e3;
                     if (cb_v.status != MTLCommandBufferStatusCompleted) {
                         fprintf(stderr, "glimmer: tiled verify failed nAct=%u totalM=%u err=%s\n",
                                 nAct, totalM, cb_v.error ? cb_v.error.localizedDescription.UTF8String : "unknown");
@@ -8335,6 +8626,21 @@ static void *gl_worker_main(void *arg)
                     } else {
                         step_gpu = cb_v.GPUEndTime - cb_v.GPUStartTime;
                         if (step_gpu > 0.0) ctx->profDecTarget += step_gpu;
+                        if (ctx->mgRoofline) {
+                            if (do_df_roof) {
+                                s_mg_roof.lastUnsplitCnt[rf_slot]++;
+                                mg_roof_print(ctx, "DFLASH2", nAct, totalM, nAct * (blockR - 1u), anchorPos[0], 1,
+                                              s_mg_roof.lastUnsplitGpu[rf_slot], s_mg_roof.lastUnsplitWall[rf_slot]);
+                            } else {
+                                if (s_mg_roof.lastUnsplitSig[rf_slot] != rf_sig) {
+                                    s_mg_roof.lastUnsplitSig[rf_slot] = rf_sig;
+                                    s_mg_roof.lastUnsplitCnt[rf_slot] = 0u;
+                                }
+                                s_mg_roof.lastUnsplitGpu[rf_slot] = step_gpu * 1e3;
+                                s_mg_roof.lastUnsplitWall[rf_slot] = t_cbw;
+                                s_mg_roof.lastUnsplitCnt[rf_slot]++;
+                            }
+                        }
                     }
                 }
 
@@ -8482,9 +8788,21 @@ static void *gl_worker_main(void *arg)
                     r->draft_synced = 0;
                 }
 
+                uint32_t ar_sig = (nAct << 16u) | nAct;
+                int do_ar_roof = (ctx->mgRoofline && s_mg_roof.lastUnsplitSig[1] == ar_sig &&
+                                  s_mg_roof.lastUnsplitCnt[1] == 3u);
+                double t_cb0 = gl_now_sec();
                 id<MTLCommandBuffer> cb_s = [ctx.queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb_s computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 mg_enc_use_resources(ctx, enc, slot_mask);
+                if (do_ar_roof) {
+                    memset(s_mg_roof.sec, 0, sizeof(s_mg_roof.sec));
+                    memset(s_mg_roof.calls, 0, sizeof(s_mg_roof.calls));
+                    s_mg_roof.active = 1;
+                    s_mg_roof.slotMask = slot_mask;
+                    s_mg_roof.cbPtr = &cb_s;
+                    s_mg_roof.encPtr = &enc;
+                }
                 if (any_cmp) {
                     for (uint32_t k = 0u; k < nAct; k++) {
                         if (b_reqs[k]->pending_compact_depth > 0u) {
@@ -8501,9 +8819,11 @@ static void *gl_worker_main(void *arg)
                 }
                 mg_enc_target_forward_batch(ctx, enc, nAct, b_slots, mBs, bPos, rowOffs,
                                             zArr, zArr, nAct, any_sample ? 1u : 3u, 0u, NULL, 0u, 0ULL);
+                if (do_ar_roof) s_mg_roof.active = 0;
                 [enc endEncoding];
                 [cb_s commit];
                 [cb_s waitUntilCompleted];
+                double t_cbw = (gl_now_sec() - t_cb0) * 1e3;
                 if (cb_s.status != MTLCommandBufferStatusCompleted) {
                     fprintf(stderr, "glimmer: tiled AR batch failed nAct=%u err=%s\n",
                             nAct, cb_s.error ? cb_s.error.localizedDescription.UTF8String : "unknown");
@@ -8518,6 +8838,21 @@ static void *gl_worker_main(void *arg)
 
                 double dt = cb_s.GPUEndTime - cb_s.GPUStartTime;
                 if (dt > 0.0) ctx->profDecTarget += dt;
+                if (ctx->mgRoofline) {
+                    if (do_ar_roof) {
+                        s_mg_roof.lastUnsplitCnt[1]++;
+                        mg_roof_print(ctx, "AR", nAct, nAct, 0u, bPos[0], 0,
+                                      s_mg_roof.lastUnsplitGpu[1], s_mg_roof.lastUnsplitWall[1]);
+                    } else {
+                        if (s_mg_roof.lastUnsplitSig[1] != ar_sig) {
+                            s_mg_roof.lastUnsplitSig[1] = ar_sig;
+                            s_mg_roof.lastUnsplitCnt[1] = 0u;
+                        }
+                        s_mg_roof.lastUnsplitGpu[1] = dt * 1e3;
+                        s_mg_roof.lastUnsplitWall[1] = t_cbw;
+                        s_mg_roof.lastUnsplitCnt[1]++;
+                    }
+                }
                 ctx->profVerifySteps++;
                 const uint32_t *preds = (const uint32_t *)ctx.bMgArgOut.contents;
 
@@ -10599,6 +10934,14 @@ int glimmer_test_mg_q4_single(glimmer_test_ctx_t *tc, int impl_kind, int is_gs64
             [enc setBuffer:bLck offset:0 atIndex:5];
             [enc setBytes:&p length:sizeof(p) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(nt, 1u, p.u[8]) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (impl_kind == 6) {
+            if (M != 1u || !ctx.pMgQ4GemvM1NoSal) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:ctx.pMgQ4GemvM1NoSal];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bY offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             [enc endEncoding];
             return -1;
@@ -10791,6 +11134,17 @@ int glimmer_test_mg_q4_multi(glimmer_test_ctx_t *tc, int impl_kind,
             [enc setBuffer:bLck offset:0 atIndex:8];
             [enc setBytes:&p length:sizeof(p) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(totTiles, 1u, effSk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (impl_kind == 4) {
+            if (M != 1u || !ctx.pMgQ4MultiM1NoSal) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:ctx.pMgQ4MultiM1NoSal];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bYs[0] offset:0 atIndex:2];
+            [enc setBuffer:bYs[1] offset:0 atIndex:3];
+            [enc setBuffer:bYs[2] offset:0 atIndex:4];
+            [enc setBuffer:bYs[3] offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             [enc endEncoding];
             return -1;
@@ -10950,6 +11304,14 @@ int glimmer_test_mg_q4_gu(glimmer_test_ctx_t *tc, int impl_kind,
             }
             if (x_sum_out) memcpy(x_sum_out, bXso.contents, (size_t)M * nt * sizeof(float));
             return 0;
+        } else if (impl_kind == 6) {
+            if (M != 1u || !ctx.pMgQ4GuM1NoSal) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:ctx.pMgQ4GuM1NoSal];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bOut offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 2u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
         } else {
             [enc endEncoding];
             return -1;
@@ -11289,7 +11651,38 @@ int glimmer_test_mg_attn_batch_m1(glimmer_test_ctx_t *tc, int use_batch, uint32_
         }
         gl_enc_barrier(enc);
 
-        if (use_batch) {
+        if (use_batch == 2) {
+            if (nAct != 1u || !ctx.pMgCandAttnM1NoSal) { [enc endEncoding]; return -2; }
+            id<MTLBuffer> bK = kvBufs[0];
+            id<MTLBuffer> bV = kvBufs[1];
+            mg_params_t rp;
+            memset(&rp, 0, sizeof(rp));
+            rp.u[0] = 1u; rp.u[1] = positions[0]; rp.u[2] = is_sliding; rp.u[3] = cap;
+            rp.u[4] = mg_f2u(1e-5f); rp.u[5] = mg_f2u(1.0f); rp.u[6] = mg_f2u(is_sliding ? 500000.0f : 0.0f);
+            rp.u[9] = is_q4;
+            [enc setComputePipelineState:ctx.pMgQkRopeKv];
+            [enc setBuffer:bQ offset:0 atIndex:0];
+            [enc setBuffer:bKcur offset:0 atIndex:1];
+            [enc setBuffer:bVcur offset:0 atIndex:2];
+            [enc setBuffer:bK offset:0 atIndex:3];
+            [enc setBuffer:bV offset:0 atIndex:4];
+            [enc setBuffer:bPos offset:0 atIndex:5];
+            [enc setBuffer:bQ offset:0 atIndex:6];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(17u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+            gl_enc_barrier(enc);
+            mg_params_t ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.u[1] = positions[0]; ap.u[2] = is_sliding; ap.u[8] = is_q4;
+            [enc setComputePipelineState:ctx.pMgCandAttnM1NoSal];
+            [enc setBuffer:bQ offset:0 atIndex:0];
+            [enc setBuffer:bK offset:0 atIndex:1];
+            [enc setBuffer:bV offset:0 atIndex:2];
+            [enc setBuffer:bG offset:0 atIndex:3];
+            [enc setBuffer:bO offset:0 atIndex:4];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(32u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (use_batch) {
             mg_params_t rp;
             memset(&rp, 0, sizeof(rp));
             rp.u[0] = nAct; rp.u[1] = 1u; rp.u[2] = 0u; rp.u[3] = is_sliding;
