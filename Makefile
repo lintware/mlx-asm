@@ -60,9 +60,9 @@ REF_PLAIN_OBJ := $(patsubst src/ref/%.c,$(BUILD)/ref_%.o,$(REF_PLAIN_SRC))
 KERNEL_OBJ := $(ASM_OBJ) $(BUILD)/cpu_dispatch.o $(REF_PLAIN_OBJ) $(REF_OPT_OBJ) $(METAL_OBJ)
 MODEL_OBJ := $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/model.o $(BUILD)/safetensors.o $(BUILD)/tekken.o $(BUILD)/ngram_sam.o $(METAL_MODEL_OBJ)
 
-.PHONY: all test test-gguf test-server test-metal4 test-sam test-prefix test-pixrenderer pixrenderer test-tinyasr tinyasr bench bench-0.8b clean
+.PHONY: all test test-gguf test-server test-metal4 test-sam test-prefix test-pixrenderer pixrenderer test-tinyasr tinyasr test-minicpmo minicpmo bench bench-0.8b clean
 
-all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b $(BUILD)/test_pixrenderer $(BUILD)/pixrenderer-cli $(BUILD)/test_tinyasr $(BUILD)/tinyasr-cli
+all: $(BUILD)/mlx-asm $(BUILD)/test_dot $(BUILD)/test_kernels $(BUILD)/test_tokenizer $(BUILD)/bench_dot $(BUILD)/bench_0_8b $(BUILD)/test_pixrenderer $(BUILD)/pixrenderer-cli $(BUILD)/test_tinyasr $(BUILD)/tinyasr-cli $(BUILD)/test_minicpmo $(BUILD)/minicpmo-cli
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -207,6 +207,27 @@ tinyasr: $(BUILD)/tinyasr-cli $(BUILD)/test_tinyasr
 
 test-tinyasr: $(BUILD)/test_tinyasr
 	$(BUILD)/test_tinyasr
+
+MCPO_METAL_OBJ :=
+ifeq ($(UNAME_S),Darwin)
+  MCPO_METAL_OBJ := $(BUILD)/minicpmo_metal.o
+$(BUILD)/minicpmo_metal.o: src/metal/minicpmo_metal.m src/minicpmo.h src/gguf.h src/tokenizer.h | $(BUILD)
+	$(CC) -O3 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+endif
+
+$(BUILD)/minicpmo_core.o: src/minicpmo_core.c src/minicpmo.h src/gguf.h src/tokenizer.h | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Isrc -c $< -o $@
+
+$(BUILD)/minicpmo-cli: src/minicpmo_cli.c $(BUILD)/minicpmo_core.o $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(MCPO_METAL_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Isrc $^ $(LDFLAGS) -o $@
+
+$(BUILD)/test_minicpmo: tests/test_minicpmo.c $(BUILD)/minicpmo_core.o $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(MCPO_METAL_OBJ) | $(BUILD)
+	$(CC) $(CFLAGS) -O3 -Isrc $^ $(LDFLAGS) -o $@
+
+minicpmo: $(BUILD)/minicpmo-cli $(BUILD)/test_minicpmo
+
+test-minicpmo: $(BUILD)/test_minicpmo
+	$(BUILD)/test_minicpmo
 
 test-prefix: $(BUILD)/test_qwen4_prefix
 	$(BUILD)/test_qwen4_prefix

@@ -194,6 +194,7 @@ Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to 
 |---|---|---|
 | **Dense transformers** | `src/model.c` | Zero-copy GGUF v2/v3 for **Qwen3 / Qwen2 / Llama-style** architectures across `Q8_0`, `Q4_0`, `F16`, `BF16`, and `F32` weights, with automatic tied/untied embeddings and optional QK-RMSNorm. |
 | **Hybrid MoE + speculative** | `src/metal/qwen4_*` | **Qwen4-35B-A3B**: 40-layer Gated DeltaNet, 256-expert top-8 MoE, 4-stream Hyper-Connections, 500K native QSA sparse attention, and **DFlash2** speculative decoding. |
+| **Omni-modal Hybrid MoE** | `src/minicpmo_*`, `src/metal/minicpmo*` | **MiniCPM-o 5.5 (35B-A3B)**: 40-layer hybrid GatedDeltaNet + Full GQA MoE (`Q4_K`/`Q6_K`/`Q8_0`/`Q4A`/`F16`/`BF16`/`F32`), 27-layer SigLIP2 Vision + `vit_merger` + resampler, and 24-layer Whisper Audio + projector, with Metal 3 and runtime-gated Metal 4 `matmul2d`. |
 
 ## Runtime flags
 
@@ -238,3 +239,4 @@ BENCHMARK_LOG.md         Full hillclimb decision log, methodology, and variance 
 | [docs/design.md](docs/design.md) | Architecture notes |
 | [docs/protocol.md](docs/protocol.md) | Protocol notes |
 | [docs/tinyasr.md](docs/tinyasr.md) | Native Metal 3/4 TinyASR engine, architecture, license notes, and benchmarks |
+| [docs/minicpmo55.md](docs/minicpmo55.md) | Native Metal 3/4 MiniCPM-o 5.5 omni-modal engine, architecture, parity, license notes, and benchmarks |
