@@ -179,16 +179,16 @@ struct Af8Matrix {
               uint n_, uint k_, uint dtype_)
         : w(w_), s(s_), b(b_), n(n_), k(k_), dtype(dtype_) {}
 
-    half2 scale(uint r, uint g) const {
+    float2 scale_f(uint r, uint g) const {
         const ulong idx = ulong(min(r, n - 1u)) * (k >> 6) + g;
-        return half2(gl4_read_h(s, idx, dtype), gl4_read_h(b, idx, dtype));
+        return float2(gl4_read_f(s, idx, dtype), gl4_read_f(b, idx, dtype));
     }
 
-    half4 load4(uint r, uint k_off, half2 dm) const {
+    half4 load4(uint r, uint k_off, float2 dm) const {
         const uint rr = min(r, n - 1u);
         device const uchar *bp = w + ulong(rr) * k + k_off;
         packed_uchar4 q = *(device const packed_uchar4 *)bp;
-        return fma(half4(ushort4(q[0], q[1], q[2], q[3])), half4(dm.x), half4(dm.y));
+        return half4(fma(float4(q[0], q[1], q[2], q[3]), dm.x, dm.y));
     }
 };
 
@@ -223,9 +223,9 @@ static inline void accumulate_8b(thread OP &op, thread LT &L, thread RT &R, thre
                                  thread const Rows &src, Af8Matrix w, uint row0, uint first, uint step, ushort2 c) {
     const uint groups = w.k >> 6;
     for (uint g = first; g < groups; g += step) {
-        half2 dm[4];
+        float2 dm[4];
         #pragma unroll
-        for (ushort j = 0; j < 4; ++j) dm[j] = w.scale(row0 + c.y + 8u * j, g);
+        for (ushort j = 0; j < 4; ++j) dm[j] = w.scale_f(row0 + c.y + 8u * j, g);
         #pragma unroll
         for (ushort t = 0; t < 4; ++t) {
             const uint ko = g * 64u + t * 16u;
@@ -814,6 +814,1029 @@ struct MGLinearDesc {
     uint K;
 };
 
+inline float m4_load_xsum_g256(device const float *x_sum, uint gm, uint g, uint G, uint xsum_s64) {
+    if (xsum_s64 == 2u) {
+        device const float4 *p = reinterpret_cast<device const float4 *>(x_sum + uint64_t(gm) * uint64_t(G << 3));
+        const float4 s = p[g * 2u] + p[g * 2u + 1u];
+        return (s.x + s.y) + (s.z + s.w);
+    }
+    if (xsum_s64 != 0u) {
+        device const float4 *p = reinterpret_cast<device const float4 *>(x_sum + uint64_t(gm) * uint64_t(G << 2));
+        const float4 s = p[g];
+        return (s.x + s.y) + (s.z + s.w);
+    }
+    return x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)];
+}
+
+inline float m4_load_xsum_gs64(device const float *x_sum, uint gm, uint g, uint sub, uint G, uint xsum_s64) {
+    if (xsum_s64 == 2u) {
+        device const float *p = x_sum + uint64_t(gm) * uint64_t(G << 3) + uint64_t(g * 8u + sub * 2u);
+        return p[0] + p[1];
+    }
+    return x_sum[uint64_t(gm) * uint64_t(G << 2) + uint64_t((g << 2) + sub)];
+}
+
+inline float m4_m1_xsum_g256(device const bfloat *X, uint g, uint lane) {
+    device const bfloat4 *x4 = reinterpret_cast<device const bfloat4 *>(X + uint64_t(g << 8));
+    const float4 s = float4(x4[lane * 2u]) + float4(x4[lane * 2u + 1u]);
+    return simd_sum((s.x + s.y) + (s.z + s.w));
+}
+
+inline void m4_deq32_to_tg_half(uint4 packed, half sc, half off, threadgroup half *dst) {
+    const uint ws[4] = {packed.x, packed.y, packed.z, packed.w};
+    threadgroup half4 *d4 = reinterpret_cast<threadgroup half4 *>(dst);
+    const half4 c1024 = half4(1024.0h);
+    #pragma unroll
+    for (uint w = 0u; w < 4u; ++w) {
+        const uint u = ws[w];
+        const ushort4 q0 = ushort4((u & 15u) | 0x6400u, ((u >> 4) & 15u) | 0x6400u,
+                                   ((u >> 8) & 15u) | 0x6400u, ((u >> 12) & 15u) | 0x6400u);
+        const ushort4 q1 = ushort4(((u >> 16) & 15u) | 0x6400u, ((u >> 20) & 15u) | 0x6400u,
+                                   ((u >> 24) & 15u) | 0x6400u, ((u >> 28) & 15u) | 0x6400u);
+        d4[w * 2u + 0u] = fma(as_type<half4>(q0) - c1024, sc, off);
+        d4[w * 2u + 1u] = fma(as_type<half4>(q1) - c1024, sc, off);
+    }
+}
+
+kernel void mg_m4_q4_dec_m1(
+    device const bfloat           *X       [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y       [[buffer(2)]],
+    device coherent(device) float *PartSal [[buffer(3)]],
+    device atomic_uint            *locks   [[buffer(4)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_idx = p.u[3];
+    const uint apply_softcap = p.u[4];
+    const float mult = as_type<float>(p.u[5]);
+    const float softcap = as_type<float>(p.u[6]);
+    const uint SK = (p.u[8] > 1u) ? p.u[8] : 1u;
+    const uint nt = gid.x;
+    const uint sk = gid.z;
+    const int n0 = int(nt) * 32;
+    if (n0 >= N || sk >= SK) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = uint(K) >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, 1));
+    constexpr auto mdesc = matmul2d_descriptor(
+        8, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroup> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tot = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    for (uint g = g0 + sg; g < g1; g += 4u) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        const float xs = m4_m1_xsum_g256(X, g, lane);
+        auto mX = tX.slice(int(g << 8), 0);
+        auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+            (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+        op.run(mX, tW, acc_g);
+        device const half2 *wso = d.wso + tidx * 32ull;
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!acc_g.is_valid_element(i)) continue;
+            auto idx = acc_g.get_multidimensional_index(i);
+            if (idx[1] == 0) {
+                const float2 so = float2(wso[idx[0]]);
+                tot[i] = fma(so.y, xs, fma(so.x, acc_g[i], tot[i]));
+            }
+        }
+    }
+
+    threadgroup float red[4][32];
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tot.is_valid_element(i)) continue;
+        auto idx = tot.get_multidimensional_index(i);
+        if (idx[1] == 0) red[sg][idx[0]] = tot[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (SK == 1u) {
+        if (tid < 32u && n0 + int(tid) < N) {
+            float v = (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+            if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+            Y[n0 + int(tid)] = v;
+        }
+        return;
+    }
+
+    const uint64_t tile_base = uint64_t(nt) * uint64_t(SK) * 32ull;
+    if (tid < 32u) {
+        PartSal[tile_base + uint64_t(sk) * 32ull + uint64_t(tid)] =
+            (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup uint is_last[1];
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint prev = atomic_fetch_add_explicit(&locks[nt], 1u, memory_order_relaxed);
+        if (prev == SK - 1u) {
+            atomic_store_explicit(&locks[nt], 0u, memory_order_relaxed);
+            is_last[0] = 1u;
+        } else {
+            is_last[0] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last[0] == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    if (tid < 32u && n0 + int(tid) < N) {
+        float s = 0.0f;
+        {
+            #pragma clang fp reassociate(off)
+            for (uint k = 0u; k < SK; ++k) s = s + PartSal[tile_base + uint64_t(k) * 32ull + uint64_t(tid)];
+        }
+        if (apply_softcap != 0u) s = softcap * tanh(clamp((s * mult) / softcap, -20.0f, 20.0f));
+        Y[n0 + int(tid)] = s;
+    }
+}
+
+kernel void mg_m4_q4_multi_dec_m1(
+    device const bfloat           *X       [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y0      [[buffer(2)]],
+    device float                  *Y1      [[buffer(3)]],
+    device float                  *Y2      [[buffer(4)]],
+    device float                  *Y3      [[buffer(5)]],
+    device coherent(device) float *PartSal [[buffer(6)]],
+    device atomic_uint            *locks   [[buffer(7)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint sg                                [[simdgroup_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const int K = int(p.u[1]);
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint SK = (p.u[4] > 1u) ? p.u[4] : 1u;
+    const uint gx = gid.x;
+    const uint sk = gid.z;
+    if (sk >= SK) return;
+
+    const uint t0 = descs[desc_base + 0u].N >> 5;
+    const uint t1 = (n_projs > 1u) ? (descs[desc_base + 1u].N >> 5) : 0u;
+    const uint t2 = (n_projs > 2u) ? (descs[desc_base + 2u].N >> 5) : 0u;
+    uint proj_i, nt;
+    device float *Y_ptr;
+    if (gx < t0) { proj_i = 0u; nt = gx; Y_ptr = Y0; }
+    else if (gx < t0 + t1) { proj_i = 1u; nt = gx - t0; Y_ptr = Y1; }
+    else if (gx < t0 + t1 + t2) { proj_i = 2u; nt = gx - t0 - t1; Y_ptr = Y2; }
+    else { proj_i = 3u; nt = gx - t0 - t1 - t2; Y_ptr = Y3; }
+
+    const MGLinearDesc d = descs[desc_base + proj_i];
+    const int N = int(d.N);
+    const int n0 = int(nt) * 32;
+    if (n0 >= N) return;
+
+    const uint G = uint(K) >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, 1));
+    constexpr auto mdesc = matmul2d_descriptor(
+        8, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroup> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tot = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    for (uint g = g0 + sg; g < g1; g += 4u) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        const float xs = m4_m1_xsum_g256(X, g, lane);
+        auto mX = tX.slice(int(g << 8), 0);
+        auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+            (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+        op.run(mX, tW, acc_g);
+        device const half2 *wso = d.wso + tidx * 32ull;
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!acc_g.is_valid_element(i)) continue;
+            auto idx = acc_g.get_multidimensional_index(i);
+            if (idx[1] == 0) {
+                const float2 so = float2(wso[idx[0]]);
+                tot[i] = fma(so.y, xs, fma(so.x, acc_g[i], tot[i]));
+            }
+        }
+    }
+
+    threadgroup float red[4][32];
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tot.is_valid_element(i)) continue;
+        auto idx = tot.get_multidimensional_index(i);
+        if (idx[1] == 0) red[sg][idx[0]] = tot[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (SK == 1u) {
+        if (tid < 32u && n0 + int(tid) < N) {
+            Y_ptr[n0 + int(tid)] = (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+        }
+        return;
+    }
+
+    const uint64_t tile_base = uint64_t(gx) * uint64_t(SK) * 32ull;
+    if (tid < 32u) {
+        PartSal[tile_base + uint64_t(sk) * 32ull + uint64_t(tid)] =
+            (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup uint is_last[1];
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint prev = atomic_fetch_add_explicit(&locks[gx], 1u, memory_order_relaxed);
+        if (prev == SK - 1u) {
+            atomic_store_explicit(&locks[gx], 0u, memory_order_relaxed);
+            is_last[0] = 1u;
+        } else {
+            is_last[0] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last[0] == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    if (tid < 32u && n0 + int(tid) < N) {
+        float s = 0.0f;
+        {
+            #pragma clang fp reassociate(off)
+            for (uint k = 0u; k < SK; ++k) s = s + PartSal[tile_base + uint64_t(k) * 32ull + uint64_t(tid)];
+        }
+        Y_ptr[n0 + int(tid)] = s;
+    }
+}
+
+kernel void mg_m4_q4_gu_dec_m1(
+    device const bfloat       *X        [[buffer(0)]],
+    device const MGLinearDesc *descs    [[buffer(1)]],
+    device bfloat             *out_bf16 [[buffer(2)]],
+    constant MGParams         &p        [[buffer(11)]],
+    uint2 gid                           [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]],
+    uint lane                           [[thread_index_in_simdgroup]])
+{
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_base = p.u[3];
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    if (n0 >= N) return;
+
+    const MGLinearDesc dg = descs[desc_base];
+    const MGLinearDesc du = descs[desc_base + 1u];
+    const uint G = uint(K) >> 8;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, 1));
+    constexpr auto mdesc = matmul2d_descriptor(
+        8, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroup> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)dg.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tg = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tu = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { tg[i] = 0.0f; tu[i] = 0.0f; }
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    for (uint g = sg; g < G; g += 4u) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        const float xs = m4_m1_xsum_g256(X, g, lane);
+        auto mX = tX.slice(int(g << 8), 0);
+        {
+            auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+            op.run(mX, tWg, acc);
+            device const half2 *wsog = dg.wso + tidx * 32ull;
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto idx = acc.get_multidimensional_index(i);
+                if (idx[1] == 0) {
+                    const float2 so = float2(wsog[idx[0]]);
+                    tg[i] = fma(so.y, xs, fma(so.x, acc[i], tg[i]));
+                }
+            }
+        }
+        {
+            auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+            op.run(mX, tWu, acc);
+            device const half2 *wsou = du.wso + tidx * 32ull;
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc.is_valid_element(i)) continue;
+                auto idx = acc.get_multidimensional_index(i);
+                if (idx[1] == 0) {
+                    const float2 so = float2(wsou[idx[0]]);
+                    tu[i] = fma(so.y, xs, fma(so.x, acc[i], tu[i]));
+                }
+            }
+        }
+    }
+
+    threadgroup float redG[4][32];
+    threadgroup float redU[4][32];
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tg.is_valid_element(i)) continue;
+        auto idx = tg.get_multidimensional_index(i);
+        if (idx[1] == 0) {
+            redG[sg][idx[0]] = tg[i];
+            redU[sg][idx[0]] = tu[i];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32u && n0 + int(tid) < N) {
+        const float gv = (redG[0][tid] + redG[1][tid]) + (redG[2][tid] + redG[3][tid]);
+        const float uv = (redU[0][tid] + redU[1][tid]) + (redU[2][tid] + redU[3][tid]);
+        const float l2e = 1.4426950408889634f;
+        out_bf16[n0 + int(tid)] = bfloat((gv / (1.0f + fast::exp2(-gv * l2e))) * uv);
+    }
+}
+
+template <int BM, int BN_TILES>
+kernel void mg_m4_q4_dec_sg4_t(
+    device const bfloat           *X       [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y       [[buffer(2)]],
+    device const float            *x_sum   [[buffer(3)]],
+    device coherent(device) float *PartSal [[buffer(4)]],
+    device atomic_uint            *locks   [[buffer(5)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_idx = p.u[3];
+    const uint apply_softcap = p.u[4];
+    const float mult = as_type<float>(p.u[5]);
+    const float softcap = as_type<float>(p.u[6]);
+    const uint xsum_s64 = p.u[7];
+    const uint SK = (p.u[8] > 1u) ? p.u[8] : 1u;
+    const uint nt_base = gid.x * uint(BN_TILES);
+    const uint sk = gid.z;
+    const int n0 = int(nt_base) * 32;
+    if (n0 >= N || sk >= SK) return;
+    const bool has1 = (BN_TILES == 2) && (n0 + 32 < N);
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = uint(K) >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    constexpr auto mdesc = matmul2d_descriptor(
+        BM, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroups<4>> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tot0 = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tot1 = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        tot0[i] = 0.0f;
+        if (BN_TILES == 2) tot1[i] = 0.0f;
+    }
+
+    const bool full_m = (M == BM);
+    if (full_m) {
+        for (uint g = g0; g < g1; ++g) {
+            const float xs_l = (lane < uint(BM)) ? m4_load_xsum_g256(x_sum, lane, g, G, xsum_s64) : 0.0f;
+            auto mX = tX.template slice<256, BM>(int(g << 8), 0);
+            {
+                const uint64_t tidx = uint64_t(nt_base) * uint64_t(G) + uint64_t(g);
+                const float2 so_l = float2(d.wso[tidx * 32ull + uint64_t(lane)]);
+                auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tW, acc_g);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc_g.is_valid_element(i)) continue;
+                    auto idx = acc_g.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                    tot0[i] = fma(sy, xs, fma(sx, acc_g[i], tot0[i]));
+                }
+            }
+            if (has1) {
+                const uint64_t tidx = uint64_t(nt_base + 1u) * uint64_t(G) + uint64_t(g);
+                const float2 so_l = float2(d.wso[tidx * 32ull + uint64_t(lane)]);
+                auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tW, acc_g);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc_g.is_valid_element(i)) continue;
+                    auto idx = acc_g.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                    tot1[i] = fma(sy, xs, fma(sx, acc_g[i], tot1[i]));
+                }
+            }
+        }
+    } else {
+        for (uint g = g0; g < g1; ++g) {
+            const float xs_l = (lane < uint(M)) ? m4_load_xsum_g256(x_sum, lane, g, G, xsum_s64) : 0.0f;
+            auto mX = tX.slice(int(g << 8), 0);
+            {
+                const uint64_t tidx = uint64_t(nt_base) * uint64_t(G) + uint64_t(g);
+                const float2 so_l = float2(d.wso[tidx * 32ull + uint64_t(lane)]);
+                auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tW, acc_g);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc_g.is_valid_element(i)) continue;
+                    auto idx = acc_g.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                    tot0[i] = fma(sy, xs, fma(sx, acc_g[i], tot0[i]));
+                }
+            }
+            if (has1) {
+                const uint64_t tidx = uint64_t(nt_base + 1u) * uint64_t(G) + uint64_t(g);
+                const float2 so_l = float2(d.wso[tidx * 32ull + uint64_t(lane)]);
+                auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tW, acc_g);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc_g.is_valid_element(i)) continue;
+                    auto idx = acc_g.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                    tot1[i] = fma(sy, xs, fma(sx, acc_g[i], tot1[i]));
+                }
+            }
+        }
+    }
+
+    if (SK == 1u) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!tot0.is_valid_element(i)) continue;
+            auto idx = tot0.get_multidimensional_index(i);
+            const int gm = idx[1];
+            if (gm < M) {
+                if (n0 + idx[0] < N) {
+                    float v = tot0[i];
+                    if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                    Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = v;
+                }
+                if (has1 && n0 + 32 + idx[0] < N) {
+                    float v = tot1[i];
+                    if (apply_softcap != 0u) v = softcap * tanh(clamp((v * mult) / softcap, -20.0f, 20.0f));
+                    Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + 32 + idx[0])] = v;
+                }
+            }
+        }
+        return;
+    }
+
+    constexpr uint BN = uint(BN_TILES) * 32u;
+    constexpr uint tile_elems = uint(BM) * BN;
+    const uint64_t tile_base = uint64_t(gid.x) * uint64_t(SK) * uint64_t(tile_elems);
+    const uint64_t my_base = tile_base + uint64_t(sk) * uint64_t(tile_elems);
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tot0.is_valid_element(i)) continue;
+        auto idx = tot0.get_multidimensional_index(i);
+        PartSal[my_base + uint64_t(idx[1] * int(BN) + idx[0])] = tot0[i];
+        if (has1) PartSal[my_base + uint64_t(idx[1] * int(BN) + 32 + idx[0])] = tot1[i];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup uint is_last[1];
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint prev = atomic_fetch_add_explicit(&locks[gid.x], 1u, memory_order_relaxed);
+        if (prev == SK - 1u) {
+            atomic_store_explicit(&locks[gid.x], 0u, memory_order_relaxed);
+            is_last[0] = 1u;
+        } else {
+            is_last[0] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last[0] == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    for (uint elem = tid; elem < tile_elems; elem += 128u) {
+        const int r = int(elem / BN);
+        const int c = int(elem % BN);
+        if (r < M && n0 + c < N) {
+            float s = 0.0f;
+            {
+                #pragma clang fp reassociate(off)
+                for (uint k = 0u; k < SK; ++k) s = s + PartSal[tile_base + uint64_t(k) * uint64_t(tile_elems) + uint64_t(elem)];
+            }
+            if (apply_softcap != 0u) s = softcap * tanh(clamp((s * mult) / softcap, -20.0f, 20.0f));
+            Y[uint64_t(r) * uint64_t(N) + uint64_t(n0 + c)] = s;
+        }
+    }
+}
+
+template [[host_name("mg_m4_q4_dec_m8")]]
+kernel void mg_m4_q4_dec_sg4_t<8, 1>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template [[host_name("mg_m4_q4_dec_n64_m8")]]
+kernel void mg_m4_q4_dec_sg4_t<8, 2>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template [[host_name("mg_m4_q4_dec_m16")]]
+kernel void mg_m4_q4_dec_sg4_t<16, 1>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template [[host_name("mg_m4_q4_dec_n64_m16")]]
+kernel void mg_m4_q4_dec_sg4_t<16, 2>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template <int BM>
+kernel void mg_m4_q4_dec_gs64_t(
+    device const bfloat           *X       [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y       [[buffer(2)]],
+    device const float            *x_sum   [[buffer(3)]],
+    device coherent(device) float *PartSal [[buffer(4)]],
+    device atomic_uint            *locks   [[buffer(5)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_idx = p.u[3];
+    const uint xsum_s64 = p.u[7];
+    const uint SK = (p.u[8] > 1u) ? p.u[8] : 1u;
+    const uint nt = gid.x;
+    const uint sk = gid.z;
+    const int n0 = int(nt) * 32;
+    if (n0 >= N || sk >= SK) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = uint(K) >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    constexpr auto mdesc = matmul2d_descriptor(
+        BM, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroups<4>> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)d.wp, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 256});
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tot = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    for (uint g = g0; g < g1; ++g) {
+        const uint64_t tidx = nt_g + uint64_t(g);
+        #pragma unroll
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const float xs_l = (lane < uint(M)) ? m4_load_xsum_gs64(x_sum, lane, g, sub, G, xsum_s64) : 0.0f;
+            const float2 so_l = float2(d.wso[tidx * 128ull + uint64_t(sub) * 32ull + uint64_t(lane)]);
+            auto mX = tX.slice(int((g << 8) + (sub << 6)), 0);
+            auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                (device uchar *)(d.wp + tidx * 4096ull + uint64_t(sub) * 32ull),
+                dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 256});
+            op.run(mX, tW, acc_g);
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc_g.is_valid_element(i)) continue;
+                auto idx = acc_g.get_multidimensional_index(i);
+                const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                tot[i] = fma(sy, xs, fma(sx, acc_g[i], tot[i]));
+            }
+        }
+    }
+
+    if (SK == 1u) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!tot.is_valid_element(i)) continue;
+            auto idx = tot.get_multidimensional_index(i);
+            if (idx[1] < M && n0 + idx[0] < N) {
+                Y[uint64_t(idx[1]) * uint64_t(N) + uint64_t(n0 + idx[0])] = tot[i];
+            }
+        }
+        return;
+    }
+
+    const uint tile_elems = uint(BM * 32);
+    const uint64_t tile_base = uint64_t(nt) * uint64_t(SK) * uint64_t(tile_elems);
+    const uint64_t my_base = tile_base + uint64_t(sk) * uint64_t(tile_elems);
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tot.is_valid_element(i)) continue;
+        auto idx = tot.get_multidimensional_index(i);
+        PartSal[my_base + uint64_t(idx[1] * 32 + idx[0])] = tot[i];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup uint is_last[1];
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint prev = atomic_fetch_add_explicit(&locks[nt], 1u, memory_order_relaxed);
+        if (prev == SK - 1u) {
+            atomic_store_explicit(&locks[nt], 0u, memory_order_relaxed);
+            is_last[0] = 1u;
+        } else {
+            is_last[0] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last[0] == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    for (uint elem = tid; elem < tile_elems; elem += 128u) {
+        const int r = int(elem >> 5);
+        const int c = int(elem & 31u);
+        if (r < M && n0 + c < N) {
+            float s = 0.0f;
+            {
+                #pragma clang fp reassociate(off)
+                for (uint k = 0u; k < SK; ++k) s = s + PartSal[tile_base + uint64_t(k) * uint64_t(tile_elems) + uint64_t(elem)];
+            }
+            Y[uint64_t(r) * uint64_t(N) + uint64_t(n0 + c)] = s;
+        }
+    }
+}
+
+template [[host_name("mg_m4_q4_dec_gs64_m8")]]
+kernel void mg_m4_q4_dec_gs64_t<8>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template [[host_name("mg_m4_q4_dec_gs64_m16")]]
+kernel void mg_m4_q4_dec_gs64_t<16>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template <int BM>
+kernel void mg_m4_q4_multi_dec_t(
+    device const bfloat           *X       [[buffer(0)]],
+    device const MGLinearDesc     *descs   [[buffer(1)]],
+    device float                  *Y0      [[buffer(2)]],
+    device float                  *Y1      [[buffer(3)]],
+    device float                  *Y2      [[buffer(4)]],
+    device float                  *Y3      [[buffer(5)]],
+    device const float            *x_sum   [[buffer(6)]],
+    device coherent(device) float *PartSal [[buffer(7)]],
+    device atomic_uint            *locks   [[buffer(8)]],
+    constant MGParams             &p       [[buffer(11)]],
+    uint3 gid                              [[threadgroup_position_in_grid]],
+    uint tid                               [[thread_index_in_threadgroup]],
+    uint lane                              [[thread_index_in_simdgroup]])
+{
+    const int M = int(p.u[0]);
+    const int K = int(p.u[1]);
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint SK = (p.u[4] > 1u) ? p.u[4] : 1u;
+    const uint gx = gid.x;
+    const uint sk = gid.z;
+    if (sk >= SK) return;
+
+    const uint t0 = descs[desc_base + 0u].N >> 5;
+    const uint t1 = (n_projs > 1u) ? (descs[desc_base + 1u].N >> 5) : 0u;
+    const uint t2 = (n_projs > 2u) ? (descs[desc_base + 2u].N >> 5) : 0u;
+    uint proj_i, nt;
+    device float *Y_ptr;
+    if (gx < t0) { proj_i = 0u; nt = gx; Y_ptr = Y0; }
+    else if (gx < t0 + t1) { proj_i = 1u; nt = gx - t0; Y_ptr = Y1; }
+    else if (gx < t0 + t1 + t2) { proj_i = 2u; nt = gx - t0 - t1; Y_ptr = Y2; }
+    else { proj_i = 3u; nt = gx - t0 - t1 - t2; Y_ptr = Y3; }
+
+    const MGLinearDesc d = descs[desc_base + proj_i];
+    const int N = int(d.N);
+    const int n0 = int(nt) * 32;
+    if (n0 >= N) return;
+
+    const uint G = uint(K) >> 8;
+    const uint g0 = (sk * G) / SK;
+    const uint g1 = ((sk + 1u) * G) / SK;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    constexpr auto mdesc = matmul2d_descriptor(
+        BM, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroups<4>> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tot = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    const bool full_m = (M == BM);
+    if (full_m) {
+        for (uint g = g0; g < g1; ++g) {
+            const uint64_t tidx = nt_g + uint64_t(g);
+            const float xs_l = (lane < uint(BM)) ? x_sum[uint64_t(lane) * uint64_t(G) + uint64_t(g)] : 0.0f;
+            const float2 so_l = float2(d.wso[tidx * 32ull + uint64_t(lane)]);
+            auto mX = tX.template slice<256, BM>(int(g << 8), 0);
+            auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+            op.run(mX, tW, acc_g);
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc_g.is_valid_element(i)) continue;
+                auto idx = acc_g.get_multidimensional_index(i);
+                const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                tot[i] = fma(sy, xs, fma(sx, acc_g[i], tot[i]));
+            }
+        }
+    } else {
+        for (uint g = g0; g < g1; ++g) {
+            const uint64_t tidx = nt_g + uint64_t(g);
+            const float xs_l = (lane < uint(M)) ? x_sum[uint64_t(lane) * uint64_t(G) + uint64_t(g)] : 0.0f;
+            const float2 so_l = float2(d.wso[tidx * 32ull + uint64_t(lane)]);
+            auto mX = tX.slice(int(g << 8), 0);
+            auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+            op.run(mX, tW, acc_g);
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!acc_g.is_valid_element(i)) continue;
+                auto idx = acc_g.get_multidimensional_index(i);
+                const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                const float sx = simd_shuffle(so_l.x, ushort(idx[0]));
+                const float sy = simd_shuffle(so_l.y, ushort(idx[0]));
+                tot[i] = fma(sy, xs, fma(sx, acc_g[i], tot[i]));
+            }
+        }
+    }
+
+    if (SK == 1u) {
+        #pragma unroll
+        for (uint16_t i = 0; i < cap; ++i) {
+            if (!tot.is_valid_element(i)) continue;
+            auto idx = tot.get_multidimensional_index(i);
+            if (idx[1] < M && n0 + idx[0] < N) {
+                Y_ptr[uint64_t(idx[1]) * uint64_t(N) + uint64_t(n0 + idx[0])] = tot[i];
+            }
+        }
+        return;
+    }
+
+    const uint tile_elems = uint(BM * 32);
+    const uint64_t tile_base = uint64_t(gx) * uint64_t(SK) * uint64_t(tile_elems);
+    const uint64_t my_base = tile_base + uint64_t(sk) * uint64_t(tile_elems);
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tot.is_valid_element(i)) continue;
+        auto idx = tot.get_multidimensional_index(i);
+        PartSal[my_base + uint64_t(idx[1] * 32 + idx[0])] = tot[i];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup uint is_last[1];
+    if (tid == 0u) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        const uint prev = atomic_fetch_add_explicit(&locks[gx], 1u, memory_order_relaxed);
+        if (prev == SK - 1u) {
+            atomic_store_explicit(&locks[gx], 0u, memory_order_relaxed);
+            is_last[0] = 1u;
+        } else {
+            is_last[0] = 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (is_last[0] == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    for (uint elem = tid; elem < tile_elems; elem += 128u) {
+        const int r = int(elem >> 5);
+        const int c = int(elem & 31u);
+        if (r < M && n0 + c < N) {
+            float s = 0.0f;
+            {
+                #pragma clang fp reassociate(off)
+                for (uint k = 0u; k < SK; ++k) s = s + PartSal[tile_base + uint64_t(k) * uint64_t(tile_elems) + uint64_t(elem)];
+            }
+            Y_ptr[uint64_t(r) * uint64_t(N) + uint64_t(n0 + c)] = s;
+        }
+    }
+}
+
+template [[host_name("mg_m4_q4_multi_dec_m8")]]
+kernel void mg_m4_q4_multi_dec_t<8>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device float *,
+    device float *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template [[host_name("mg_m4_q4_multi_dec_m16")]]
+kernel void mg_m4_q4_multi_dec_t<16>(
+    device const bfloat *, device const MGLinearDesc *, device float *, device float *,
+    device float *, device float *, device const float *,
+    device coherent(device) float *, device atomic_uint *, constant MGParams &, uint3, uint, uint);
+
+template <int BM>
+kernel void mg_m4_q4_gu_dec_t(
+    device const bfloat       *X         [[buffer(0)]],
+    device const MGLinearDesc *descs     [[buffer(1)]],
+    device bfloat             *out_bf16  [[buffer(2)]],
+    device const float        *x_sum_in  [[buffer(3)]],
+    device float              *x_sum_out [[buffer(4)]],
+    constant MGParams         &p         [[buffer(11)]],
+    uint2 gid                            [[threadgroup_position_in_grid]],
+    uint sg                              [[simdgroup_index_in_threadgroup]],
+    uint lane                            [[thread_index_in_simdgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_base = p.u[3];
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    if (n0 >= N) return;
+
+    const MGLinearDesc dg = descs[desc_base];
+    const MGLinearDesc du = descs[desc_base + 1u];
+    const uint G = uint(K) >> 8;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    constexpr auto mdesc = matmul2d_descriptor(
+        BM, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<mdesc, execution_simdgroups<4>> op;
+    auto mX0 = tX.slice(0, 0);
+    auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+        (device uchar *)dg.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tg = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tu = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    const uint16_t cap = acc.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { tg[i] = 0.0f; tu[i] = 0.0f; }
+
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    const bool full_m = (M == BM);
+    if (full_m) {
+        for (uint g = 0u; g < G; ++g) {
+            const uint64_t tidx = nt_g + uint64_t(g);
+            const float xs_l = (lane < uint(BM)) ? x_sum_in[uint64_t(lane) * uint64_t(G) + uint64_t(g)] : 0.0f;
+            const float2 sog = float2(dg.wso[tidx * 32ull + uint64_t(lane)]);
+            const float2 sou = float2(du.wso[tidx * 32ull + uint64_t(lane)]);
+            auto mX = tX.template slice<256, BM>(int(g << 8), 0);
+            {
+                auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWg, acc);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    auto idx = acc.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(sog.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(sog.y, ushort(idx[0]));
+                    tg[i] = fma(sy, xs, fma(sx, acc[i], tg[i]));
+                }
+            }
+            {
+                auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWu, acc);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    auto idx = acc.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(sou.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(sou.y, ushort(idx[0]));
+                    tu[i] = fma(sy, xs, fma(sx, acc[i], tu[i]));
+                }
+            }
+        }
+    } else {
+        for (uint g = 0u; g < G; ++g) {
+            const uint64_t tidx = nt_g + uint64_t(g);
+            const float xs_l = (lane < uint(M)) ? x_sum_in[uint64_t(lane) * uint64_t(G) + uint64_t(g)] : 0.0f;
+            const float2 sog = float2(dg.wso[tidx * 32ull + uint64_t(lane)]);
+            const float2 sou = float2(du.wso[tidx * 32ull + uint64_t(lane)]);
+            auto mX = tX.slice(int(g << 8), 0);
+            {
+                auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWg, acc);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    auto idx = acc.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(sog.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(sog.y, ushort(idx[0]));
+                    tg[i] = fma(sy, xs, fma(sx, acc[i], tg[i]));
+                }
+            }
+            {
+                auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
+                    (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
+                op.run(mX, tWu, acc);
+                #pragma unroll
+                for (uint16_t i = 0; i < cap; ++i) {
+                    if (!acc.is_valid_element(i)) continue;
+                    auto idx = acc.get_multidimensional_index(i);
+                    const float xs = simd_shuffle(xs_l, ushort(idx[1]));
+                    const float sx = simd_shuffle(sou.x, ushort(idx[0]));
+                    const float sy = simd_shuffle(sou.y, ushort(idx[0]));
+                    tu[i] = fma(sy, xs, fma(sx, acc[i], tu[i]));
+                }
+            }
+        }
+    }
+
+    threadgroup bfloat sO[BM][32];
+    const float l2e = 1.4426950408889634f;
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!tg.is_valid_element(i)) continue;
+        auto idx = tg.get_multidimensional_index(i);
+        const float gv = tg[i];
+        const bool in_n = (n0 + idx[0] < N);
+        const bfloat ov = in_n ? bfloat((gv / (1.0f + fast::exp2(-gv * l2e))) * tu[i]) : bfloat(0.0f);
+        sO[idx[1]][idx[0]] = ov;
+        if (idx[1] < M && in_n) out_bf16[uint64_t(idx[1]) * uint64_t(N) + uint64_t(n0 + idx[0])] = ov;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint G32 = uint(N) >> 5;
+    for (uint r = sg; r < uint(M); r += 4u) {
+        const float s32 = simd_sum(float(sO[r][lane]));
+        if (lane == 0u) x_sum_out[uint64_t(r) * uint64_t(G32) + uint64_t(nt)] = s32;
+    }
+}
+
+template [[host_name("mg_m4_q4_gu_dec_m8")]]
+kernel void mg_m4_q4_gu_dec_t<8>(
+    device const bfloat *, device const MGLinearDesc *, device bfloat *, device const float *,
+    device float *, constant MGParams &, uint2, uint, uint);
+
+template [[host_name("mg_m4_q4_gu_dec_m16")]]
+kernel void mg_m4_q4_gu_dec_t<16>(
+    device const bfloat *, device const MGLinearDesc *, device bfloat *, device const float *,
+    device float *, constant MGParams &, uint2, uint, uint);
+
 template <int BM>
 kernel void mg_m4_q4_gemm_pf_impl(
     device const bfloat       *X     [[buffer(0)]],
@@ -839,10 +1862,9 @@ kernel void mg_m4_q4_gemm_pf_impl(
     const MGLinearDesc d = descs[desc_idx];
     const uint G = uint(K) >> 8;
     const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
-    const int M_ext = ((M + BM - 1) / BM) * BM;
 
     auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
-        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
     constexpr auto mdesc = matmul2d_descriptor(
         BM, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<mdesc, execution_simdgroups<4>> op;
@@ -851,9 +1873,9 @@ kernel void mg_m4_q4_gemm_pf_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / 128;
-    float tot[CAP];
+    auto tot = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
     const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
 
     const uint64_t nt_g = uint64_t(nt) * uint64_t(G_w);
@@ -862,11 +1884,12 @@ kernel void mg_m4_q4_gemm_pf_impl(
     if (inside_m) {
         for (uint g = 0u; g < G; ++g) {
             const uint64_t tidx = nt_g + uint64_t(g);
-            auto mX = tX.slice(int(g << 8), m0);
+            auto mX = tX.template slice<256, BM>(int(g << 8), m0);
             auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
                 (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tW, acc_g);
             device const half2 *wso = d.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc_g.is_valid_element(i)) continue;
                 auto idx = acc_g.get_multidimensional_index(i);
@@ -883,20 +1906,23 @@ kernel void mg_m4_q4_gemm_pf_impl(
                 (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tW, acc_g);
             device const half2 *wso = d.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc_g.is_valid_element(i)) continue;
                 auto idx = acc_g.get_multidimensional_index(i);
                 const int gm = m0 + idx[1];
-                const float xs = (gm < M) ? x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)] : 0.0f;
-                const float2 so = float2(wso[idx[0]]);
-                tot[i] = fma(so.y, xs, fma(so.x, acc_g[i], tot[i]));
+                if (gm < M) {
+                    const float xs = x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)];
+                    const float2 so = float2(wso[idx[0]]);
+                    tot[i] = fma(so.y, xs, fma(so.x, acc_g[i], tot[i]));
+                }
             }
         }
     }
 
     for (uint16_t i = 0; i < cap; ++i) {
-        if (!acc_g.is_valid_element(i)) continue;
-        auto idx = acc_g.get_multidimensional_index(i);
+        if (!tot.is_valid_element(i)) continue;
+        auto idx = tot.get_multidimensional_index(i);
         const int gm = m0 + idx[1];
         if (!inside_m && gm >= M) continue;
         float v = tot[i];
@@ -959,10 +1985,9 @@ kernel void mg_m4_q4_multi_pf_impl(
     if (n0 >= N) return;
 
     const uint G = uint(K) >> 8;
-    const int M_ext = ((M + BM - 1) / BM) * BM;
 
     auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
-        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
     constexpr auto mdesc = matmul2d_descriptor(
         BM, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<mdesc, execution_simdgroups<4>> op;
@@ -971,9 +1996,9 @@ kernel void mg_m4_q4_multi_pf_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)d.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc_g = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / 128;
-    float tot[CAP];
+    auto tot = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
     const uint16_t cap = acc_g.get_capacity();
+    #pragma unroll
     for (uint16_t i = 0; i < cap; ++i) tot[i] = 0.0f;
 
     const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
@@ -982,11 +2007,12 @@ kernel void mg_m4_q4_multi_pf_impl(
     if (inside_m) {
         for (uint g = 0u; g < G; ++g) {
             const uint64_t tidx = nt_g + uint64_t(g);
-            auto mX = tX.slice(int(g << 8), m0);
+            auto mX = tX.template slice<256, BM>(int(g << 8), m0);
             auto tW = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
                 (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tW, acc_g);
             device const half2 *wso = d.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc_g.is_valid_element(i)) continue;
                 auto idx = acc_g.get_multidimensional_index(i);
@@ -1003,20 +2029,23 @@ kernel void mg_m4_q4_multi_pf_impl(
                 (device uchar *)(d.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tW, acc_g);
             device const half2 *wso = d.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc_g.is_valid_element(i)) continue;
                 auto idx = acc_g.get_multidimensional_index(i);
                 const int gm = m0 + idx[1];
-                const float xs = (gm < M) ? x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)] : 0.0f;
-                const float2 so = float2(wso[idx[0]]);
-                tot[i] = fma(so.y, xs, fma(so.x, acc_g[i], tot[i]));
+                if (gm < M) {
+                    const float xs = x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)];
+                    const float2 so = float2(wso[idx[0]]);
+                    tot[i] = fma(so.y, xs, fma(so.x, acc_g[i], tot[i]));
+                }
             }
         }
     }
 
     for (uint16_t i = 0; i < cap; ++i) {
-        if (!acc_g.is_valid_element(i)) continue;
-        auto idx = acc_g.get_multidimensional_index(i);
+        if (!tot.is_valid_element(i)) continue;
+        auto idx = tot.get_multidimensional_index(i);
         const int gm = m0 + idx[1];
         if (!inside_m && gm >= M) continue;
         Y_ptr[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = tot[i];
@@ -1055,10 +2084,9 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
     const MGLinearDesc dg = descs[desc_base];
     const MGLinearDesc du = descs[desc_base + 1u];
     const uint G = uint(K) >> 8;
-    const int M_ext = ((M + BM - 1) / BM) * BM;
 
     auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
-        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
     constexpr auto mdesc = matmul2d_descriptor(
         BM, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
     matmul2d<mdesc, execution_simdgroups<4>> op;
@@ -1067,9 +2095,10 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
     auto tW0 = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
         (device uchar *)dg.wp, dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
     auto acc = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
-    constexpr uint16_t CAP = (BM * 32) / 128;
-    float tg[CAP], tu[CAP];
+    auto tg = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
+    auto tu = op.template get_destination_cooperative_tensor<decltype(mX0), decltype(tW0), float>();
     const uint16_t cap = acc.get_capacity();
+    #pragma unroll
     for (uint16_t i = 0; i < cap; ++i) { tg[i] = 0.0f; tu[i] = 0.0f; }
 
     const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
@@ -1078,11 +2107,12 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
     if (inside_m) {
         for (uint g = 0u; g < G; ++g) {
             const uint64_t tidx = nt_g + uint64_t(g);
-            auto mX = tX.slice(int(g << 8), m0);
+            auto mX = tX.template slice<256, BM>(int(g << 8), m0);
             auto tWg = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
                 (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tWg, acc);
             device const half2 *wsog = dg.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc.is_valid_element(i)) continue;
                 auto idx = acc.get_multidimensional_index(i);
@@ -1094,6 +2124,7 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
                 (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tWu, acc);
             device const half2 *wsou = du.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc.is_valid_element(i)) continue;
                 auto idx = acc.get_multidimensional_index(i);
@@ -1110,33 +2141,39 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl(
                 (device uchar *)(dg.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tWg, acc);
             device const half2 *wsog = dg.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc.is_valid_element(i)) continue;
                 auto idx = acc.get_multidimensional_index(i);
                 const int gm = m0 + idx[1];
-                const float xs = (gm < M) ? x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)] : 0.0f;
-                const float2 sog = float2(wsog[idx[0]]);
-                tg[i] = fma(sog.y, xs, fma(sog.x, acc[i], tg[i]));
+                if (gm < M) {
+                    const float xs = x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)];
+                    const float2 sog = float2(wsog[idx[0]]);
+                    tg[i] = fma(sog.y, xs, fma(sog.x, acc[i], tg[i]));
+                }
             }
             auto tWu = tensor<device metal::uint4b_format, dextents<int32_t, 2>, tensor_inline>(
                 (device uchar *)(du.wp + tidx * 4096ull), dextents<int32_t, 2>(256, 32), array<int32_t, 2>{1, 256});
             op.run(mX, tWu, acc);
             device const half2 *wsou = du.wso + tidx * 32ull;
+            #pragma unroll
             for (uint16_t i = 0; i < cap; ++i) {
                 if (!acc.is_valid_element(i)) continue;
                 auto idx = acc.get_multidimensional_index(i);
                 const int gm = m0 + idx[1];
-                const float xs = (gm < M) ? x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)] : 0.0f;
-                const float2 sou = float2(wsou[idx[0]]);
-                tu[i] = fma(sou.y, xs, fma(sou.x, acc[i], tu[i]));
+                if (gm < M) {
+                    const float xs = x_sum[uint64_t(gm) * uint64_t(G) + uint64_t(g)];
+                    const float2 sou = float2(wsou[idx[0]]);
+                    tu[i] = fma(sou.y, xs, fma(sou.x, acc[i], tu[i]));
+                }
             }
         }
     }
 
     const float l2e = 1.4426950408889634f;
     for (uint16_t i = 0; i < cap; ++i) {
-        if (!acc.is_valid_element(i)) continue;
-        auto idx = acc.get_multidimensional_index(i);
+        if (!tg.is_valid_element(i)) continue;
+        auto idx = tg.get_multidimensional_index(i);
         const int gm = m0 + idx[1];
         if (!inside_m && gm >= M) continue;
         const float gv = tg[i];
@@ -1155,18 +2192,7 @@ kernel void mg_m4_q4_gate_up_swiglu_pf_impl<64>(
     device const bfloat *, device const MGLinearDesc *, device bfloat *, device const float *,
     constant MGParams &, uint2);
 
-inline void m4_deq32_to_tg_half(uint4 packed, half sc, half off, threadgroup half *dst) {
-    const uint ws[4] = {packed.x, packed.y, packed.z, packed.w};
-    threadgroup half4 *d4 = reinterpret_cast<threadgroup half4 *>(dst);
-    #pragma unroll
-    for (uint w = 0u; w < 4u; ++w) {
-        const uint u = ws[w];
-        d4[w * 2u + 0u] = fma(half4(half(u & 15u), half((u >> 4) & 15u), half((u >> 8) & 15u), half((u >> 12) & 15u)), sc, off);
-        d4[w * 2u + 1u] = fma(half4(half((u >> 16) & 15u), half((u >> 20) & 15u), half((u >> 24) & 15u), half((u >> 28) & 15u)), sc, off);
-    }
-}
-
-#define M4_STAGED_KLOOP(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0, B1, OP, ACC, ROW, SUB) \
+#define M4_STAGED_KLOOP_STATIC(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0, B1, OP, ACC, ROW, SUB) \
     do { \
         uint4 p_cur = *reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB) * 16ull); \
         for (uint g = 0u; g < (G_CNT); ++g) { \
@@ -1189,6 +2215,136 @@ inline void m4_deq32_to_tg_half(uint4 packed, half sc, half off, threadgroup hal
             threadgroup_barrier(mem_flags::mem_threadgroup); \
             if (g + 1u < (G_CNT)) p_cur = *reinterpret_cast<device const uint4 *>(gwp + 4096ull); \
             { auto sX3 = (T_X).template slice<64, 32>(kbase + 192, (M0)); (OP).run(sX3, (B1), (ACC)); } \
+        } \
+    } while (0)
+
+#define M4_STAGED_KLOOP_DYN(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0, B1, OP, ACC, ROW, SUB) \
+    do { \
+        uint4 p_cur = *reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB) * 16ull); \
+        for (uint g = 0u; g < (G_CNT); ++g) { \
+            const half2 so = (BASE_WSO)[uint64_t(g) * 32ull]; \
+            device const uchar *gwp = (BASE_WP) + uint64_t(g) * 4096ull + uint64_t(SUB) * 16ull; \
+            const int kbase = int(g << 8); \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 32ull); \
+            { auto sX0 = (T_X).slice(kbase + 0, (M0)); (OP).run(sX0, (B0), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 2048u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 64ull); \
+            { auto sX1 = (T_X).slice(kbase + 64, (M0)); (OP).run(sX1, (B1), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 96ull); \
+            { auto sX2 = (T_X).slice(kbase + 128, (M0)); (OP).run(sX2, (B0), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 2048u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (g + 1u < (G_CNT)) p_cur = *reinterpret_cast<device const uint4 *>(gwp + 4096ull); \
+            { auto sX3 = (T_X).slice(kbase + 192, (M0)); (OP).run(sX3, (B1), (ACC)); } \
+        } \
+    } while (0)
+
+#define M4_STAGED_N64_2ACC_STATIC(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0A, B0B, B1A, B1B, OP, ACC0, ACC1, ROW, SUB, HAS1) \
+    do { \
+        uint4 p_cur = *reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB) * 16ull); \
+        for (uint g = 0u; g < (G_CNT); ++g) { \
+            const half2 so = (BASE_WSO)[uint64_t(g) * 32ull]; \
+            device const uchar *gwp = (BASE_WP) + uint64_t(g) * 4096ull + uint64_t(SUB) * 16ull; \
+            const int kbase = int(g << 8); \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 32ull); \
+            { auto sX0 = (T_X).template slice<64, 32>(kbase + 0, (M0)); (OP).run(sX0, (B0A), (ACC0)); if (HAS1) (OP).run(sX0, (B0B), (ACC1)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 64ull); \
+            { auto sX1 = (T_X).template slice<64, 32>(kbase + 64, (M0)); (OP).run(sX1, (B1A), (ACC0)); if (HAS1) (OP).run(sX1, (B1B), (ACC1)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 96ull); \
+            { auto sX2 = (T_X).template slice<64, 32>(kbase + 128, (M0)); (OP).run(sX2, (B0A), (ACC0)); if (HAS1) (OP).run(sX2, (B0B), (ACC1)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (g + 1u < (G_CNT)) p_cur = *reinterpret_cast<device const uint4 *>(gwp + 4096ull); \
+            { auto sX3 = (T_X).template slice<64, 32>(kbase + 192, (M0)); (OP).run(sX3, (B1A), (ACC0)); if (HAS1) (OP).run(sX3, (B1B), (ACC1)); } \
+        } \
+    } while (0)
+
+#define M4_STAGED_N64_2ACC_DYN(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0A, B0B, B1A, B1B, OP, ACC0, ACC1, ROW, SUB, HAS1) \
+    do { \
+        uint4 p_cur = *reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB) * 16ull); \
+        for (uint g = 0u; g < (G_CNT); ++g) { \
+            const half2 so = (BASE_WSO)[uint64_t(g) * 32ull]; \
+            device const uchar *gwp = (BASE_WP) + uint64_t(g) * 4096ull + uint64_t(SUB) * 16ull; \
+            const int kbase = int(g << 8); \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 32ull); \
+            { auto sX0 = (T_X).slice(kbase + 0, (M0)); (OP).run(sX0, (B0A), (ACC0)); if (HAS1) (OP).run(sX0, (B0B), (ACC1)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 64ull); \
+            { auto sX1 = (T_X).slice(kbase + 64, (M0)); (OP).run(sX1, (B1A), (ACC0)); if (HAS1) (OP).run(sX1, (B1B), (ACC1)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 96ull); \
+            { auto sX2 = (T_X).slice(kbase + 128, (M0)); (OP).run(sX2, (B0A), (ACC0)); if (HAS1) (OP).run(sX2, (B0B), (ACC1)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (g + 1u < (G_CNT)) p_cur = *reinterpret_cast<device const uint4 *>(gwp + 4096ull); \
+            { auto sX3 = (T_X).slice(kbase + 192, (M0)); (OP).run(sX3, (B1A), (ACC0)); if (HAS1) (OP).run(sX3, (B1B), (ACC1)); } \
+        } \
+    } while (0)
+
+#define M4_STAGED_N64_1ACC_STATIC(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0, B1, OP, ACC, ROW, SUB) \
+    do { \
+        uint4 p_cur = *reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB) * 16ull); \
+        for (uint g = 0u; g < (G_CNT); ++g) { \
+            const half2 so = (BASE_WSO)[uint64_t(g) * 32ull]; \
+            device const uchar *gwp = (BASE_WP) + uint64_t(g) * 4096ull + uint64_t(SUB) * 16ull; \
+            const int kbase = int(g << 8); \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 32ull); \
+            { auto sX0 = (T_X).template slice<64, 32>(kbase + 0, (M0)); (OP).run(sX0, (B0), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 64ull); \
+            { auto sX1 = (T_X).template slice<64, 32>(kbase + 64, (M0)); (OP).run(sX1, (B1), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 96ull); \
+            { auto sX2 = (T_X).template slice<64, 32>(kbase + 128, (M0)); (OP).run(sX2, (B0), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (g + 1u < (G_CNT)) p_cur = *reinterpret_cast<device const uint4 *>(gwp + 4096ull); \
+            { auto sX3 = (T_X).template slice<64, 32>(kbase + 192, (M0)); (OP).run(sX3, (B1), (ACC)); } \
+        } \
+    } while (0)
+
+#define M4_STAGED_N64_1ACC_DYN(T_X, M0, BASE_WP, BASE_WSO, G_CNT, STAGE, B0, B1, OP, ACC, ROW, SUB) \
+    do { \
+        uint4 p_cur = *reinterpret_cast<device const uint4 *>((BASE_WP) + uint64_t(SUB) * 16ull); \
+        for (uint g = 0u; g < (G_CNT); ++g) { \
+            const half2 so = (BASE_WSO)[uint64_t(g) * 32ull]; \
+            device const uchar *gwp = (BASE_WP) + uint64_t(g) * 4096ull + uint64_t(SUB) * 16ull; \
+            const int kbase = int(g << 8); \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 32ull); \
+            { auto sX0 = (T_X).slice(kbase + 0, (M0)); (OP).run(sX0, (B0), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 64ull); \
+            { auto sX1 = (T_X).slice(kbase + 64, (M0)); (OP).run(sX1, (B1), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            p_cur = *reinterpret_cast<device const uint4 *>(gwp + 96ull); \
+            { auto sX2 = (T_X).slice(kbase + 128, (M0)); (OP).run(sX2, (B0), (ACC)); } \
+            m4_deq32_to_tg_half(p_cur, so.x, so.y, (STAGE) + 4096u + (ROW) * 64u + (SUB) * 32u); \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (g + 1u < (G_CNT)) p_cur = *reinterpret_cast<device const uint4 *>(gwp + 4096ull); \
+            { auto sX3 = (T_X).slice(kbase + 192, (M0)); (OP).run(sX3, (B1), (ACC)); } \
         } \
     } while (0)
 
@@ -1215,8 +2371,8 @@ kernel void mg_m4_q4_staged_gemm_m64(
     const MGLinearDesc d = descs[desc_idx];
     const uint G = uint(K) >> 8;
     const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
-    const int M_ext = ((M + 63) / 64) * 64;
     const bool sg_active = (m0 < M);
+    const bool full_tg = (m0_tg + 64 <= M);
     const int m0_safe = sg_active ? m0 : m0_tg;
 
     threadgroup half stage[2 * 32 * 64];
@@ -1235,16 +2391,18 @@ kernel void mg_m4_q4_staged_gemm_m64(
 
     if (x_is_f16_s8 != 0u) {
         auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-            (device half *)X_raw, dextents<int32_t, 2>(K, M_ext));
-        auto a0 = tX.template slice<64, 32>(0, m0_safe);
+            (device half *)X_raw, dextents<int32_t, 2>(K, M));
+        auto a0 = tX.slice(0, m0_safe);
         auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
         const uint16_t cap = acc.get_capacity();
         #pragma unroll
         for (uint16_t i = 0; i < cap; ++i) acc[i] = 0.0f;
-        M4_STAGED_KLOOP(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+        if (full_tg) M4_STAGED_KLOOP_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+        else M4_STAGED_KLOOP_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
         if (!sg_active) return;
         const bool inside_m = (m0 + 32 <= M);
         for (uint16_t i = 0; i < cap; ++i) {
+            if (!acc.is_valid_element(i)) continue;
             auto idx = acc.get_multidimensional_index(i);
             const int gm = m0 + idx[1];
             if (!inside_m && gm >= M) continue;
@@ -1252,21 +2410,166 @@ kernel void mg_m4_q4_staged_gemm_m64(
         }
     } else {
         auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
-            (device bfloat *)X_raw, dextents<int32_t, 2>(K, M_ext));
-        auto a0 = tX.template slice<64, 32>(0, m0_safe);
+            (device bfloat *)X_raw, dextents<int32_t, 2>(K, M));
+        auto a0 = tX.slice(0, m0_safe);
         auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
         const uint16_t cap = acc.get_capacity();
         #pragma unroll
         for (uint16_t i = 0; i < cap; ++i) acc[i] = 0.0f;
-        M4_STAGED_KLOOP(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+        if (full_tg) M4_STAGED_KLOOP_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+        else M4_STAGED_KLOOP_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
         if (!sg_active) return;
         const bool inside_m = (m0 + 32 <= M);
         for (uint16_t i = 0; i < cap; ++i) {
+            if (!acc.is_valid_element(i)) continue;
             auto idx = acc.get_multidimensional_index(i);
             const int gm = m0 + idx[1];
             if (!inside_m && gm >= M) continue;
             Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = acc[i];
         }
+    }
+}
+
+kernel void mg_m4_q4_staged_gemm_m128_n64(
+    device const bfloat       *X     [[buffer(0)]],
+    device const MGLinearDesc *descs [[buffer(1)]],
+    device float              *Y     [[buffer(2)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint2 gid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_idx = p.u[3];
+    const uint nt_base = gid.x * 2u;
+    const int n0 = int(nt_base) * 32;
+    const int m0_tg = int(gid.y) * 128;
+    const int m0 = m0_tg + int(sg) * 32;
+    if (m0_tg >= M || n0 >= N) return;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = uint(K) >> 8;
+    const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
+    const bool has1 = (n0 + 32 < N);
+    const bool sg_active = (m0 < M);
+    const bool full_tg = (m0_tg + 128 <= M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup half stage[2 * 64 * 64];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0a(stage,        dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0b(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1a(stage + 4096, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1b(stage + 6144, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0a = bt0a.template slice<64, 32>(0, 0);
+    auto b0b = bt0b.template slice<64, 32>(0, 0);
+    auto b1a = bt1a.template slice<64, 32>(0, 0);
+    auto b1b = bt1b.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto a0 = tX.slice(0, m0_safe);
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0a), float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0b), float>();
+    const uint16_t cap = acc0.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { acc0[i] = 0.0f; acc1[i] = 0.0f; }
+
+    const uint row = tid >> 1;
+    const uint sub = tid & 1u;
+    const uint n_sub = row >> 5;
+    const uint n_loc = row & 31u;
+    const uint nt_me = nt_base + (has1 ? n_sub : 0u);
+    const uint64_t nt_g = uint64_t(nt_me) * uint64_t(G_w);
+    device const uchar *base_wp = d.wp + nt_g * 4096ull + uint64_t(n_loc) * 128ull;
+    device const half2 *base_wso = d.wso + nt_g * 32ull + uint64_t(n_loc);
+
+    if (full_tg) M4_STAGED_N64_2ACC_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0a, b0b, b1a, b1b, op, acc0, acc1, row, sub, has1);
+    else M4_STAGED_N64_2ACC_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0a, b0b, b1a, b1b, op, acc0, acc1, row, sub, has1);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + 32 <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc0.is_valid_element(i)) continue;
+        auto idx = acc0.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = acc0[i];
+        if (has1) Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + 32 + idx[0])] = acc1[i];
+    }
+}
+
+kernel void mg_m4_q4_staged_gemm_m64_n64(
+    device const bfloat       *X     [[buffer(0)]],
+    device const MGLinearDesc *descs [[buffer(1)]],
+    device float              *Y     [[buffer(2)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint2 gid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_idx = p.u[3];
+    const uint nt_base = gid.x * 2u;
+    const int n0_tg = int(nt_base) * 32;
+    const int m0_tg = int(gid.y) * 64;
+    if (m0_tg >= M || n0_tg >= N) return;
+
+    const uint sg_m = sg >> 1;
+    const uint sg_n = sg & 1u;
+    const int m0 = m0_tg + int(sg_m) * 32;
+    const int n0 = n0_tg + int(sg_n) * 32;
+
+    const MGLinearDesc d = descs[desc_idx];
+    const uint G = uint(K) >> 8;
+    const uint G_w = (p.u[7] != 0u) ? p.u[7] : G;
+    const bool has1 = (n0_tg + 32 < N);
+    const bool sg_active = (m0 < M) && (n0 < N);
+    const bool full_tg = (m0_tg + 64 <= M);
+    const int m0_safe = (m0 < M) ? m0 : m0_tg;
+
+    threadgroup half stage[2 * 64 * 64];
+    const uint st_n_off = (has1 ? sg_n : 0u) * 2048u;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0(stage + st_n_off,        dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1(stage + 4096u + st_n_off, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0 = bt0.template slice<64, 32>(0, 0);
+    auto b1 = bt1.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto a0 = tX.slice(0, m0_safe);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t cap = acc.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) acc[i] = 0.0f;
+
+    const uint row = tid >> 1;
+    const uint sub = tid & 1u;
+    const uint n_sub = row >> 5;
+    const uint n_loc = row & 31u;
+    const uint nt_me = nt_base + (has1 ? n_sub : 0u);
+    const uint64_t nt_g = uint64_t(nt_me) * uint64_t(G_w);
+    device const uchar *base_wp = d.wp + nt_g * 4096ull + uint64_t(n_loc) * 128ull;
+    device const half2 *base_wso = d.wso + nt_g * 32ull + uint64_t(n_loc);
+
+    if (full_tg) M4_STAGED_N64_1ACC_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+    else M4_STAGED_N64_1ACC_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + 32 <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        Y[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = acc[i];
     }
 }
 
@@ -1297,15 +2600,10 @@ kernel void mg_m4_q4_staged_multi_m64(
 
     uint proj_i, nt;
     device float *Y_ptr;
-    if (gx < t0) {
-        proj_i = 0u; nt = gx; Y_ptr = Y0;
-    } else if (gx < t0 + t1) {
-        proj_i = 1u; nt = gx - t0; Y_ptr = Y1;
-    } else if (gx < t0 + t1 + t2) {
-        proj_i = 2u; nt = gx - t0 - t1; Y_ptr = Y2;
-    } else {
-        proj_i = 3u; nt = gx - t0 - t1 - t2; Y_ptr = Y3;
-    }
+    if (gx < t0) { proj_i = 0u; nt = gx; Y_ptr = Y0; }
+    else if (gx < t0 + t1) { proj_i = 1u; nt = gx - t0; Y_ptr = Y1; }
+    else if (gx < t0 + t1 + t2) { proj_i = 2u; nt = gx - t0 - t1; Y_ptr = Y2; }
+    else { proj_i = 3u; nt = gx - t0 - t1 - t2; Y_ptr = Y3; }
 
     const MGLinearDesc d = descs[desc_base + proj_i];
     const int N = int(d.N);
@@ -1313,12 +2611,13 @@ kernel void mg_m4_q4_staged_multi_m64(
     if (n0 >= N) return;
 
     const uint G = uint(K) >> 8;
-    const int M_ext = ((M + 63) / 64) * 64;
     const bool sg_active = (m0 < M);
+    const bool full_tg = (m0_tg + 64 <= M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
 
     threadgroup half stage[2 * 32 * 64];
     auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
-        (device bfloat *)X, dextents<int32_t, 2>(K, M_ext));
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0(stage, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
     tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
     auto b0 = bt0.template slice<64, 32>(0, 0);
@@ -1326,8 +2625,7 @@ kernel void mg_m4_q4_staged_multi_m64(
 
     constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
-    const int m0_safe = sg_active ? m0 : m0_tg;
-    auto a0 = tX.template slice<64, 32>(0, m0_safe);
+    auto a0 = tX.slice(0, m0_safe);
     auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
     const uint16_t cap = acc.get_capacity();
     #pragma unroll
@@ -1339,11 +2637,13 @@ kernel void mg_m4_q4_staged_multi_m64(
     device const uchar *base_wp = d.wp + nt_g * 4096ull + uint64_t(row) * 128ull;
     device const half2 *base_wso = d.wso + nt_g * 32ull + uint64_t(row);
 
-    M4_STAGED_KLOOP(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+    if (full_tg) M4_STAGED_KLOOP_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+    else M4_STAGED_KLOOP_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
 
     if (!sg_active) return;
     const bool inside_m = (m0 + 32 <= M);
     for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
         auto idx = acc.get_multidimensional_index(i);
         const int gm = m0 + idx[1];
         if (!inside_m && gm >= M) continue;
@@ -1351,4 +2651,537 @@ kernel void mg_m4_q4_staged_multi_m64(
     }
 }
 
-#undef M4_STAGED_KLOOP
+kernel void mg_m4_q4_staged_multi_m128_n64(
+    device const bfloat       *X     [[buffer(0)]],
+    device const MGLinearDesc *descs [[buffer(1)]],
+    device float              *Y0    [[buffer(2)]],
+    device float              *Y1    [[buffer(3)]],
+    device float              *Y2    [[buffer(4)]],
+    device float              *Y3    [[buffer(5)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint2 gid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    const int M = int(p.u[0]);
+    const int K = int(p.u[1]);
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint gx = gid.x;
+    const int m0_tg = int(gid.y) * 128;
+    const int m0 = m0_tg + int(sg) * 32;
+    if (m0_tg >= M) return;
+
+    const uint t0 = descs[desc_base + 0u].N >> 6;
+    const uint t1 = (n_projs > 1u) ? (descs[desc_base + 1u].N >> 6) : 0u;
+    const uint t2 = (n_projs > 2u) ? (descs[desc_base + 2u].N >> 6) : 0u;
+
+    uint proj_i, nt64;
+    device float *Y_ptr;
+    if (gx < t0) { proj_i = 0u; nt64 = gx; Y_ptr = Y0; }
+    else if (gx < t0 + t1) { proj_i = 1u; nt64 = gx - t0; Y_ptr = Y1; }
+    else if (gx < t0 + t1 + t2) { proj_i = 2u; nt64 = gx - t0 - t1; Y_ptr = Y2; }
+    else { proj_i = 3u; nt64 = gx - t0 - t1 - t2; Y_ptr = Y3; }
+
+    const MGLinearDesc d = descs[desc_base + proj_i];
+    const int N = int(d.N);
+    const uint nt_base = nt64 * 2u;
+    const int n0 = int(nt_base) * 32;
+    if (n0 >= N) return;
+
+    const uint G = uint(K) >> 8;
+    const bool has1 = (n0 + 32 < N);
+    const bool sg_active = (m0 < M);
+    const bool full_tg = (m0_tg + 128 <= M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup half stage[2 * 64 * 64];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0a(stage,        dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0b(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1a(stage + 4096, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1b(stage + 6144, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0a = bt0a.template slice<64, 32>(0, 0);
+    auto b0b = bt0b.template slice<64, 32>(0, 0);
+    auto b1a = bt1a.template slice<64, 32>(0, 0);
+    auto b1b = bt1b.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto a0 = tX.slice(0, m0_safe);
+    auto acc0 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0a), float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0b), float>();
+    const uint16_t cap = acc0.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { acc0[i] = 0.0f; acc1[i] = 0.0f; }
+
+    const uint row = tid >> 1;
+    const uint sub = tid & 1u;
+    const uint n_sub = row >> 5;
+    const uint n_loc = row & 31u;
+    const uint nt_me = nt_base + (has1 ? n_sub : 0u);
+    const uint64_t nt_g = uint64_t(nt_me) * uint64_t(G);
+    device const uchar *base_wp = d.wp + nt_g * 4096ull + uint64_t(n_loc) * 128ull;
+    device const half2 *base_wso = d.wso + nt_g * 32ull + uint64_t(n_loc);
+
+    if (full_tg) M4_STAGED_N64_2ACC_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0a, b0b, b1a, b1b, op, acc0, acc1, row, sub, has1);
+    else M4_STAGED_N64_2ACC_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0a, b0b, b1a, b1b, op, acc0, acc1, row, sub, has1);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + 32 <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc0.is_valid_element(i)) continue;
+        auto idx = acc0.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        Y_ptr[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = acc0[i];
+        if (has1) Y_ptr[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + 32 + idx[0])] = acc1[i];
+    }
+}
+
+kernel void mg_m4_q4_staged_multi_m64_n64(
+    device const bfloat       *X     [[buffer(0)]],
+    device const MGLinearDesc *descs [[buffer(1)]],
+    device float              *Y0    [[buffer(2)]],
+    device float              *Y1    [[buffer(3)]],
+    device float              *Y2    [[buffer(4)]],
+    device float              *Y3    [[buffer(5)]],
+    constant MGParams         &p     [[buffer(11)]],
+    uint2 gid                        [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg                          [[simdgroup_index_in_threadgroup]])
+{
+    const int M = int(p.u[0]);
+    const int K = int(p.u[1]);
+    const uint n_projs = p.u[2];
+    const uint desc_base = p.u[3];
+    const uint gx = gid.x;
+    const int m0_tg = int(gid.y) * 64;
+    if (m0_tg >= M) return;
+
+    const uint t0 = descs[desc_base + 0u].N >> 6;
+    const uint t1 = (n_projs > 1u) ? (descs[desc_base + 1u].N >> 6) : 0u;
+    const uint t2 = (n_projs > 2u) ? (descs[desc_base + 2u].N >> 6) : 0u;
+
+    uint proj_i, nt64;
+    device float *Y_ptr;
+    if (gx < t0) { proj_i = 0u; nt64 = gx; Y_ptr = Y0; }
+    else if (gx < t0 + t1) { proj_i = 1u; nt64 = gx - t0; Y_ptr = Y1; }
+    else if (gx < t0 + t1 + t2) { proj_i = 2u; nt64 = gx - t0 - t1; Y_ptr = Y2; }
+    else { proj_i = 3u; nt64 = gx - t0 - t1 - t2; Y_ptr = Y3; }
+
+    const MGLinearDesc d = descs[desc_base + proj_i];
+    const int N = int(d.N);
+    const uint nt_base = nt64 * 2u;
+    const int n0_tg = int(nt_base) * 32;
+    if (n0_tg >= N) return;
+
+    const uint sg_m = sg >> 1;
+    const uint sg_n = sg & 1u;
+    const int m0 = m0_tg + int(sg_m) * 32;
+    const int n0 = n0_tg + int(sg_n) * 32;
+
+    const uint G = uint(K) >> 8;
+    const bool has1 = (n0_tg + 32 < N);
+    const bool sg_active = (m0 < M) && (n0 < N);
+    const bool full_tg = (m0_tg + 64 <= M);
+    const int m0_safe = (m0 < M) ? m0 : m0_tg;
+
+    threadgroup half stage[2 * 64 * 64];
+    const uint st_n_off = (has1 ? sg_n : 0u) * 2048u;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0(stage + st_n_off,         dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1(stage + 4096u + st_n_off, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0 = bt0.template slice<64, 32>(0, 0);
+    auto b1 = bt1.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto a0 = tX.slice(0, m0_safe);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t cap = acc.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) acc[i] = 0.0f;
+
+    const uint row = tid >> 1;
+    const uint sub = tid & 1u;
+    const uint n_sub = row >> 5;
+    const uint n_loc = row & 31u;
+    const uint nt_me = nt_base + (has1 ? n_sub : 0u);
+    const uint64_t nt_g = uint64_t(nt_me) * uint64_t(G);
+    device const uchar *base_wp = d.wp + nt_g * 4096ull + uint64_t(n_loc) * 128ull;
+    device const half2 *base_wso = d.wso + nt_g * 32ull + uint64_t(n_loc);
+
+    if (full_tg) M4_STAGED_N64_1ACC_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+    else M4_STAGED_N64_1ACC_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0, b1, op, acc, row, sub);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + 32 <= M);
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        auto idx = acc.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        Y_ptr[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] = acc[i];
+    }
+}
+
+kernel void mg_m4_q4_staged_gu_m128(
+    device const bfloat       *X        [[buffer(0)]],
+    device const MGLinearDesc *descs    [[buffer(1)]],
+    device bfloat             *out_bf16 [[buffer(2)]],
+    constant MGParams         &p        [[buffer(11)]],
+    uint2 gid                           [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_base = p.u[3];
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    const int m0_tg = int(gid.y) * 128;
+    const int m0 = m0_tg + int(sg) * 32;
+    if (m0_tg >= M || n0 >= N) return;
+
+    const MGLinearDesc dg = descs[desc_base];
+    const MGLinearDesc du = descs[desc_base + 1u];
+    const uint G = uint(K) >> 8;
+    const bool sg_active = (m0 < M);
+    const bool full_tg = (m0_tg + 128 <= M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup half stage[2 * 2 * 32 * 64];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0g(stage,        dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0u(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1g(stage + 4096, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1u(stage + 6144, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0g = bt0g.template slice<64, 32>(0, 0);
+    auto b0u = bt0u.template slice<64, 32>(0, 0);
+    auto b1g = bt1g.template slice<64, 32>(0, 0);
+    auto b1u = bt1u.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto a0 = tX.slice(0, m0_safe);
+    auto accG = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0g), float>();
+    auto accU = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0u), float>();
+    const uint16_t cap = accG.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { accG[i] = 0.0f; accU[i] = 0.0f; }
+
+    const uint is_up = tid >> 6;
+    const uint ltid = tid & 63u;
+    const uint row = ltid >> 1;
+    const uint sub = ltid & 1u;
+    const uint st_row = is_up * 32u + row;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    device const uchar *base_wp = ((is_up != 0u) ? du.wp : dg.wp) + nt_g * 4096ull + uint64_t(row) * 128ull;
+    device const half2 *base_wso = ((is_up != 0u) ? du.wso : dg.wso) + nt_g * 32ull + uint64_t(row);
+
+    if (full_tg) M4_STAGED_N64_2ACC_STATIC(tX, m0_safe, base_wp, base_wso, G, stage, b0g, b0u, b1g, b1u, op, accG, accU, st_row, sub, true);
+    else M4_STAGED_N64_2ACC_DYN(tX, m0_safe, base_wp, base_wso, G, stage, b0g, b0u, b1g, b1u, op, accG, accU, st_row, sub, true);
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + 32 <= M);
+    const float l2e = 1.4426950408889634f;
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!accG.is_valid_element(i)) continue;
+        auto idx = accG.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        const float gv = accG[i];
+        out_bf16[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] =
+            bfloat((gv / (1.0f + fast::exp2(-gv * l2e))) * accU[i]);
+    }
+}
+
+kernel void mg_m4_q4_staged_gu_m64(
+    device const bfloat       *X        [[buffer(0)]],
+    device const MGLinearDesc *descs    [[buffer(1)]],
+    device bfloat             *out_bf16 [[buffer(2)]],
+    constant MGParams         &p        [[buffer(11)]],
+    uint2 gid                           [[threadgroup_position_in_grid]],
+    uint tid                            [[thread_index_in_threadgroup]],
+    uint sg                             [[simdgroup_index_in_threadgroup]])
+{
+    const int M = int(p.u[0]);
+    const int N = int(p.u[1]);
+    const int K = int(p.u[2]);
+    const uint desc_base = p.u[3];
+    const uint nt = gid.x;
+    const int n0 = int(nt) * 32;
+    const int m0_tg = int(gid.y) * 64;
+    const int m0 = m0_tg + int(sg) * 32;
+    if (m0_tg >= M || n0 >= N) return;
+
+    const MGLinearDesc dg = descs[desc_base];
+    const MGLinearDesc du = descs[desc_base + 1u];
+    const uint G = uint(K) >> 8;
+    const bool sg_active = (m0 < M);
+    const bool full_tg = (m0_tg + 64 <= M);
+    const int m0_safe = sg_active ? m0 : m0_tg;
+
+    threadgroup half stage[2 * 32 * 64];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt0(stage,        dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> bt1(stage + 2048, dextents<int32_t, 2>(64, 32), array<int32_t, 2>{1, 64});
+    auto b0 = bt0.template slice<64, 32>(0, 0);
+    auto b1 = bt1.template slice<64, 32>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto tX = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        (device bfloat *)X, dextents<int32_t, 2>(K, M));
+    auto a0 = tX.slice(0, m0_safe);
+    auto accG = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    auto accU = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    const uint16_t cap = accG.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { accG[i] = 0.0f; accU[i] = 0.0f; }
+
+    const uint row = tid >> 1;
+    const uint sub = tid & 1u;
+    const uint64_t nt_g = uint64_t(nt) * uint64_t(G);
+    device const uchar *base_wpg = dg.wp + nt_g * 4096ull + uint64_t(row) * 128ull;
+    device const half2 *base_wsog = dg.wso + nt_g * 32ull + uint64_t(row);
+    device const uchar *base_wpu = du.wp + nt_g * 4096ull + uint64_t(row) * 128ull;
+    device const half2 *base_wsou = du.wso + nt_g * 32ull + uint64_t(row);
+
+    if (full_tg) {
+        M4_STAGED_KLOOP_STATIC(tX, m0_safe, base_wpg, base_wsog, G, stage, b0, b1, op, accG, row, sub);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        M4_STAGED_KLOOP_STATIC(tX, m0_safe, base_wpu, base_wsou, G, stage, b0, b1, op, accU, row, sub);
+    } else {
+        M4_STAGED_KLOOP_DYN(tX, m0_safe, base_wpg, base_wsog, G, stage, b0, b1, op, accG, row, sub);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        M4_STAGED_KLOOP_DYN(tX, m0_safe, base_wpu, base_wsou, G, stage, b0, b1, op, accU, row, sub);
+    }
+
+    if (!sg_active) return;
+    const bool inside_m = (m0 + 32 <= M);
+    const float l2e = 1.4426950408889634f;
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!accG.is_valid_element(i)) continue;
+        auto idx = accG.get_multidimensional_index(i);
+        const int gm = m0 + idx[1];
+        if (!inside_m && gm >= M) continue;
+        const float gv = accG[i];
+        out_bf16[uint64_t(gm) * uint64_t(N) + uint64_t(n0 + idx[0])] =
+            bfloat((gv / (1.0f + fast::exp2(-gv * l2e))) * accU[i]);
+    }
+}
+
+kernel void mg_m4_attn_gqa16_prefill(
+    device const float  *Q        [[buffer(0)]],
+    device const bfloat *K_cache  [[buffer(1)]],
+    device const bfloat *V_cache  [[buffer(2)]],
+    device const float  *Gate     [[buffer(3)]],
+    device bfloat       *Out_bf16 [[buffer(4)]],
+    device float        *x_sum    [[buffer(5)]],
+    constant MGParams   &p        [[buffer(11)]],
+    uint2 gid                     [[threadgroup_position_in_grid]],
+    uint tid                      [[thread_index_in_threadgroup]],
+    uint sg                       [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]])
+{
+    const uint M = p.u[0];
+    const uint base_pos = p.u[1];
+    const uint is_sliding = p.u[2];
+    const uint kvh = gid.x;
+    const uint m0_tg = gid.y * 2u;
+    if (kvh >= 2u || m0_tg >= M) return;
+
+    const uint gm = m0_tg + sg;
+    const bool tok_active = (gm < M);
+    const uint gm_safe = tok_active ? gm : m0_tg;
+    const uint cur_pos = base_pos + gm_safe;
+    const uint start_p = (is_sliding != 0u && cur_pos >= 2047u) ? (cur_pos - 2047u) : 0u;
+    const uint max_m_in_tg = min(M - 1u, m0_tg + 1u);
+    const uint tg_pos_min = base_pos + m0_tg;
+    const uint tg_pos_max = base_pos + max_m_in_tg;
+    const uint tg_start_min = (is_sliding != 0u && tg_pos_min >= 2047u) ? (tg_pos_min - 2047u) : 0u;
+
+    const float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+
+    threadgroup half sQ[2][16 * 128];
+    threadgroup half sKV[32 * 128];
+    threadgroup float sS[2][16 * 32];
+    threadgroup half sP[2][16 * 32];
+
+    {
+        device const float4 *Q4 = reinterpret_cast<device const float4 *>(
+            Q + uint64_t(gm_safe) * 4096ull + uint64_t(kvh) * 2048ull);
+        threadgroup half4 *sQ4 = reinterpret_cast<threadgroup half4 *>(sQ[sg]);
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint idx = i * 32u + lane;
+            sQ4[idx] = half4(Q4[idx] * scale_log2);
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(sQ[sg], dextents<int32_t, 2>(128, 16), array<int32_t, 2>{1, 128});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tK(sKV, dextents<int32_t, 2>(128, 32), array<int32_t, 2>{1, 128});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(sP[sg], dextents<int32_t, 2>(32, 16), array<int32_t, 2>{1, 32});
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tVt(sKV, dextents<int32_t, 2>(32, 128), array<int32_t, 2>{1, 32});
+
+    constexpr auto desc = matmul2d_descriptor(
+        16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto q0 = tQ.template slice<32, 16>(0, 0);
+    auto k0 = tK.template slice<32, 32>(0, 0);
+    auto S = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    auto O0 = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    auto O1 = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    auto O2 = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    auto O3 = op.template get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+    const uint16_t cap = S.get_capacity();
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) { O0[i] = 0.0f; O1[i] = 0.0f; O2[i] = 0.0f; O3[i] = 0.0f; }
+
+    float m_row[16];
+    float l_row[16];
+    #pragma unroll
+    for (uint r = 0u; r < 16u; ++r) { m_row[r] = -INFINITY; l_row[r] = 0.0f; }
+
+    device const bfloat4 *K4 = reinterpret_cast<device const bfloat4 *>(K_cache);
+    device const bfloat4 *V4 = reinterpret_cast<device const bfloat4 *>(V_cache);
+    threadgroup half4 *sKV4 = reinterpret_cast<threadgroup half4 *>(sKV);
+    const uint ld_r0 = tid >> 5;
+    const uint ld_c4 = tid & 31u;
+
+    for (uint kp_blk = tg_start_min; kp_blk <= tg_pos_max; kp_blk += 32u) {
+        const uint blk_len = min(32u, tg_pos_max - kp_blk + 1u);
+        #pragma unroll
+        for (uint u = 0u; u < 32u; u += 2u) {
+            const uint b = u + ld_r0;
+            if (b < blk_len) {
+                const uint kp = kp_blk + b;
+                const uint slot = (is_sliding != 0u) ? (kp & 4095u) : kp;
+                const uint64_t off4 = (uint64_t(slot) * 256u + uint64_t(kvh) * 128u) >> 2;
+                sKV4[b * 32u + ld_c4] = half4(float4(K4[off4 + ld_c4]));
+            } else {
+                sKV4[b * 32u + ld_c4] = half4(0.0h);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const bool sg_skip = (kp_blk > cur_pos) || (kp_blk + blk_len <= start_p);
+        if (!sg_skip) {
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) S[i] = 0.0f;
+            #pragma unroll
+            for (int kd = 0; kd < 128; kd += 32) {
+                auto qs = tQ.template slice<32, 16>(kd, 0);
+                auto ks = tK.template slice<32, 32>(kd, 0);
+                op.run(qs, ks, S);
+            }
+            const bool full_blk = (blk_len == 32u) && (kp_blk >= start_p) && (kp_blk + 31u <= cur_pos);
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!S.is_valid_element(i)) continue;
+                auto idx = S.get_multidimensional_index(i);
+                const uint kp = kp_blk + uint(idx[0]);
+                const float sv = (!full_blk && (uint(idx[0]) >= blk_len || kp < start_p || kp > cur_pos)) ? -INFINITY : S[i];
+                sS[sg][idx[1] * 32 + idx[0]] = sv;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            float alpha[16];
+            #pragma unroll
+            for (uint r = 0u; r < 16u; ++r) {
+                const float sc = sS[sg][r * 32u + lane];
+                const float mb = simd_max(sc);
+                const float mn = max(m_row[r], mb);
+                const float a = (m_row[r] == -INFINITY || mn == -INFINITY) ? 0.0f : exp2(m_row[r] - mn);
+                const float pv = (sc == -INFINITY) ? 0.0f : exp2(sc - mn);
+                const float lb = simd_sum(pv);
+                sP[sg][r * 32u + lane] = half(pv);
+                alpha[r] = a;
+                l_row[r] = fma(l_row[r], a, lb);
+                m_row[r] = mn;
+            }
+            #pragma unroll
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (!O0.is_valid_element(i)) continue;
+                auto idx = O0.get_multidimensional_index(i);
+                const float a = alpha[idx[1]];
+                O0[i] *= a; O1[i] *= a; O2[i] *= a; O3[i] *= a;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint d0 = ld_c4 * 4u;
+        #pragma unroll
+        for (uint u = 0u; u < 32u; u += 2u) {
+            const uint b = u + ld_r0;
+            half4 hv = half4(0.0h);
+            if (b < blk_len) {
+                const uint kp = kp_blk + b;
+                const uint slot = (is_sliding != 0u) ? (kp & 4095u) : kp;
+                const uint64_t off4 = (uint64_t(slot) * 256u + uint64_t(kvh) * 128u) >> 2;
+                hv = half4(float4(V4[off4 + ld_c4]));
+            }
+            sKV[(d0 + 0u) * 32u + b] = hv.x;
+            sKV[(d0 + 1u) * 32u + b] = hv.y;
+            sKV[(d0 + 2u) * 32u + b] = hv.z;
+            sKV[(d0 + 3u) * 32u + b] = hv.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (!sg_skip) {
+            auto ps = tP.template slice<32, 16>(0, 0);
+            auto v0 = tVt.template slice<32, 32>(0, 0);
+            auto v1 = tVt.template slice<32, 32>(0, 32);
+            auto v2 = tVt.template slice<32, 32>(0, 64);
+            auto v3 = tVt.template slice<32, 32>(0, 96);
+            op.run(ps, v0, O0);
+            op.run(ps, v1, O1);
+            op.run(ps, v2, O2);
+            op.run(ps, v3, O3);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (!tok_active) return;
+
+    const float l2e = 1.4426950408889634f;
+    device const float *Gp = Gate + uint64_t(gm) * 4096ull + uint64_t(kvh) * 2048ull;
+    device bfloat *Op = Out_bf16 + uint64_t(gm) * 4096ull + uint64_t(kvh) * 2048ull;
+    float gsum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (uint16_t i = 0; i < cap; ++i) {
+        if (!O0.is_valid_element(i)) continue;
+        auto idx = O0.get_multidimensional_index(i);
+        const uint r = uint(idx[1]);
+        const uint d = uint(idx[0]);
+        const float inv_l = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+        const uint base = r * 128u + d;
+        const bfloat ob0 = bfloat((O0[i] * inv_l) / (1.0f + fast::exp2(-Gp[base + 0u]  * l2e)));
+        const bfloat ob1 = bfloat((O1[i] * inv_l) / (1.0f + fast::exp2(-Gp[base + 32u] * l2e)));
+        const bfloat ob2 = bfloat((O2[i] * inv_l) / (1.0f + fast::exp2(-Gp[base + 64u] * l2e)));
+        const bfloat ob3 = bfloat((O3[i] * inv_l) / (1.0f + fast::exp2(-Gp[base + 96u] * l2e)));
+        Op[base + 0u]  = ob0;
+        Op[base + 32u] = ob1;
+        Op[base + 64u] = ob2;
+        Op[base + 96u] = ob3;
+        gsum[r >> 1] += (float(ob0) + float(ob1)) + (float(ob2) + float(ob3));
+    }
+    #pragma unroll
+    for (uint grp = 0u; grp < 8u; ++grp) {
+        const float gs = simd_sum(gsum[grp]);
+        if (lane == 0u) x_sum[uint64_t(gm) * 16ull + uint64_t(kvh * 8u + grp)] = gs;
+    }
+}
+
+#undef M4_STAGED_KLOOP_STATIC
+#undef M4_STAGED_KLOOP_DYN
+#undef M4_STAGED_N64_2ACC_STATIC
+#undef M4_STAGED_N64_2ACC_DYN
+#undef M4_STAGED_N64_1ACC_STATIC
+#undef M4_STAGED_N64_1ACC_DYN

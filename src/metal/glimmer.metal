@@ -8713,7 +8713,7 @@ kernel void mg_rmsnorm_bf16(
         const float inv = rsqrt(tot * (1.0f / 6656.0f) + eps);
 
         if (M > 1u) {
-            const bool emit_t16 = (M <= 16u);
+            const bool emit_t16 = (M <= 16u) && (p.u[7] == 0u);
             const uint padM = (M <= 8u) ? 8u : 16u;
             #pragma unroll
             for (uint i = 0u; i < 6u; ++i) {
@@ -9164,6 +9164,7 @@ kernel void mg_post_res_prenorm_dec_v4(
         const float inv2 = rsqrt(tot2 * (1.0f / 6656.0f) + eps2);
         const float c2 = (centered2 != 0u) ? 1.0f : 0.0f;
         const uint padM = (M <= 8u) ? 8u : 16u;
+        const bool emit_t16 = (p.u[12] == 0u);
 
         #pragma unroll
         for (uint i = 0u; i < 6u; ++i) {
@@ -9172,9 +9173,11 @@ kernel void mg_post_res_prenorm_dec_v4(
             const float4 w2 = float4(wn4[idx4]) + c2;
             const bfloat4 ov = bfloat4(reg[i] * inv2 * w2);
             if (skip_ob == 0u) ob4[idx4] = ov;
-            t16_k64_store_bf4_m16(x_t16, gid, col, 6656u, ov);
-            if (gid == 0u && M < padM) {
-                for (uint zr = M; zr < padM; ++zr) t16_k64_store_bf4_m16(x_t16, zr, col, 6656u, bfloat4(0.0bf));
+            if (emit_t16) {
+                t16_k64_store_bf4_m16(x_t16, gid, col, 6656u, ov);
+                if (gid == 0u && M < padM) {
+                    for (uint zr = M; zr < padM; ++zr) t16_k64_store_bf4_m16(x_t16, zr, col, 6656u, bfloat4(0.0bf));
+                }
             }
             const float gs = simd_sum((float(ov.x) + float(ov.y)) + (float(ov.z) + float(ov.w)));
             if (simd_lane == 0u) sg_gsum[i][simd_id] = gs;
@@ -9185,9 +9188,11 @@ kernel void mg_post_res_prenorm_dec_v4(
             const float4 w2 = float4(wn4[idx4]) + c2;
             const bfloat4 ov = bfloat4(reg[6] * inv2 * w2);
             if (skip_ob == 0u) ob4[idx4] = ov;
-            t16_k64_store_bf4_m16(x_t16, gid, col, 6656u, ov);
-            if (gid == 0u && M < padM) {
-                for (uint zr = M; zr < padM; ++zr) t16_k64_store_bf4_m16(x_t16, zr, col, 6656u, bfloat4(0.0bf));
+            if (emit_t16) {
+                t16_k64_store_bf4_m16(x_t16, gid, col, 6656u, ov);
+                if (gid == 0u && M < padM) {
+                    for (uint zr = M; zr < padM; ++zr) t16_k64_store_bf4_m16(x_t16, zr, col, 6656u, bfloat4(0.0bf));
+                }
             }
             const float gs = simd_sum((float(ov.x) + float(ov.y)) + (float(ov.z) + float(ov.w)));
             if (simd_lane == 0u) sg_gsum[6][simd_id] = gs;
@@ -10567,7 +10572,7 @@ kernel void mg_draft_conv_dyn(
     if (stage == 2u) {
 
         const bfloat ob = out_bf16[idx];
-        const bool emit_t16 = (R >= 2u && R <= 16u);
+        const bool emit_t16 = (no_t16 == 0u) && (R >= 2u && R <= 16u);
         const uint padR = (R <= 8u) ? 8u : 16u;
         if (emit_t16) {
             x_t16[t16_k64_flat_idx_m16(r, c, H)] = ob;
@@ -10736,7 +10741,7 @@ kernel void mg_draft_conv1_res_rmsnorm(
     device float4        *of4 = reinterpret_cast<device float4 *>(out_f32) + dst0;
 
     if (normM > 1u) {
-        const bool emit_t16 = (normM <= 16u);
+        const bool emit_t16 = (normM <= 16u) && (p.u[7] == 0u);
         const uint padM = (normM <= 8u) ? 8u : 16u;
         threadgroup float sg_gsum[7][8];
 
@@ -13036,6 +13041,7 @@ kernel void cand_attn_m8_16q_4sg_sal(
 
     const float l2e = 1.4426950408889634f;
     const uint padM = (t16_tot <= 8u) ? 8u : 16u;
+    const uint row_major_out = p.u[9];
     const bool do_zero = (t16_row_base == 0u && gid.y == 0u && t16_tot >= 2u && t16_tot < padM);
     const uint grp = kvh * 8u + (tid >> 4);
 
@@ -13047,7 +13053,9 @@ kernel void cand_attn_m8_16q_4sg_sal(
         const float4 sig0 = 1.0f / (1.0f + exp2(-G0[i] * l2e));
         const bfloat4 ob0 = bfloat4((ac0[i] * inv_l0) * sig0);
         const uint col = qh * 128u + (d_grp * 4u + uint(i)) * 4u;
-        if (t16_tot >= 2u && t16_tot <= 16u) {
+        if (row_major_out != 0u) {
+            ((device bfloat4 *)x_t16)[(uint64_t(t16_row_base + gm0) * 4096ull + uint64_t(col)) >> 2] = ob0;
+        } else if (t16_tot >= 2u && t16_tot <= 16u) {
             t16_k64_store_bf4_m16(x_t16, t16_row_base + gm0, col, 4096u, ob0);
             if (do_zero) {
                 for (uint zr = t16_tot; zr < padM; ++zr) t16_k64_store_bf4_m16(x_t16, zr, col, 4096u, bfloat4(0.0bf));
@@ -13072,7 +13080,9 @@ kernel void cand_attn_m8_16q_4sg_sal(
             const float4 sig1 = 1.0f / (1.0f + exp2(-G1[i] * l2e));
             const bfloat4 ob1 = bfloat4((ac1[i] * inv_l1) * sig1);
             const uint col = qh * 128u + (d_grp * 4u + uint(i)) * 4u;
-            if (t16_tot >= 2u && t16_tot <= 16u) {
+            if (row_major_out != 0u) {
+                ((device bfloat4 *)x_t16)[(uint64_t(t16_row_base + gm1) * 4096ull + uint64_t(col)) >> 2] = ob1;
+            } else if (t16_tot >= 2u && t16_tot <= 16u) {
                 t16_k64_store_bf4_m16(x_t16, t16_row_base + gm1, col, 4096u, ob1);
             }
             part_s1 += (float(ob1.x) + float(ob1.y)) + (float(ob1.z) + float(ob1.w));

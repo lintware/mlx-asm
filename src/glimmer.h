@@ -194,6 +194,26 @@ int glimmer_test_gated_attn(glimmer_test_ctx_t *ctx,
 int glimmer_test_swiglu(glimmer_test_ctx_t *ctx, const float *gate, const float *up, float *out, uint32_t n);
 int glimmer_test_softcap(glimmer_test_ctx_t *ctx, float *logits, uint32_t n,
                          double output_multiplier, float softcap);
+uint32_t glimmer_test_mg_metal4_caps(glimmer_test_ctx_t *ctx);
+int glimmer_test_mg_q4_single(glimmer_test_ctx_t *ctx, int impl_kind, int is_gs64,
+                              uint32_t M, uint32_t N, uint32_t K, uint32_t xsum_s64, uint32_t sk,
+                              uint32_t apply_softcap, float mult, float softcap,
+                              const uint8_t *wp, const uint16_t *wso_f16,
+                              const uint16_t *x_bf16, const float *x_sum, float *y_out);
+int glimmer_test_mg_q4_multi(glimmer_test_ctx_t *ctx, int impl_kind,
+                             uint32_t M, uint32_t K, uint32_t n_projs, const uint32_t *Ns, uint32_t sk,
+                             const uint8_t *const *wps, const uint16_t *const *wsos_f16,
+                             const uint16_t *x_bf16, const float *x_sum, float *const *ys_out);
+int glimmer_test_mg_q4_gu(glimmer_test_ctx_t *ctx, int impl_kind,
+                          uint32_t M, uint32_t N, uint32_t K,
+                          const uint8_t *wpg, const uint16_t *wsog_f16,
+                          const uint8_t *wpu, const uint16_t *wsou_f16,
+                          const uint16_t *x_bf16, const float *x_sum,
+                          uint16_t *out_bf16, float *x_sum_out);
+int glimmer_test_mg_attn_prefill(glimmer_test_ctx_t *ctx, int use_m4,
+                                 uint32_t M, uint32_t base_pos, uint32_t is_sliding,
+                                 const float *q, const uint16_t *k_cache, const uint16_t *v_cache,
+                                 const float *gate, uint16_t *out_bf16, float *x_sum_out);
 
 #endif /* AI_HAS_METAL */
 #endif

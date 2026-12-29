@@ -1091,6 +1091,10 @@ static int gl_cost_fit_table(const gl_cost_fit_t *f, double *ms_by_draft, int n)
     id<MTLResource> __unsafe_unretained *mgWeightRes;
     NSUInteger mgWeightResCount;
     int hasMgMetal4;
+    int hasMgMetal4Dec8;
+    int hasMgMetal4Dec16;
+    int hasMgMetal4M1;
+    int hasMgMetal4Attn;
     double profMgDraftMs;
     double profMgTargetMs;
 }
@@ -1398,11 +1402,31 @@ static int gl_cost_fit_table(const gl_cost_fit_t *f, double *ms_by_draft, int n)
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GemmM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GemmM64;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedGemmM64;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedGemmM64N64;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedGemmM128N64;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4MultiM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4MultiM64;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedMultiM64;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedMultiM64N64;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedMultiM128N64;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GuM32;
 @property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GuM64;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedGuM64;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4StagedGuM128;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4MultiDecM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GuDecM1;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecM8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecN64M8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecM16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecN64M16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecGs64M8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4DecGs64M16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4MultiDecM8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4MultiDecM16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GuDecM8;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4GuDecM16;
+@property (nonatomic, strong) id<MTLComputePipelineState> pMgM4AttnPrefill;
 
 @property (nonatomic, strong) NSMutableArray<id<MTLBuffer>> *mgWeightBufs;
 @property (nonatomic, strong) NSMutableArray *mgSlotKvBufs;
@@ -1588,6 +1612,11 @@ static int gl_run_m4_probe(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLL
 static void gl_init_metal4(GlimmerCtx *ctx, const char *shader_path)
 {
     ctx->hasMetal4 = 0;
+    ctx->hasMgMetal4 = 0;
+    ctx->hasMgMetal4Dec8 = 0;
+    ctx->hasMgMetal4Dec16 = 0;
+    ctx->hasMgMetal4M1 = 0;
+    ctx->hasMgMetal4Attn = 0;
     ctx->m4Decode = 17;
     ctx->m4PrefillInt8 = 0;
     ctx->m4PrefillInt8Min = 192u;
@@ -1676,18 +1705,65 @@ static void gl_init_metal4(GlimmerCtx *ctx, const char *shader_path)
         else if (atoi(m4d) == 1) ctx->m4Decode = 2;
         else ctx->m4Decode = atoi(m4d);
 
-        ctx.pMgM4GemmM32        = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gemm_m32");
-        ctx.pMgM4GemmM64        = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gemm_m64");
-        ctx.pMgM4StagedGemmM64  = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_gemm_m64");
-        ctx.pMgM4MultiM32       = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_m32");
-        ctx.pMgM4MultiM64       = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_m64");
-        ctx.pMgM4StagedMultiM64 = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_multi_m64");
-        ctx.pMgM4GuM32          = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gate_up_swiglu_m32");
-        ctx.pMgM4GuM64          = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gate_up_swiglu_m64");
+        ctx.pMgM4GemmM32             = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gemm_m32");
+        ctx.pMgM4GemmM64             = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gemm_m64");
+        ctx.pMgM4StagedGemmM64       = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_gemm_m64");
+        ctx.pMgM4StagedGemmM64N64    = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_gemm_m64_n64");
+        ctx.pMgM4StagedGemmM128N64   = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_gemm_m128_n64");
+        ctx.pMgM4MultiM32            = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_m32");
+        ctx.pMgM4MultiM64            = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_m64");
+        ctx.pMgM4StagedMultiM64      = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_multi_m64");
+        ctx.pMgM4StagedMultiM64N64   = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_multi_m64_n64");
+        ctx.pMgM4StagedMultiM128N64  = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_multi_m128_n64");
+        ctx.pMgM4GuM32               = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gate_up_swiglu_m32");
+        ctx.pMgM4GuM64               = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gate_up_swiglu_m64");
+        ctx.pMgM4StagedGuM64         = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_gu_m64");
+        ctx.pMgM4StagedGuM128        = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_staged_gu_m128");
+        ctx.pMgM4DecM1               = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_m1");
+        ctx.pMgM4MultiDecM1          = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_dec_m1");
+        ctx.pMgM4GuDecM1             = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gu_dec_m1");
+        ctx.pMgM4DecM8               = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_m8");
+        ctx.pMgM4DecN64M8            = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_n64_m8");
+        ctx.pMgM4DecM16              = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_m16");
+        ctx.pMgM4DecN64M16           = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_n64_m16");
+        ctx.pMgM4DecGs64M8           = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_gs64_m8");
+        ctx.pMgM4DecGs64M16          = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_dec_gs64_m16");
+        ctx.pMgM4MultiDecM8          = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_dec_m8");
+        ctx.pMgM4MultiDecM16         = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_multi_dec_m16");
+        ctx.pMgM4GuDecM8             = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gu_dec_m8");
+        ctx.pMgM4GuDecM16            = gl_make_pso(ctx.dev, lib4, @"mg_m4_q4_gu_dec_m16");
+        ctx.pMgM4AttnPrefill         = gl_make_pso(ctx.dev, lib4, @"mg_m4_attn_gqa16_prefill");
+
         if (ctx.pMgM4GemmM32 && ctx.pMgM4GemmM64 && ctx.pMgM4StagedGemmM64 &&
+            ctx.pMgM4StagedGemmM64N64 && ctx.pMgM4StagedGemmM128N64 &&
             ctx.pMgM4MultiM32 && ctx.pMgM4MultiM64 && ctx.pMgM4StagedMultiM64 &&
-            ctx.pMgM4GuM32 && ctx.pMgM4GuM64) {
+            ctx.pMgM4StagedMultiM64N64 && ctx.pMgM4StagedMultiM128N64 &&
+            ctx.pMgM4GuM32 && ctx.pMgM4GuM64 && ctx.pMgM4StagedGuM64 && ctx.pMgM4StagedGuM128) {
             ctx->hasMgMetal4 = 1;
+        }
+        const char *mg_dec_env = getenv("MLXASM_MG_M4_DECODE");
+        const char *mg_dec8_env = getenv("MLXASM_MG_M4_DEC8");
+        int mg_dec16_on = (!mg_dec_env || atoi(mg_dec_env) != 0);
+        int mg_dec8_on = mg_dec8_env ? (atoi(mg_dec8_env) != 0) : (mg_dec_env && atoi(mg_dec_env) != 0);
+        int dec_psos_ok = (ctx.pMgM4DecM8 && ctx.pMgM4DecN64M8 &&
+                           ctx.pMgM4DecM16 && ctx.pMgM4DecN64M16 &&
+                           ctx.pMgM4DecGs64M8 && ctx.pMgM4DecGs64M16 &&
+                           ctx.pMgM4MultiDecM8 && ctx.pMgM4MultiDecM16 &&
+                           ctx.pMgM4GuDecM8 && ctx.pMgM4GuDecM16);
+        if (dec_psos_ok) {
+            if (mg_dec8_on) ctx->hasMgMetal4Dec8 = 1;
+            if (mg_dec16_on) ctx->hasMgMetal4Dec16 = 1;
+        }
+        const char *mg_m1_env = getenv("MLXASM_MG_M4_M1");
+        int mg_m1_on = (mg_m1_env && atoi(mg_m1_env) != 0);
+        if (mg_m1_on && ctx.pMgM4DecM1 && ctx.pMgM4MultiDecM1 && ctx.pMgM4GuDecM1) {
+            ctx->hasMgMetal4M1 = 1;
+        }
+        const char *mg_attn_env = getenv("MLXASM_MG_M4_ATTN");
+        int mg_attn_on = (!mg_attn_env || atoi(mg_attn_env) != 0);
+        if (mg_attn_on && ctx.pMgM4AttnPrefill &&
+            ctx.pMgM4AttnPrefill.staticThreadgroupMemoryLength <= 24576u) {
+            ctx->hasMgMetal4Attn = 1;
         }
 
         const char *i8_env = getenv("MLXASM_PF_INT8");
@@ -5695,6 +5771,13 @@ static void mg_enc_embed(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     }
 }
 
+static inline int mg_use_m4_dec(GlimmerCtx *ctx, uint32_t M)
+{
+    if (M >= 2u && M <= 8u) return ctx->hasMgMetal4Dec8;
+    if (M >= 9u && M <= 16u) return ctx->hasMgMetal4Dec16;
+    return 0;
+}
+
 static void mg_enc_rmsnorm(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
                            id<MTLBuffer> srcBuf, uint64_t srcOff, GlimmerBufRef *wRef,
                            uint32_t M, float eps, uint32_t centered, uint32_t writeF32, uint32_t gs64Mode)
@@ -5707,6 +5790,7 @@ static void mg_enc_rmsnorm(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     p.u[3] = centered;
     p.u[4] = writeF32;
     p.u[6] = gs64Mode;
+    p.u[7] = mg_use_m4_dec(ctx, M) ? 1u : 0u;
     [enc setComputePipelineState:ctx.pMgRmsNormBf16];
     [enc setBuffer:srcBuf offset:(NSUInteger)srcOff atIndex:0];
     [enc setBuffer:wRef.buf offset:(NSUInteger)wRef.off atIndex:1];
@@ -5735,8 +5819,10 @@ static void mg_enc_post_res_prenorm(GlimmerCtx *ctx, id<MTLComputeCommandEncoder
     p.u[8] = 0u;
     p.u[9] = 1u;
     int use_v4 = (M >= 2u && M <= 16u && ctx->desc.hidden_size == 6656u);
-    p.u[10] = use_v4 ? 1u : 0u;
+    int m4_dec = mg_use_m4_dec(ctx, M);
+    p.u[10] = (use_v4 && !m4_dec) ? 1u : 0u;
     p.u[11] = 0u;
+    p.u[12] = m4_dec ? 1u : 0u;
 
     id<MTLBuffer> trBuf = ctx.bMgTrace ? ctx.bMgTrace : ctx.bMgXnBf;
     [enc setComputePipelineState:(use_v4 ? ctx.pMgPostResPreNormV4 : ctx.pMgPostResPreNorm)];
@@ -5790,32 +5876,83 @@ static void mg_enc_q4_single(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     if (M == 1u) {
         uint32_t sk = skOv ? skOv : ((K >= 16384u) ? 4u : 2u);
         p.u[8] = sk;
-        [enc setComputePipelineState:ctx.pMgQ4GemvM1];
-        [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
-        [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:3];
-        [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:4];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, sk, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (ctx->hasMgMetal4M1 && !isGs64) {
+            [enc setComputePipelineState:ctx.pMgM4DecM1];
+            [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            [enc setComputePipelineState:ctx.pMgQ4GemvM1];
+            [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, sk, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     } else if (M <= 16u) {
-        uint32_t sk = skOv ? skOv : ((K >= 16384u || N <= 2048u) ? 8u : 4u);
-        p.u[8] = sk;
-        id<MTLComputePipelineState> pso = (M <= 8u)
-            ? (isGs64 ? ctx.pCandCGs64 : ctx.pCandC)
-            : (isGs64 ? ctx.pCandCM16Gs64 : ctx.pCandCM16);
-        uint32_t gx = (M <= 8u) ? ((N + 63u) >> 6u) : ((N + 31u) >> 5u);
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:xT16Buf offset:0 atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
-        [enc setBuffer:xSumBuf offset:0 atIndex:3];
-        [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:4];
-        [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:5];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (mg_use_m4_dec(ctx, M)) {
+            int use_n64 = (!isGs64 && (K >= 16384u || applySoftcap != 0u));
+            uint32_t sk = skOv ? skOv : ((M <= 8u) ? (K >= 16384u ? 8u : 4u) : (K >= 16384u ? 4u : 2u));
+            p.u[8] = sk;
+            id<MTLComputePipelineState> pso;
+            if (M <= 8u) {
+                pso = isGs64 ? ctx.pMgM4DecGs64M8 : (use_n64 ? ctx.pMgM4DecN64M8 : ctx.pMgM4DecM8);
+            } else {
+                pso = isGs64 ? ctx.pMgM4DecGs64M16 : (use_n64 ? ctx.pMgM4DecN64M16 : ctx.pMgM4DecM16);
+            }
+            uint32_t gx = use_n64 ? ((N + 63u) >> 6u) : (N >> 5u);
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBuffer:xSumBuf offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:4];
+            [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            uint32_t sk = skOv ? skOv : ((K >= 16384u || N <= 2048u) ? 8u : 4u);
+            p.u[8] = sk;
+            id<MTLComputePipelineState> pso = (M <= 8u)
+                ? (isGs64 ? ctx.pCandCGs64 : ctx.pCandC)
+                : (isGs64 ? ctx.pCandCM16Gs64 : ctx.pCandCM16);
+            uint32_t gx = (M <= 8u) ? ((N + 63u) >> 6u) : ((N + 31u) >> 5u);
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:xT16Buf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBuffer:xSumBuf offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:4];
+            [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     } else if (ctx->hasMgMetal4 && !isGs64) {
-        if (M >= 64u && !applySoftcap) {
+        if (M >= 96u && !applySoftcap && (N & 63u) == 0u) {
+            p.u[7] = 0u;
+            p.u[8] = 0u;
+            [enc setComputePipelineState:ctx.pMgM4StagedGemmM128N64];
+            [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 6u, (M + 127u) >> 7u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (M >= 33u && !applySoftcap && (N & 63u) == 0u) {
+            p.u[7] = 0u;
+            p.u[8] = 0u;
+            [enc setComputePipelineState:ctx.pMgM4StagedGemmM64N64];
+            [enc setBuffer:xBfBuf offset:(NSUInteger)xBfOff atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:yBuf offset:(NSUInteger)yOff atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 6u, (M + 63u) >> 6u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (M >= 64u && !applySoftcap) {
             p.u[7] = 0u;
             p.u[8] = 0u;
             [enc setComputePipelineState:ctx.pMgM4StagedGemmM64];
@@ -5865,36 +6002,92 @@ static void mg_enc_q4_multi(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     p.u[4] = sk;
 
     if (M == 1u) {
-        [enc setComputePipelineState:ctx.pMgQ4MultiM1];
-        [enc setBuffer:xBfBuf offset:0 atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
-        [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
-        [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
-        [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
-        [enc setBuffer:ctx.bMgPartSal offset:(NSUInteger)salOff atIndex:6];
-        [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:7];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(totN >> 5u, sk, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (ctx->hasMgMetal4M1 && !isGs64) {
+            [enc setComputePipelineState:ctx.pMgM4MultiDecM1];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBuffer:ctx.bMgPartSal offset:(NSUInteger)salOff atIndex:6];
+            [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:7];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 5u, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            [enc setComputePipelineState:ctx.pMgQ4MultiM1];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBuffer:ctx.bMgPartSal offset:(NSUInteger)salOff atIndex:6];
+            [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:7];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 5u, sk, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     } else if (M <= 16u) {
-        id<MTLComputePipelineState> pso = (M <= 8u)
-            ? (isGs64 ? ctx.pCandCMultiGs64 : ctx.pCandCMulti)
-            : (isGs64 ? ctx.pCandCM16MultiGs64 : ctx.pCandCM16Multi);
-        uint32_t gx = (M <= 8u) ? (totN >> 6u) : (totN >> 5u);
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:xT16Buf offset:0 atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
-        [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
-        [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
-        [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
-        [enc setBuffer:ctx.bMgXSum offset:0 atIndex:6];
-        [enc setBuffer:ctx.bMgPartSal offset:(NSUInteger)salOff atIndex:7];
-        [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:8];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (mg_use_m4_dec(ctx, M) && !isGs64) {
+            [enc setComputePipelineState:(M <= 8u ? ctx.pMgM4MultiDecM8 : ctx.pMgM4MultiDecM16)];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBuffer:ctx.bMgXSum offset:0 atIndex:6];
+            [enc setBuffer:ctx.bMgPartSal offset:(NSUInteger)salOff atIndex:7];
+            [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:8];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 5u, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            id<MTLComputePipelineState> pso = (M <= 8u)
+                ? (isGs64 ? ctx.pCandCMultiGs64 : ctx.pCandCMulti)
+                : (isGs64 ? ctx.pCandCM16MultiGs64 : ctx.pCandCM16Multi);
+            uint32_t gx = (M <= 8u) ? (totN >> 6u) : (totN >> 5u);
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:xT16Buf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBuffer:ctx.bMgXSum offset:0 atIndex:6];
+            [enc setBuffer:ctx.bMgPartSal offset:(NSUInteger)salOff atIndex:7];
+            [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lockOff atIndex:8];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, sk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     } else if (ctx->hasMgMetal4 && !isGs64) {
-        if (M >= 64u) {
+        int all_n64 = (descBuf.contents != NULL);
+        if (all_n64) {
+            const mg_linear_desc_t *ds = (const mg_linear_desc_t *)descBuf.contents;
+            for (uint32_t pi = 0u; pi < nProjs; pi++) {
+                if ((ds[descBase + pi].N & 63u) != 0u) { all_n64 = 0; break; }
+            }
+        }
+        if (M >= 96u && all_n64) {
+            [enc setComputePipelineState:ctx.pMgM4StagedMultiM128N64];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 6u, (M + 127u) >> 7u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (M >= 33u && all_n64) {
+            [enc setComputePipelineState:ctx.pMgM4StagedMultiM64N64];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:y0 offset:(NSUInteger)y0Off atIndex:2];
+            [enc setBuffer:y1 offset:(NSUInteger)y1Off atIndex:3];
+            [enc setBuffer:y2 offset:(NSUInteger)y2Off atIndex:4];
+            [enc setBuffer:y3 offset:(NSUInteger)y3Off atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(totN >> 6u, (M + 63u) >> 6u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (M >= 64u) {
             [enc setComputePipelineState:ctx.pMgM4StagedMultiM64];
             [enc setBuffer:xBfBuf offset:0 atIndex:0];
             [enc setBuffer:descBuf offset:0 atIndex:1];
@@ -5945,39 +6138,71 @@ static void mg_enc_q4_gu(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> enc,
     p.u[3] = descBase;
 
     if (M == 1u) {
-        p.u[4] = 1u;
-        [enc setComputePipelineState:ctx.pMgQ4GuM1];
-        [enc setBuffer:xBfBuf offset:0 atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
-        [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:3];
-        [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:4];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (ctx->hasMgMetal4M1 && !isGs64) {
+            [enc setComputePipelineState:ctx.pMgM4GuDecM1];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            p.u[4] = 1u;
+            [enc setComputePipelineState:ctx.pMgQ4GuM1];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBuffer:ctx.bMgPartSal offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgSalLocks offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        }
     } else if (M <= 16u) {
-        id<MTLComputePipelineState> pso = (M <= 8u)
-            ? (isGs64 ? ctx.pCandCGuGs64 : ctx.pCandCGu)
-            : (isGs64 ? ctx.pCandCM16GuGs64 : ctx.pCandCM16Gu);
-        uint32_t tpg = (M <= 8u) ? (isGs64 ? 256u : 512u) : 128u;
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:ctx.bMgXt16A offset:0 atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:ctx.bMgXSumFfn offset:0 atIndex:2];
-        [enc setBuffer:ctx.bMgXSum offset:0 atIndex:3];
-        [enc setBuffer:ctx.bMgXt16B offset:0 atIndex:4];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(tpg, 1u, 1u)];
+        if (mg_use_m4_dec(ctx, M) && !isGs64) {
+            [enc setComputePipelineState:(M <= 8u ? ctx.pMgM4GuDecM8 : ctx.pMgM4GuDecM16)];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBuffer:ctx.bMgXSum offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgXSumFfn offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else {
+            id<MTLComputePipelineState> pso = (M <= 8u)
+                ? (isGs64 ? ctx.pCandCGuGs64 : ctx.pCandCGu)
+                : (isGs64 ? ctx.pCandCM16GuGs64 : ctx.pCandCM16Gu);
+            uint32_t tpg = (M <= 8u) ? (isGs64 ? 256u : 512u) : 128u;
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:ctx.bMgXt16A offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgXSumFfn offset:0 atIndex:2];
+            [enc setBuffer:ctx.bMgXSum offset:0 atIndex:3];
+            [enc setBuffer:ctx.bMgXt16B offset:0 atIndex:4];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(tpg, 1u, 1u)];
+        }
     } else if (ctx->hasMgMetal4 && !isGs64) {
-        int use64 = (M >= 48u);
-        [enc setComputePipelineState:(use64 ? ctx.pMgM4GuM64 : ctx.pMgM4GuM32)];
-        [enc setBuffer:xBfBuf offset:0 atIndex:0];
-        [enc setBuffer:descBuf offset:0 atIndex:1];
-        [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
-        [enc setBuffer:ctx.bMgXSum offset:0 atIndex:3];
-        [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, use64 ? ((M + 63u) >> 6u) : ((M + 31u) >> 5u), 1u)
-            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-        if (M < 64u) {
+        if (M >= 96u) {
+            [enc setComputePipelineState:ctx.pMgM4StagedGuM128];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, (M + 127u) >> 7u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (M >= 33u) {
+            [enc setComputePipelineState:ctx.pMgM4StagedGuM64];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, (M + 63u) >> 6u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+        } else {
+            [enc setComputePipelineState:ctx.pMgM4GuM32];
+            [enc setBuffer:xBfBuf offset:0 atIndex:0];
+            [enc setBuffer:descBuf offset:0 atIndex:1];
+            [enc setBuffer:ctx.bMgFfnBf offset:0 atIndex:2];
+            [enc setBuffer:ctx.bMgXSum offset:0 atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(N >> 5u, (M + 31u) >> 5u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
             gl_enc_barrier(enc);
             mg_enc_bf16_group_sum(ctx, enc, ctx.bMgFfnBf, 0ULL, ctx.bMgXSumFfn, M, N, 0u);
         }
@@ -6044,11 +6269,13 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
     mg_params_t p;
     memset(&p, 0, sizeof(p));
 
+    int m4_dec = mg_use_m4_dec(ctx, totalM);
     if (mB >= 32u && !useTreeMask) {
         p.u[0] = mB;
         p.u[1] = basePos;
         p.u[2] = isSl;
-        [enc setComputePipelineState:ctx.pMgAttnPrefill];
+        int use_m4_attn = (ctx->hasMgMetal4Attn != 0);
+        [enc setComputePipelineState:(use_m4_attn ? ctx.pMgM4AttnPrefill : ctx.pMgAttnPrefill)];
         [enc setBuffer:ctx.bMgQ offset:(NSUInteger)qOff atIndex:0];
         [enc setBuffer:kvBuf offset:(NSUInteger)ctx->mgKvKOff[li] atIndex:1];
         [enc setBuffer:kvBuf offset:(NSUInteger)ctx->mgKvVOff[li] atIndex:2];
@@ -6056,7 +6283,8 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
         [enc setBuffer:ctx.bMgAttnBf offset:(NSUInteger)outOff atIndex:4];
         [enc setBuffer:ctx.bMgXSum offset:(NSUInteger)xsOff atIndex:5];
         [enc setBytes:&p length:sizeof(p) atIndex:11];
-        [enc dispatchThreadgroups:MTLSizeMake(2u, (mB + 1u) >> 1u, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        [enc dispatchThreadgroups:MTLSizeMake(2u, (mB + 1u) >> 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(use_m4_attn ? 64u : 256u, 1u, 1u)];
         return 0u;
     }
 
@@ -6065,7 +6293,7 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
                      : (!isSl && kvLen >= 4096u)  ? 64u
                      : (kvLen >= 2048u)           ? 32u
                      : (kvLen >= 512u)            ? 16u : 8u;
-        uint32_t emitT16 = (totalM >= 2u && totalM <= 16u) ? totalM : 0u;
+        uint32_t emitT16 = (!m4_dec && totalM >= 2u && totalM <= 16u) ? totalM : 0u;
         uint32_t skipOb = (emitT16 != 0u) ? 1u : 0u;
         p.u[1] = basePos;
         p.u[2] = isSl;
@@ -6103,6 +6331,7 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
         p.u[6] = usePosBuf;
         p.u[7] = totalM;
         p.u[8] = rowOff;
+        p.u[9] = m4_dec ? 1u : 0u;
         [enc setComputePipelineState:ctx.pMgCandAttnM8Sal];
         [enc setBuffer:ctx.bMgQ offset:(NSUInteger)qOff atIndex:0];
         [enc setBuffer:kvBuf offset:(NSUInteger)ctx->mgKvKOff[li] atIndex:1];
@@ -6114,7 +6343,7 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
         [enc setBuffer:ctx.bMgGate offset:(NSUInteger)qOff atIndex:7];
         [enc setBuffer:ctx.bMgSalLocks offset:(NSUInteger)lckOff atIndex:8];
         [enc setBuffer:ctx.bMgXSum offset:(NSUInteger)xsOff atIndex:9];
-        [enc setBuffer:ctx.bMgXt16A offset:0 atIndex:10];
+        [enc setBuffer:(m4_dec ? ctx.bMgAttnBf : ctx.bMgXt16A) offset:0 atIndex:10];
         [enc setBytes:&p length:sizeof(p) atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(2u, (mB + 1u) >> 1u, nSp) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
         return 0u;
@@ -6148,7 +6377,7 @@ static uint32_t mg_enc_target_attn_lane(GlimmerCtx *ctx, id<MTLComputeCommandEnc
         return nSp;
     }
 
-    uint32_t t16Mode = (totalM >= 2u && totalM <= 16u) ? totalM : 1u;
+    uint32_t t16Mode = (!m4_dec && totalM >= 2u && totalM <= 16u) ? totalM : 1u;
     uint32_t skipOb = (t16Mode >= 2u) ? 1u : 0u;
     p.u[0] = mB;
     p.u[1] = basePos;
@@ -6178,7 +6407,8 @@ static void mg_enc_target_attn_merge_lane(GlimmerCtx *ctx, id<MTLComputeCommandE
                                           uint32_t slot, uint32_t mB, uint32_t nSp,
                                           uint32_t rowOff, uint32_t totalM)
 {
-    uint32_t t16Mode = (totalM >= 2u && totalM <= 16u) ? totalM : 1u;
+    int m4_dec = mg_use_m4_dec(ctx, totalM);
+    uint32_t t16Mode = (!m4_dec && totalM >= 2u && totalM <= 16u) ? totalM : 1u;
     uint32_t skipOb = (t16Mode >= 2u) ? 1u : 0u;
     mg_params_t p;
     memset(&p, 0, sizeof(p));
@@ -6415,6 +6645,7 @@ static void mg_enc_draft_commit_batch(GlimmerCtx *ctx, id<MTLComputeCommandEncod
         pp.u[1] = inK;
         pp.u[2] = 2u;
         pp.u[3] = (uint32_t)ctx->mgDraftIsGs64;
+        pp.u[5] = mg_use_m4_dec(ctx, totalT) ? 1u : 0u;
         [enc setComputePipelineState:ctx.pMgDraftConvDyn];
         [enc setBuffer:ctx.bMgSub offset:0 atIndex:0];
         [enc setBuffer:ctx.bMgDDyn offset:0 atIndex:1];
@@ -6431,8 +6662,10 @@ static void mg_enc_draft_commit_batch(GlimmerCtx *ctx, id<MTLComputeCommandEncod
                          traceBuf, traceOff, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                          ctx.bMgH, 0ULL, totalT, H, inK, 0u, 8u);
     } else {
-        mg_enc_bf16_group_sum(ctx, enc, traceBuf, traceOff, ctx.bMgXSum, totalT, inK, (uint32_t)ctx->mgDraftIsGs64);
-        gl_enc_barrier(enc);
+        if (!(ctx->hasMgMetal4 && !ctx->mgDraftIsGs64 && totalT >= 33u && (H & 63u) == 0u)) {
+            mg_enc_bf16_group_sum(ctx, enc, traceBuf, traceOff, ctx.bMgXSum, totalT, inK, (uint32_t)ctx->mgDraftIsGs64);
+            gl_enc_barrier(enc);
+        }
         mg_enc_q4_single(ctx, enc, ctx.bMgDraftDescs, 40u, ctx->mgDraftIsGs64,
                          traceBuf, traceOff, ctx.bMgXt16A, ctx.bMgXSum, 0u,
                          ctx.bMgH, 0ULL, totalT, H, inK, 0u, 0u);
@@ -6553,6 +6786,7 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
     uint32_t V = ctx->ddesc.vocab_size;
     uint32_t propP = blockR - 1u;
     id<MTLBuffer> dkvBuf = (id<MTLBuffer>)ctx.mgSlotDraftKvBufs[slot];
+    int m4d = mg_use_m4_dec(ctx, blockR);
 
     mg_enc_embed(ctx, enc, ctx.bMgDToks, 0ULL, blockR, 0u);
     gl_enc_barrier(enc);
@@ -6580,7 +6814,8 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         c0p.u[1] = H;
         c0p.u[2] = 0u;
         c0p.u[3] = (uint32_t)ctx->mgDraftIsGs64;
-        c0p.u[4] = (blockR >= 2u && blockR <= 16u) ? 1u : 0u;
+        c0p.u[4] = (!m4d && blockR >= 2u && blockR <= 16u) ? 1u : 0u;
+        c0p.u[5] = m4d ? 1u : 0u;
         [enc setComputePipelineState:ctx.pMgDraftConvDyn];
         [enc setBuffer:ctx.bMgSub offset:0 atIndex:0];
         [enc setBuffer:ctx.bMgDDyn offset:0 atIndex:1];
@@ -6634,9 +6869,9 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         ap.u[1] = anchorPos;
         ap.u[2] = ctx->mgDraftCtxLen[slot];
         ap.u[3] = (uint32_t)ctx->mgDraftIsGs64;
-        ap.u[4] = blockR;
+        ap.u[4] = m4d ? 0u : blockR;
         ap.u[5] = 0u;
-        ap.u[6] = (blockR >= 2u && blockR <= 16u) ? 1u : 0u;
+        ap.u[6] = (!m4d && blockR >= 2u && blockR <= 16u) ? 1u : 0u;
         [enc setComputePipelineState:ctx.pMgDraftAttnGqa4];
         [enc setBuffer:ctx.bMgQ offset:0 atIndex:0];
         [enc setBuffer:dkvBuf offset:(NSUInteger)ctx->mgDraftKvKOff[dl] atIndex:1];
@@ -6662,8 +6897,9 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         c1p.u[2] = mg_f2u(ctx->ddesc.rms_norm_eps);
         c1p.u[3] = 1u;
         c1p.u[4] = 1u;
-        c1p.u[5] = (blockR >= 2u && blockR <= 16u) ? 1u : 0u;
+        c1p.u[5] = (!m4d && blockR >= 2u && blockR <= 16u) ? 1u : 0u;
         c1p.u[6] = 0u;
+        c1p.u[7] = m4d ? 1u : 0u;
         [enc setComputePipelineState:ctx.pMgDraftConv1ResNorm];
         [enc setBuffer:ctx.bMgDConvTmp offset:0 atIndex:0];
         [enc setBuffer:ctx.bMgDDyn offset:0 atIndex:1];
@@ -6710,8 +6946,9 @@ static void mg_enc_draft_propose(GlimmerCtx *ctx, id<MTLComputeCommandEncoder> e
         m1p.u[2] = mg_f2u(ctx->ddesc.rms_norm_eps);
         m1p.u[3] = isLast ? 0u : 1u;
         m1p.u[4] = isLast ? 0u : 1u;
-        m1p.u[5] = (!isLast && blockR >= 2u && blockR <= 16u) ? 1u : 0u;
+        m1p.u[5] = (!m4d && !isLast && blockR >= 2u && blockR <= 16u) ? 1u : 0u;
         m1p.u[6] = isLast ? 1u : 0u;
+        m1p.u[7] = m4d ? 1u : 0u;
         [enc setComputePipelineState:ctx.pMgDraftConv1ResNorm];
         [enc setBuffer:ctx.bMgDConvTmp offset:0 atIndex:0];
         [enc setBuffer:ctx.bMgDDyn offset:0 atIndex:1];
@@ -6839,6 +7076,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
     uint32_t totalRows = nAct * blockR;
     uint32_t totalProp = nAct * propP;
     uint32_t xsStride = ctx->mgDraftIsGs64 ? (104u * 4u) : (26u * 4u);
+    int m4d = mg_use_m4_dec(ctx, totalRows);
 
     mg_enc_embed(ctx, enc, ctx.bMgDToks, 0ULL, totalRows, 0u);
     gl_enc_barrier(enc);
@@ -6882,7 +7120,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
         }
         gl_enc_barrier(enc);
 
-        {
+        if (!m4d) {
             mg_params_t pkp;
             memset(&pkp, 0, sizeof(pkp));
             pkp.u[0] = totalRows;
@@ -6899,8 +7137,8 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             [enc setBuffer:ctx.bMgXt16A offset:0 atIndex:6];
             [enc setBytes:&pkp length:sizeof(pkp) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(H >> 8u, totalRows, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            gl_enc_barrier(enc);
         }
-        gl_enc_barrier(enc);
 
         mg_enc_q4_multi(ctx, enc, ctx.bMgDraftDescs, db, ctx->mgDraftIsGs64,
                         3u, 6144u, ctx.bMgDXcBf, ctx.bMgXt16A,
@@ -6951,9 +7189,9 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             ap.u[1] = anchorPos[k];
             ap.u[2] = ctx->mgDraftCtxLen[s];
             ap.u[3] = (uint32_t)ctx->mgDraftIsGs64;
-            ap.u[4] = totalRows;
+            ap.u[4] = m4d ? 0u : totalRows;
             ap.u[5] = rowOff;
-            ap.u[6] = 1u;
+            ap.u[6] = m4d ? 0u : 1u;
             [enc setComputePipelineState:ctx.pMgDraftAttnGqa4];
             [enc setBuffer:ctx.bMgQ offset:(NSUInteger)((uint64_t)rowOff * 16384ULL) atIndex:0];
             [enc setBuffer:dkvBuf offset:(NSUInteger)ctx->mgDraftKvKOff[dl] atIndex:1];
@@ -6981,8 +7219,9 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             c1p.u[2] = mg_f2u(ctx->ddesc.rms_norm_eps);
             c1p.u[3] = 1u;
             c1p.u[4] = 1u;
-            c1p.u[5] = 1u;
+            c1p.u[5] = m4d ? 0u : 1u;
             c1p.u[6] = 0u;
+            c1p.u[7] = m4d ? 1u : 0u;
             [enc setComputePipelineState:ctx.pMgDraftConv1ResNorm];
             [enc setBuffer:ctx.bMgDConvTmp offset:0 atIndex:0];
             [enc setBuffer:ctx.bMgDDyn offset:0 atIndex:1];
@@ -7026,7 +7265,7 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
         }
         gl_enc_barrier(enc);
 
-        {
+        if (!m4d) {
             mg_params_t pkp;
             memset(&pkp, 0, sizeof(pkp));
             pkp.u[0] = totalRows;
@@ -7043,8 +7282,8 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             [enc setBuffer:ctx.bMgXt16A offset:0 atIndex:6];
             [enc setBytes:&pkp length:sizeof(pkp) atIndex:11];
             [enc dispatchThreadgroups:MTLSizeMake(H >> 8u, totalRows, 1u) threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            gl_enc_barrier(enc);
         }
-        gl_enc_barrier(enc);
 
         mg_enc_q4_gu(ctx, enc, ctx.bMgDraftDescs, db + 4u, ctx->mgDraftIsGs64, ctx.bMgDXcBf, totalRows, FF, H);
         gl_enc_barrier(enc);
@@ -7063,8 +7302,9 @@ static void mg_enc_draft_propose_batch(GlimmerCtx *ctx, id<MTLComputeCommandEnco
             m1p.u[2] = mg_f2u(ctx->ddesc.rms_norm_eps);
             m1p.u[3] = 1u;
             m1p.u[4] = 1u;
-            m1p.u[5] = 1u;
+            m1p.u[5] = m4d ? 0u : 1u;
             m1p.u[6] = 0u;
+            m1p.u[7] = m4d ? 1u : 0u;
             [enc setComputePipelineState:ctx.pMgDraftConv1ResNorm];
             [enc setBuffer:ctx.bMgDConvTmp offset:0 atIndex:0];
             [enc setBuffer:ctx.bMgDDyn offset:0 atIndex:1];
@@ -9935,6 +10175,573 @@ int glimmer_test_draft_attn_sk(glimmer_test_ctx_t *tc,
         if (cb.status != MTLCommandBufferStatusCompleted) return -1;
         const __fp16 *oh = (const __fp16 *)bOutH.contents;
         for (size_t i = 0; i < (size_t)rows * n_heads * head_dim; i++) out[i] = (float)oh[i];
+        return 0;
+    }
+}
+
+static void gl_pack_x_t16(const uint16_t *x_bf16, uint16_t *xt16, uint32_t M, uint32_t K)
+{
+    uint32_t padM = (M <= 8u) ? 8u : 16u;
+    memset(xt16, 0, (size_t)padM * K * sizeof(uint16_t));
+    for (uint32_t r = 0u; r < M; r++) {
+        size_t base = (r >= 8u) ? ((size_t)K << 3) : 0u;
+        uint32_t rr = r & 7u;
+        for (uint32_t k = 0u; k < K; k++) {
+            uint32_t vec_idx = (k & ~63u) | (((k >> 3) & 1u) << 5) | (((k >> 4) & 3u) << 3) | (((k >> 2) & 1u) << 2) | (rr >> 1);
+            uint32_t lane = ((k & 3u) << 1) | (rr & 1u);
+            xt16[base + (((size_t)vec_idx << 3) | (size_t)lane)] = x_bf16[(size_t)r * K + k];
+        }
+    }
+}
+
+uint32_t glimmer_test_mg_metal4_caps(glimmer_test_ctx_t *tc)
+{
+    if (!tc || !tc->box) return 0u;
+    GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+    uint32_t caps = 0u;
+    if (ctx->hasMgMetal4) caps |= 1u;
+    if (ctx.pMgM4DecM8 && ctx.pMgM4DecN64M8 && ctx.pMgM4DecM16 && ctx.pMgM4DecN64M16 &&
+        ctx.pMgM4DecGs64M8 && ctx.pMgM4DecGs64M16 && ctx.pMgM4MultiDecM8 && ctx.pMgM4MultiDecM16 &&
+        ctx.pMgM4GuDecM8 && ctx.pMgM4GuDecM16) caps |= 2u;
+    if (ctx.pMgM4DecM1 && ctx.pMgM4MultiDecM1 && ctx.pMgM4GuDecM1) caps |= 4u;
+    if (ctx.pMgM4AttnPrefill && ctx.pMgM4AttnPrefill.staticThreadgroupMemoryLength <= 24576u) caps |= 8u;
+    return caps;
+}
+
+int glimmer_test_mg_q4_single(glimmer_test_ctx_t *tc, int impl_kind, int is_gs64,
+                              uint32_t M, uint32_t N, uint32_t K, uint32_t xsum_s64, uint32_t sk,
+                              uint32_t apply_softcap, float mult, float softcap,
+                              const uint8_t *wp, const uint16_t *wso_f16,
+                              const uint16_t *x_bf16, const float *x_sum, float *y_out)
+{
+    if (!tc || !tc->box || M == 0u || (N & 31u) != 0u || (K & 255u) != 0u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        uint32_t G = K >> 8u;
+        size_t nt = N >> 5u;
+        size_t wp_bytes = nt * G * 4096u;
+        size_t wso_bytes = nt * G * (is_gs64 ? 128u : 32u) * 4u;
+        uint32_t g_sum = (xsum_s64 == 2u) ? (K >> 5u) : ((is_gs64 || xsum_s64 != 0u) ? (K >> 6u) : G);
+        size_t xs_rows = (M <= 16u) ? 16u : (size_t)M;
+        size_t xs_bytes = xs_rows * g_sum * sizeof(float);
+        if (xs_bytes < 64u) xs_bytes = 64u;
+
+        id<MTLBuffer> bWp = [ctx.dev newBufferWithBytes:wp length:wp_bytes options:opts];
+        id<MTLBuffer> bWso = [ctx.dev newBufferWithBytes:wso_f16 length:wso_bytes options:opts];
+        id<MTLBuffer> bDesc = [ctx.dev newBufferWithLength:sizeof(mg_linear_desc_t) options:opts];
+        mg_linear_desc_t *d = (mg_linear_desc_t *)bDesc.contents;
+        d->wp = [bWp gpuAddress];
+        d->wso = [bWso gpuAddress];
+        d->flags = is_gs64 ? 1ULL : 0ULL;
+        d->N = N;
+        d->K = K;
+
+        id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x_bf16 length:(size_t)M * K * 2u options:opts];
+        id<MTLBuffer> bXs = [ctx.dev newBufferWithLength:xs_bytes options:opts];
+        memset(bXs.contents, 0, xs_bytes);
+        if (x_sum) memcpy(bXs.contents, x_sum, (size_t)M * g_sum * sizeof(float));
+        id<MTLBuffer> bY = [ctx.dev newBufferWithLength:(size_t)M * N * sizeof(float) options:opts];
+        memset(bY.contents, 0, bY.length);
+        size_t sal_bytes = (size_t)((nt + 1u) >> 1u) * (sk > 1u ? sk : 1u) * 16u * 64u * sizeof(float);
+        if (sal_bytes < (size_t)nt * (sk > 1u ? sk : 1u) * 16u * 32u * sizeof(float))
+            sal_bytes = (size_t)nt * (sk > 1u ? sk : 1u) * 16u * 32u * sizeof(float);
+        if (sal_bytes < 4096u) sal_bytes = 4096u;
+        id<MTLBuffer> bPart = [ctx.dev newBufferWithLength:sal_bytes options:opts];
+        id<MTLBuffer> bLck = [ctx.dev newBufferWithLength:(nt + 16u) * sizeof(uint32_t) options:opts];
+        memset(bLck.contents, 0, bLck.length);
+
+        mg_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.u[0] = M;
+        p.u[1] = N;
+        p.u[2] = K;
+        p.u[3] = 0u;
+        p.u[4] = apply_softcap;
+        p.u[5] = mg_f2u(mult);
+        p.u[6] = mg_f2u(softcap);
+        p.u[7] = xsum_s64;
+        p.u[8] = (sk > 1u) ? sk : 1u;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc useResource:bWp usage:MTLResourceUsageRead];
+        [enc useResource:bWso usage:MTLResourceUsageRead];
+
+        if (impl_kind == 0) {
+            if (M == 1u) {
+                [enc setComputePipelineState:ctx.pMgQ4GemvM1];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bY offset:0 atIndex:2];
+                [enc setBuffer:bPart offset:0 atIndex:3];
+                [enc setBuffer:bLck offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, p.u[8], 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else if (M <= 16u) {
+                uint32_t padM = (M <= 8u) ? 8u : 16u;
+                id<MTLBuffer> bXt = [ctx.dev newBufferWithLength:(size_t)padM * K * 2u options:opts];
+                gl_pack_x_t16(x_bf16, (uint16_t *)bXt.contents, M, K);
+                id<MTLComputePipelineState> pso = (M <= 8u)
+                    ? (is_gs64 ? ctx.pCandCGs64 : ctx.pCandC)
+                    : (is_gs64 ? ctx.pCandCM16Gs64 : ctx.pCandCM16);
+                uint32_t gx = (M <= 8u) ? ((N + 63u) >> 6u) : ((N + 31u) >> 5u);
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bXt offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bY offset:0 atIndex:2];
+                [enc setBuffer:bXs offset:0 atIndex:3];
+                [enc setBuffer:bPart offset:0 atIndex:4];
+                [enc setBuffer:bLck offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, p.u[8]) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                id<MTLComputePipelineState> pso = is_gs64 ? ctx.pMgPfM32Gs64 : ctx.pMgPfM32;
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bY offset:0 atIndex:2];
+                [enc setBuffer:bXs offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6u, (M + 31u) >> 5u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+        } else if (impl_kind == 1) {
+            if (M == 1u) {
+                if (!ctx.pMgM4DecM1) { [enc endEncoding]; return -2; }
+                [enc setComputePipelineState:ctx.pMgM4DecM1];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bY offset:0 atIndex:2];
+                [enc setBuffer:bPart offset:0 atIndex:3];
+                [enc setBuffer:bLck offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, 1u, p.u[8]) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                id<MTLComputePipelineState> pso = (M <= 8u)
+                    ? (is_gs64 ? ctx.pMgM4DecGs64M8 : ctx.pMgM4DecM8)
+                    : (is_gs64 ? ctx.pMgM4DecGs64M16 : ctx.pMgM4DecM16);
+                if (!pso) { [enc endEncoding]; return -2; }
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bY offset:0 atIndex:2];
+                [enc setBuffer:bXs offset:0 atIndex:3];
+                [enc setBuffer:bPart offset:0 atIndex:4];
+                [enc setBuffer:bLck offset:0 atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, 1u, p.u[8]) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+        } else if (impl_kind == 2) {
+            id<MTLComputePipelineState> pso = (M <= 8u) ? ctx.pMgM4DecN64M8 : ctx.pMgM4DecN64M16;
+            if (!pso) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bY offset:0 atIndex:2];
+            [enc setBuffer:bXs offset:0 atIndex:3];
+            [enc setBuffer:bPart offset:0 atIndex:4];
+            [enc setBuffer:bLck offset:0 atIndex:5];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 63u) >> 6u, 1u, p.u[8]) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (impl_kind == 3) {
+            int use64 = (sk != 0u);
+            id<MTLComputePipelineState> pso = use64 ? ctx.pMgM4GemmM64 : ctx.pMgM4GemmM32;
+            if (!pso) { [enc endEncoding]; return -2; }
+            p.u[7] = 0u;
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bY offset:0 atIndex:2];
+            [enc setBuffer:bXs offset:0 atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(nt, use64 ? ((M + 63u) >> 6u) : ((M + 31u) >> 5u), 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (impl_kind == 4) {
+            p.u[7] = 0u;
+            p.u[8] = 0u;
+            id<MTLComputePipelineState> pso;
+            MTLSize grid, tg;
+            if (sk == 2u) {
+                pso = ctx.pMgM4StagedGemmM128N64;
+                grid = MTLSizeMake((N + 63u) >> 6u, (M + 127u) >> 7u, 1u);
+                tg = MTLSizeMake(128u, 1u, 1u);
+            } else if (sk == 1u) {
+                pso = ctx.pMgM4StagedGemmM64N64;
+                grid = MTLSizeMake((N + 63u) >> 6u, (M + 63u) >> 6u, 1u);
+                tg = MTLSizeMake(128u, 1u, 1u);
+            } else {
+                pso = ctx.pMgM4StagedGemmM64;
+                grid = MTLSizeMake(nt, (M + 63u) >> 6u, 1u);
+                tg = MTLSizeMake(64u, 1u, 1u);
+            }
+            if (!pso) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bY offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        } else {
+            [enc endEncoding];
+            return -1;
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(y_out, bY.contents, (size_t)M * N * sizeof(float));
+        return 0;
+    }
+}
+
+int glimmer_test_mg_q4_multi(glimmer_test_ctx_t *tc, int impl_kind,
+                             uint32_t M, uint32_t K, uint32_t n_projs, const uint32_t *Ns, uint32_t sk,
+                             const uint8_t *const *wps, const uint16_t *const *wsos_f16,
+                             const uint16_t *x_bf16, const float *x_sum, float *const *ys_out)
+{
+    if (!tc || !tc->box || M == 0u || n_projs == 0u || n_projs > 4u || (K & 255u) != 0u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        uint32_t G = K >> 8u;
+        uint32_t totN = 0u;
+        id<MTLBuffer> bWps[4], bWsos[4], bYs[4];
+        id<MTLBuffer> bDesc = [ctx.dev newBufferWithLength:4u * sizeof(mg_linear_desc_t) options:opts];
+        mg_linear_desc_t *ds = (mg_linear_desc_t *)bDesc.contents;
+        memset(ds, 0, 4u * sizeof(mg_linear_desc_t));
+        for (uint32_t i = 0u; i < n_projs; i++) {
+            uint32_t N = Ns[i];
+            totN += N;
+            size_t nt = N >> 5u;
+            bWps[i] = [ctx.dev newBufferWithBytes:wps[i] length:nt * G * 4096u options:opts];
+            bWsos[i] = [ctx.dev newBufferWithBytes:wsos_f16[i] length:nt * G * 32u * 4u options:opts];
+            bYs[i] = [ctx.dev newBufferWithLength:(size_t)M * N * sizeof(float) options:opts];
+            memset(bYs[i].contents, 0, bYs[i].length);
+            ds[i].wp = [bWps[i] gpuAddress];
+            ds[i].wso = [bWsos[i] gpuAddress];
+            ds[i].flags = 0ULL;
+            ds[i].N = N;
+            ds[i].K = K;
+        }
+        for (uint32_t i = n_projs; i < 4u; i++) {
+            bWps[i] = bWps[0]; bWsos[i] = bWsos[0]; bYs[i] = bYs[0];
+        }
+        size_t xs_rows = (M <= 16u) ? 16u : (size_t)M;
+        id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x_bf16 length:(size_t)M * K * 2u options:opts];
+        id<MTLBuffer> bXs = [ctx.dev newBufferWithLength:xs_rows * G * sizeof(float) options:opts];
+        memset(bXs.contents, 0, bXs.length);
+        if (x_sum) memcpy(bXs.contents, x_sum, (size_t)M * G * sizeof(float));
+        uint32_t effSk = (sk > 1u) ? sk : 1u;
+        size_t totTiles = totN >> 5u;
+        id<MTLBuffer> bPart = [ctx.dev newBufferWithLength:totTiles * effSk * 16u * 32u * sizeof(float) + 4096u options:opts];
+        id<MTLBuffer> bLck = [ctx.dev newBufferWithLength:(totTiles + 16u) * sizeof(uint32_t) options:opts];
+        memset(bLck.contents, 0, bLck.length);
+
+        mg_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.u[0] = M;
+        p.u[1] = K;
+        p.u[2] = n_projs;
+        p.u[3] = 0u;
+        p.u[4] = effSk;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (uint32_t i = 0u; i < n_projs; i++) {
+            [enc useResource:bWps[i] usage:MTLResourceUsageRead];
+            [enc useResource:bWsos[i] usage:MTLResourceUsageRead];
+        }
+
+        if (impl_kind == 0) {
+            if (M == 1u) {
+                [enc setComputePipelineState:ctx.pMgQ4MultiM1];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bYs[0] offset:0 atIndex:2];
+                [enc setBuffer:bYs[1] offset:0 atIndex:3];
+                [enc setBuffer:bYs[2] offset:0 atIndex:4];
+                [enc setBuffer:bYs[3] offset:0 atIndex:5];
+                [enc setBuffer:bPart offset:0 atIndex:6];
+                [enc setBuffer:bLck offset:0 atIndex:7];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(totTiles, effSk, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else if (M <= 16u) {
+                uint32_t padM = (M <= 8u) ? 8u : 16u;
+                id<MTLBuffer> bXt = [ctx.dev newBufferWithLength:(size_t)padM * K * 2u options:opts];
+                gl_pack_x_t16(x_bf16, (uint16_t *)bXt.contents, M, K);
+                id<MTLComputePipelineState> pso = (M <= 8u) ? ctx.pCandCMulti : ctx.pCandCM16Multi;
+                uint32_t gx = (M <= 8u) ? (totN >> 6u) : (totN >> 5u);
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bXt offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bYs[0] offset:0 atIndex:2];
+                [enc setBuffer:bYs[1] offset:0 atIndex:3];
+                [enc setBuffer:bYs[2] offset:0 atIndex:4];
+                [enc setBuffer:bYs[3] offset:0 atIndex:5];
+                [enc setBuffer:bXs offset:0 atIndex:6];
+                [enc setBuffer:bPart offset:0 atIndex:7];
+                [enc setBuffer:bLck offset:0 atIndex:8];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(gx, 1u, effSk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                [enc setComputePipelineState:ctx.pMgMultiPfM32];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bYs[0] offset:0 atIndex:2];
+                [enc setBuffer:bYs[1] offset:0 atIndex:3];
+                [enc setBuffer:bYs[2] offset:0 atIndex:4];
+                [enc setBuffer:bYs[3] offset:0 atIndex:5];
+                [enc setBuffer:bXs offset:0 atIndex:6];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake((totN + 63u) >> 6u, (M + 31u) >> 5u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+        } else if (impl_kind == 1) {
+            if (M == 1u) {
+                if (!ctx.pMgM4MultiDecM1) { [enc endEncoding]; return -2; }
+                [enc setComputePipelineState:ctx.pMgM4MultiDecM1];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bYs[0] offset:0 atIndex:2];
+                [enc setBuffer:bYs[1] offset:0 atIndex:3];
+                [enc setBuffer:bYs[2] offset:0 atIndex:4];
+                [enc setBuffer:bYs[3] offset:0 atIndex:5];
+                [enc setBuffer:bPart offset:0 atIndex:6];
+                [enc setBuffer:bLck offset:0 atIndex:7];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(totTiles, 1u, effSk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                id<MTLComputePipelineState> pso = (M <= 8u) ? ctx.pMgM4MultiDecM8 : ctx.pMgM4MultiDecM16;
+                if (!pso) { [enc endEncoding]; return -2; }
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bYs[0] offset:0 atIndex:2];
+                [enc setBuffer:bYs[1] offset:0 atIndex:3];
+                [enc setBuffer:bYs[2] offset:0 atIndex:4];
+                [enc setBuffer:bYs[3] offset:0 atIndex:5];
+                [enc setBuffer:bXs offset:0 atIndex:6];
+                [enc setBuffer:bPart offset:0 atIndex:7];
+                [enc setBuffer:bLck offset:0 atIndex:8];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(totTiles, 1u, effSk) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+        } else if (impl_kind == 2) {
+            id<MTLComputePipelineState> pso;
+            MTLSize grid, tg;
+            if (sk == 3u) {
+                pso = ctx.pMgM4StagedMultiM128N64;
+                grid = MTLSizeMake(totN >> 6u, (M + 127u) >> 7u, 1u);
+                tg = MTLSizeMake(128u, 1u, 1u);
+            } else if (sk == 2u) {
+                pso = ctx.pMgM4StagedMultiM64N64;
+                grid = MTLSizeMake(totN >> 6u, (M + 63u) >> 6u, 1u);
+                tg = MTLSizeMake(128u, 1u, 1u);
+            } else if (sk == 1u) {
+                pso = ctx.pMgM4StagedMultiM64;
+                grid = MTLSizeMake(totTiles, (M + 63u) >> 6u, 1u);
+                tg = MTLSizeMake(64u, 1u, 1u);
+            } else {
+                pso = (M >= 48u) ? ctx.pMgM4MultiM64 : ctx.pMgM4MultiM32;
+                grid = MTLSizeMake(totTiles, (M >= 48u) ? ((M + 63u) >> 6u) : ((M + 31u) >> 5u), 1u);
+                tg = MTLSizeMake(128u, 1u, 1u);
+            }
+            if (!pso) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bYs[0] offset:0 atIndex:2];
+            [enc setBuffer:bYs[1] offset:0 atIndex:3];
+            [enc setBuffer:bYs[2] offset:0 atIndex:4];
+            [enc setBuffer:bYs[3] offset:0 atIndex:5];
+            if (sk == 0u) [enc setBuffer:bXs offset:0 atIndex:6];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        } else {
+            [enc endEncoding];
+            return -1;
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        for (uint32_t i = 0u; i < n_projs; i++) {
+            memcpy(ys_out[i], bYs[i].contents, (size_t)M * Ns[i] * sizeof(float));
+        }
+        return 0;
+    }
+}
+
+int glimmer_test_mg_q4_gu(glimmer_test_ctx_t *tc, int impl_kind,
+                          uint32_t M, uint32_t N, uint32_t K,
+                          const uint8_t *wpg, const uint16_t *wsog_f16,
+                          const uint8_t *wpu, const uint16_t *wsou_f16,
+                          const uint16_t *x_bf16, const float *x_sum,
+                          uint16_t *out_bf16, float *x_sum_out)
+{
+    if (!tc || !tc->box || M == 0u || (N & 31u) != 0u || (K & 255u) != 0u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        uint32_t G = K >> 8u;
+        size_t nt = N >> 5u;
+        id<MTLBuffer> bWpg = [ctx.dev newBufferWithBytes:wpg length:nt * G * 4096u options:opts];
+        id<MTLBuffer> bWsog = [ctx.dev newBufferWithBytes:wsog_f16 length:nt * G * 32u * 4u options:opts];
+        id<MTLBuffer> bWpu = [ctx.dev newBufferWithBytes:wpu length:nt * G * 4096u options:opts];
+        id<MTLBuffer> bWsou = [ctx.dev newBufferWithBytes:wsou_f16 length:nt * G * 32u * 4u options:opts];
+        id<MTLBuffer> bDesc = [ctx.dev newBufferWithLength:2u * sizeof(mg_linear_desc_t) options:opts];
+        mg_linear_desc_t *ds = (mg_linear_desc_t *)bDesc.contents;
+        ds[0].wp = [bWpg gpuAddress]; ds[0].wso = [bWsog gpuAddress]; ds[0].flags = 0ULL; ds[0].N = N; ds[0].K = K;
+        ds[1].wp = [bWpu gpuAddress]; ds[1].wso = [bWsou gpuAddress]; ds[1].flags = 0ULL; ds[1].N = N; ds[1].K = K;
+
+        size_t xs_rows = (M <= 16u) ? 16u : (size_t)M;
+        id<MTLBuffer> bX = [ctx.dev newBufferWithBytes:x_bf16 length:(size_t)M * K * 2u options:opts];
+        id<MTLBuffer> bXs = [ctx.dev newBufferWithLength:xs_rows * G * sizeof(float) options:opts];
+        memset(bXs.contents, 0, bXs.length);
+        if (x_sum) memcpy(bXs.contents, x_sum, (size_t)M * G * sizeof(float));
+        id<MTLBuffer> bOut = [ctx.dev newBufferWithLength:(size_t)M * N * 2u options:opts];
+        memset(bOut.contents, 0, bOut.length);
+        id<MTLBuffer> bXso = [ctx.dev newBufferWithLength:xs_rows * nt * sizeof(float) options:opts];
+        memset(bXso.contents, 0, bXso.length);
+        id<MTLBuffer> bPart = [ctx.dev newBufferWithLength:4096u options:opts];
+        id<MTLBuffer> bLck = [ctx.dev newBufferWithLength:(nt + 16u) * sizeof(uint32_t) options:opts];
+        memset(bLck.contents, 0, bLck.length);
+
+        mg_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.u[0] = M;
+        p.u[1] = N;
+        p.u[2] = K;
+        p.u[3] = 0u;
+        p.u[4] = 1u;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc useResource:bWpg usage:MTLResourceUsageRead];
+        [enc useResource:bWsog usage:MTLResourceUsageRead];
+        [enc useResource:bWpu usage:MTLResourceUsageRead];
+        [enc useResource:bWsou usage:MTLResourceUsageRead];
+
+        if (impl_kind == 0) {
+            if (M == 1u) {
+                [enc setComputePipelineState:ctx.pMgQ4GuM1];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bOut offset:0 atIndex:2];
+                [enc setBuffer:bPart offset:0 atIndex:3];
+                [enc setBuffer:bLck offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                [enc setComputePipelineState:ctx.pMgGuPfM32];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bOut offset:0 atIndex:2];
+                [enc setBuffer:bXs offset:0 atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, (M + 31u) >> 5u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+        } else if (impl_kind == 1) {
+            if (M == 1u) {
+                if (!ctx.pMgM4GuDecM1) { [enc endEncoding]; return -2; }
+                [enc setComputePipelineState:ctx.pMgM4GuDecM1];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bOut offset:0 atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            } else {
+                id<MTLComputePipelineState> pso = (M <= 8u) ? ctx.pMgM4GuDecM8 : ctx.pMgM4GuDecM16;
+                if (!pso) { [enc endEncoding]; return -2; }
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:bDesc offset:0 atIndex:1];
+                [enc setBuffer:bOut offset:0 atIndex:2];
+                [enc setBuffer:bXs offset:0 atIndex:3];
+                [enc setBuffer:bXso offset:0 atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:11];
+                [enc dispatchThreadgroups:MTLSizeMake(nt, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+            }
+        } else if (impl_kind == 2) {
+            int use64 = (M >= 48u);
+            id<MTLComputePipelineState> pso = use64 ? ctx.pMgM4GuM64 : ctx.pMgM4GuM32;
+            if (!pso) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bOut offset:0 atIndex:2];
+            [enc setBuffer:bXs offset:0 atIndex:3];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(nt, use64 ? ((M + 63u) >> 6u) : ((M + 31u) >> 5u), 1u)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        } else if (impl_kind == 3 || impl_kind == 4) {
+            int use128 = (impl_kind == 4);
+            id<MTLComputePipelineState> pso = use128 ? ctx.pMgM4StagedGuM128 : ctx.pMgM4StagedGuM64;
+            if (!pso) { [enc endEncoding]; return -2; }
+            [enc setComputePipelineState:pso];
+            [enc setBuffer:bX offset:0 atIndex:0];
+            [enc setBuffer:bDesc offset:0 atIndex:1];
+            [enc setBuffer:bOut offset:0 atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(nt, use128 ? ((M + 127u) >> 7u) : ((M + 63u) >> 6u), 1u)
+                threadsPerThreadgroup:MTLSizeMake(use128 ? 128u : 64u, 1u, 1u)];
+        } else {
+            [enc endEncoding];
+            return -1;
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(out_bf16, bOut.contents, (size_t)M * N * 2u);
+        if (x_sum_out) memcpy(x_sum_out, bXso.contents, (size_t)M * nt * sizeof(float));
+        return 0;
+    }
+}
+
+int glimmer_test_mg_attn_prefill(glimmer_test_ctx_t *tc, int use_m4,
+                                 uint32_t M, uint32_t base_pos, uint32_t is_sliding,
+                                 const float *q, const uint16_t *k_cache, const uint16_t *v_cache,
+                                 const float *gate, uint16_t *out_bf16, float *x_sum_out)
+{
+    if (!tc || !tc->box || M == 0u) return -1;
+    @autoreleasepool {
+        GlimmerCtx *ctx = (__bridge GlimmerCtx *)tc->box;
+        if (use_m4 && !ctx.pMgM4AttnPrefill) return -2;
+        MTLResourceOptions opts = MTLResourceStorageModeShared;
+        uint32_t kv_slots = is_sliding ? 4096u : (base_pos + M);
+        id<MTLBuffer> bQ = [ctx.dev newBufferWithBytes:q length:(size_t)M * 4096u * sizeof(float) options:opts];
+        id<MTLBuffer> bK = [ctx.dev newBufferWithBytes:k_cache length:(size_t)kv_slots * 256u * 2u options:opts];
+        id<MTLBuffer> bV = [ctx.dev newBufferWithBytes:v_cache length:(size_t)kv_slots * 256u * 2u options:opts];
+        id<MTLBuffer> bG = [ctx.dev newBufferWithBytes:gate length:(size_t)M * 4096u * sizeof(float) options:opts];
+        id<MTLBuffer> bO = [ctx.dev newBufferWithLength:(size_t)M * 4096u * 2u options:opts];
+        id<MTLBuffer> bXs = [ctx.dev newBufferWithLength:(size_t)M * 16u * sizeof(float) options:opts];
+        mg_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.u[0] = M;
+        p.u[1] = base_pos;
+        p.u[2] = is_sliding;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:(use_m4 ? ctx.pMgM4AttnPrefill : ctx.pMgAttnPrefill)];
+        [enc setBuffer:bQ offset:0 atIndex:0];
+        [enc setBuffer:bK offset:0 atIndex:1];
+        [enc setBuffer:bV offset:0 atIndex:2];
+        [enc setBuffer:bG offset:0 atIndex:3];
+        [enc setBuffer:bO offset:0 atIndex:4];
+        [enc setBuffer:bXs offset:0 atIndex:5];
+        [enc setBytes:&p length:sizeof(p) atIndex:11];
+        [enc dispatchThreadgroups:MTLSizeMake(2u, (M + 1u) >> 1u, 1u)
+            threadsPerThreadgroup:MTLSizeMake(use_m4 ? 64u : 256u, 1u, 1u)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -1;
+        memcpy(out_bf16, bO.contents, (size_t)M * 4096u * 2u);
+        if (x_sum_out) memcpy(x_sum_out, bXs.contents, (size_t)M * 16u * sizeof(float));
         return 0;
     }
 }
