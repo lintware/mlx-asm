@@ -211,17 +211,17 @@ test-tinyasr: $(BUILD)/test_tinyasr
 MCPO_METAL_OBJ :=
 ifeq ($(UNAME_S),Darwin)
   MCPO_METAL_OBJ := $(BUILD)/minicpmo_metal.o
-$(BUILD)/minicpmo_metal.o: src/metal/minicpmo_metal.m src/minicpmo.h src/gguf.h src/tokenizer.h | $(BUILD)
+$(BUILD)/minicpmo_metal.o: src/metal/minicpmo_metal.m src/minicpmo.h src/gguf.h src/tokenizer.h src/ngram_sam.h | $(BUILD)
 	$(CC) -O3 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 endif
 
 $(BUILD)/minicpmo_core.o: src/minicpmo_core.c src/minicpmo.h src/gguf.h src/tokenizer.h | $(BUILD)
 	$(CC) $(CFLAGS) -O3 -Isrc -c $< -o $@
 
-$(BUILD)/minicpmo-cli: src/minicpmo_cli.c $(BUILD)/minicpmo_core.o $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(MCPO_METAL_OBJ) | $(BUILD)
+$(BUILD)/minicpmo-cli: src/minicpmo_cli.c $(BUILD)/minicpmo_core.o $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/ngram_sam.o $(MCPO_METAL_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) -O3 -Isrc $^ $(LDFLAGS) -o $@
 
-$(BUILD)/test_minicpmo: tests/test_minicpmo.c $(BUILD)/minicpmo_core.o $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(MCPO_METAL_OBJ) | $(BUILD)
+$(BUILD)/test_minicpmo: tests/test_minicpmo.c $(BUILD)/minicpmo_core.o $(BUILD)/gguf.o $(BUILD)/tokenizer.o $(BUILD)/ngram_sam.o $(MCPO_METAL_OBJ) | $(BUILD)
 	$(CC) $(CFLAGS) -O3 -Isrc $^ $(LDFLAGS) -o $@
 
 minicpmo: $(BUILD)/minicpmo-cli $(BUILD)/test_minicpmo

@@ -98,6 +98,7 @@ typedef struct {
     int top_k;
     int max_tokens;
     uint64_t seed;
+    int sam_k;
 } mcpo_gen_params_t;
 
 typedef struct {
@@ -114,6 +115,8 @@ typedef struct {
     double peak_rss_mb;
     double peak_phys_mb;
     int stop_reason;
+    int sam_steps;
+    double sam_accept_mean;
 } mcpo_gen_stats_t;
 
 typedef int (*mcpo_token_cb)(int32_t token_id, const char *piece, size_t piece_len,

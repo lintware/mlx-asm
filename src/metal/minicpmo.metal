@@ -2483,6 +2483,309 @@ kernel void mcpo_gdn_recurrence(
     for (uint e = 0u; e < epl; ++e) ssm_state[st_base + lane * epl + e] = half(ls[e]);
 }
 
+kernel void mcpo_gdn_conv_l2_verify(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv_in [[buffer(1)]],
+    device const float *w_conv [[buffer(2)]],
+    device const float *conv_state [[buffer(3)]],
+    device float *v_conv_win [[buffer(4)]],
+    device float *v_conv_out [[buffer(5)]],
+    uint head [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    uint sd = cfg[2];
+    uint ck = cfg[3];
+    float eps = as_type<float>(cfg[4]);
+    uint n_tok = cfg[5];
+    uint qkv_dim = (2u * hk + hv) * sd;
+    uint hist = ck - 1u;
+    uint win_stride = hist + n_tok;
+    if (head >= 2u * hk + hv) return;
+
+    uint epl = sd >> 5;
+    float hbuf[4][3];
+    for (uint e = 0u; e < epl; ++e) {
+        uint c = head * sd + lane * epl + e;
+        for (uint k = 0u; k < hist; ++k) {
+            float v = conv_state[ulong(c) * hist + k];
+            hbuf[e][k] = v;
+            v_conv_win[ulong(c) * win_stride + k] = v;
+        }
+    }
+
+    for (uint t = 0u; t < n_tok; ++t) {
+        device const float *qin = qkv_in + ulong(t) * qkv_dim;
+        device float *cout = v_conv_out + ulong(t) * qkv_dim;
+        float vals[4];
+        float sq = 0.0f;
+        for (uint e = 0u; e < epl; ++e) {
+            uint c = head * sd + lane * epl + e;
+            float acc = 0.0f;
+            for (uint k = 0u; k < hist; ++k) acc += hbuf[e][k] * w_conv[ulong(c) * ck + k];
+            float cur_v = qin[c];
+            v_conv_win[ulong(c) * win_stride + hist + t] = cur_v;
+            acc += cur_v * w_conv[ulong(c) * ck + hist];
+            for (uint k = 0u; k + 1u < hist; ++k) hbuf[e][k] = hbuf[e][k + 1u];
+            if (hist > 0u) hbuf[e][hist - 1u] = cur_v;
+            float sv = silu_f(acc);
+            vals[e] = sv;
+            sq += sv * sv;
+        }
+        if (head < 2u * hk) {
+            float inv = rsqrt(simd_sum(sq) + eps);
+            for (uint e = 0u; e < epl; ++e) vals[e] *= inv;
+        }
+        for (uint e = 0u; e < epl; ++e) {
+            uint c = head * sd + lane * epl + e;
+            cout[c] = vals[e];
+        }
+    }
+}
+
+kernel void mcpo_gdn_rec_verify128(
+    constant uint *cfg [[buffer(0)]],
+    device const float *conv_out [[buffer(1)]],
+    device const float *bg [[buffer(2)]],
+    device const half *ssm_state [[buffer(3)]],
+    device float *gdn_raw [[buffer(4)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    uint n_tok = cfg[3];
+    uint tiled = cfg[4];
+    uint row0 = tgpig.x * 8u;
+    uint row = row0 + sg;
+    uint head = tgpig.y;
+    if (head >= hv) return;
+    uint kh = tiled ? (head % hk) : (head / (hv / hk));
+    uint qkv_dim = (2u * hk + hv) * 128u;
+    uint v_dim = hv * 128u;
+    float scale = rsqrt(128.0f);
+
+    ulong st_base = ulong(head) * 16384ul + ulong(row) * 128ul;
+    device const half4 *s4 = (device const half4 *)(ssm_state + st_base);
+    float4 ls = float4(s4[lane]);
+
+    threadgroup float4 sq[8][32];
+    threadgroup float4 sk[8][32];
+    threadgroup float sv[8][8];
+    threadgroup float sb_tg[8];
+    threadgroup float sg_tg[8];
+
+    uint lt = tid >> 5;
+    uint li = tid & 31u;
+    if (lt < n_tok) {
+        device const float *ct = conv_out + ulong(lt) * qkv_dim;
+        sq[lt][li] = ((device const float4 *)(ct + kh * 128u))[li];
+        sk[lt][li] = ((device const float4 *)(ct + (hk + kh) * 128u))[li];
+        if (li < 8u) sv[lt][li] = ct[(2u * hk + head) * 128u + row0 + li];
+    }
+    if (tid < n_tok) {
+        sb_tg[tid] = bg[ulong(tid) * (2u * hv) + head];
+        sg_tg[tid] = exp(bg[ulong(tid) * (2u * hv) + hv + head]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint dt = 0u; dt < n_tok; ++dt) {
+        float v_r = sv[dt][sg];
+        float4 kv = sk[dt][lane];
+        float4 qv = sq[dt][lane];
+        ls *= sg_tg[dt];
+        float s_k = simd_sum(dot(ls, kv));
+        ls = fma(kv, (v_r - s_k) * sb_tg[dt], ls);
+        float y = simd_sum(dot(ls, qv));
+        if (lane == 0u) gdn_raw[ulong(dt) * v_dim + head * 128u + row] = y * scale;
+        ls = float4(half4(ls));
+    }
+}
+
+kernel void mcpo_gdn_rec_verify(
+    constant uint *cfg [[buffer(0)]],
+    device const float *conv_out [[buffer(1)]],
+    device const float *bg [[buffer(2)]],
+    device const half *ssm_state [[buffer(3)]],
+    device float *gdn_raw [[buffer(4)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    uint sd = cfg[2];
+    uint n_tok = cfg[3];
+    uint tiled = cfg[4];
+    uint qkv_dim = (2u * hk + hv) * sd;
+    uint v_dim = hv * sd;
+    uint row = tgpig.x * 4u + sg;
+    uint head = tgpig.y;
+    if (row >= sd || head >= hv) return;
+
+    uint kh = tiled ? (head % hk) : (head / (hv / hk));
+    float scale = rsqrt(float(sd));
+    ulong st_base = ulong(head) * sd * sd + ulong(row) * sd;
+    uint epl = sd >> 5;
+
+    float ls[4];
+    for (uint e = 0u; e < epl; ++e) ls[e] = float(ssm_state[st_base + lane * epl + e]);
+
+    for (uint t = 0u; t < n_tok; ++t) {
+        device const float *co = conv_out + ulong(t) * qkv_dim;
+        device const float *bgt = bg + ulong(t) * (2u * hv);
+        float beta = bgt[head];
+        float g_exp = exp(bgt[hv + head]);
+        float v_r = co[(2u * hk + head) * sd + row];
+
+        float kv[4];
+        float qv[4];
+        float s_k = 0.0f;
+        for (uint e = 0u; e < epl; ++e) {
+            uint idx = lane * epl + e;
+            ls[e] *= g_exp;
+            kv[e] = co[(hk + kh) * sd + idx];
+            qv[e] = co[kh * sd + idx];
+            s_k += ls[e] * kv[e];
+        }
+        s_k = simd_sum(s_k);
+        float delta = (v_r - s_k) * beta;
+        float y = 0.0f;
+        for (uint e = 0u; e < epl; ++e) {
+            ls[e] += kv[e] * delta;
+            y += ls[e] * qv[e];
+            ls[e] = float(half(ls[e]));
+        }
+        y = simd_sum(y);
+        if (lane == 0u) gdn_raw[ulong(t) * v_dim + head * sd + row] = y * scale;
+    }
+}
+
+kernel void mcpo_gdn_commit_conv_one(
+    constant uint *cfg [[buffer(0)]],
+    device const float *v_conv_win [[buffer(1)]],
+    device float *conv_state [[buffer(2)]],
+    uint c [[thread_position_in_grid]])
+{
+    uint qkv_dim = cfg[0];
+    uint hist = cfg[1];
+    uint n_tok = cfg[2];
+    uint n_commit = cfg[3];
+    if (c >= qkv_dim) return;
+    uint win_stride = hist + n_tok;
+    device const float *src = v_conv_win + ulong(c) * win_stride + n_commit;
+    device float *dst = conv_state + ulong(c) * hist;
+    for (uint k = 0u; k < hist; ++k) dst[k] = src[k];
+}
+
+kernel void mcpo_gdn_commit_ssm_one128(
+    constant uint *cfg [[buffer(0)]],
+    device const float *conv_out [[buffer(1)]],
+    device const float *bg [[buffer(2)]],
+    device half *ssm_state [[buffer(3)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    uint n_commit = cfg[3];
+    uint tiled = cfg[4];
+    uint row0 = tgpig.x * 8u;
+    uint row = row0 + sg;
+    uint head = tgpig.y;
+    if (head >= hv) return;
+    uint kh = tiled ? (head % hk) : (head / (hv / hk));
+    uint qkv_dim = (2u * hk + hv) * 128u;
+
+    ulong st_base = ulong(head) * 16384ul + ulong(row) * 128ul;
+    device half4 *s4 = (device half4 *)(ssm_state + st_base);
+    float4 ls = float4(s4[lane]);
+
+    threadgroup float4 sk[8][32];
+    threadgroup float sv[8][8];
+    threadgroup float sb_tg[8];
+    threadgroup float sg_tg[8];
+
+    uint lt = tid >> 5;
+    uint li = tid & 31u;
+    if (lt < n_commit) {
+        device const float *ct = conv_out + ulong(lt) * qkv_dim;
+        sk[lt][li] = ((device const float4 *)(ct + (hk + kh) * 128u))[li];
+        if (li < 8u) sv[lt][li] = ct[(2u * hk + head) * 128u + row0 + li];
+    }
+    if (tid < n_commit) {
+        sb_tg[tid] = bg[ulong(tid) * (2u * hv) + head];
+        sg_tg[tid] = exp(bg[ulong(tid) * (2u * hv) + hv + head]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint dt = 0u; dt < n_commit; ++dt) {
+        float v_r = sv[dt][sg];
+        float4 kv = sk[dt][lane];
+        ls *= sg_tg[dt];
+        float s_k = simd_sum(dot(ls, kv));
+        ls = fma(kv, (v_r - s_k) * sb_tg[dt], ls);
+        ls = float4(half4(ls));
+    }
+    s4[lane] = half4(ls);
+}
+
+kernel void mcpo_gdn_commit_ssm_one(
+    constant uint *cfg [[buffer(0)]],
+    device const float *conv_out [[buffer(1)]],
+    device const float *bg [[buffer(2)]],
+    device half *ssm_state [[buffer(3)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    uint sd = cfg[2];
+    uint n_commit = cfg[3];
+    uint tiled = cfg[4];
+    uint qkv_dim = (2u * hk + hv) * sd;
+    uint row = tgpig.x * 4u + sg;
+    uint head = tgpig.y;
+    if (row >= sd || head >= hv) return;
+
+    uint kh = tiled ? (head % hk) : (head / (hv / hk));
+    ulong st_base = ulong(head) * sd * sd + ulong(row) * sd;
+    uint epl = sd >> 5;
+
+    float ls[4];
+    for (uint e = 0u; e < epl; ++e) ls[e] = float(ssm_state[st_base + lane * epl + e]);
+
+    for (uint t = 0u; t < n_commit; ++t) {
+        device const float *co = conv_out + ulong(t) * qkv_dim;
+        device const float *bgt = bg + ulong(t) * (2u * hv);
+        float beta = bgt[head];
+        float g_exp = exp(bgt[hv + head]);
+        float v_r = co[(2u * hk + head) * sd + row];
+
+        float kv[4];
+        float s_k = 0.0f;
+        for (uint e = 0u; e < epl; ++e) {
+            uint idx = lane * epl + e;
+            ls[e] *= g_exp;
+            kv[e] = co[(hk + kh) * sd + idx];
+            s_k += ls[e] * kv[e];
+        }
+        s_k = simd_sum(s_k);
+        float delta = (v_r - s_k) * beta;
+        for (uint e = 0u; e < epl; ++e) {
+            ls[e] += kv[e] * delta;
+            ls[e] = float(half(ls[e]));
+        }
+    }
+    for (uint e = 0u; e < epl; ++e) ssm_state[st_base + lane * epl + e] = half(ls[e]);
+}
+
 kernel void mcpo_gdn_norm_gated(
     constant uint *cfg [[buffer(0)]],
     device const float *raw [[buffer(1)]],

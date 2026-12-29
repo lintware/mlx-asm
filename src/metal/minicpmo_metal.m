@@ -7,12 +7,14 @@
 #include <string.h>
 #include <unistd.h>
 #include "../minicpmo.h"
+#include "../ngram_sam.h"
 
 #define MCPO_MAX_WINDOWS 64
 #define MCPO_PF_CHUNK 512u
 #define MCPO_ARGMAX_PARTS 1024u
 #define MCPO_GQA_MAX_SPLITS 8u
 #define MCPO_MAX_WORK_TILES 2048u
+#define MCPO_MAX_VERIFY 8u
 
 typedef struct {
     id<MTLBuffer> buf;
@@ -57,6 +59,9 @@ typedef struct {
     mcpo_slice_t ffn_down_shexp;
     id<MTLBuffer> conv_state;
     id<MTLBuffer> ssm_state;
+    id<MTLBuffer> v_conv_win;
+    id<MTLBuffer> v_conv_out;
+    id<MTLBuffer> v_bg;
     id<MTLBuffer> k_cache;
     id<MTLBuffer> v_cache;
 } mcpo_gpu_layer_t;
@@ -229,6 +234,12 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_ssm_out_q6_k_nt1;
     id<MTLComputePipelineState> p_gdn_rec_pf128;
     id<MTLComputePipelineState> p_gdn_rec;
+    id<MTLComputePipelineState> p_gdn_conv_verify;
+    id<MTLComputePipelineState> p_gdn_rec_verify128;
+    id<MTLComputePipelineState> p_gdn_rec_verify;
+    id<MTLComputePipelineState> p_gdn_commit_conv;
+    id<MTLComputePipelineState> p_gdn_commit_ssm128;
+    id<MTLComputePipelineState> p_gdn_commit_ssm;
     id<MTLComputePipelineState> p_gdn_norm;
     id<MTLComputePipelineState> p_qk_rope_kv;
     id<MTLComputePipelineState> p_gqa_splitk;
@@ -881,7 +892,7 @@ static void encode_f16_linear(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
 
 static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                uint32_t n_tok, uint32_t n_seqs, uint32_t pos0,
-                               int run_lm_head, int run_argmax, int need_logits)
+                               int run_lm_head, int run_argmax, int need_logits, int is_verify)
 {
     const mcpo_llm_cfg_t *cfg = &e->cfg;
     uint32_t total_tok = n_tok * n_seqs;
@@ -917,17 +928,67 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             encode_gemv_or_gemm(e, enc, &ly->attn_qkv, e->b_xn, 0, e->b_qkv, 0, total_tok, qkv_dim, D, 0u);
             encode_gemv_or_gemm(e, enc, &ly->attn_gate, e->b_xn, 0, e->b_z, 0, total_tok, v_dim, D, 0u);
             uint32_t bp_cfg[2] = { HV, D };
+            id<MTLBuffer> bg_dst = is_verify ? ly->v_bg : e->b_bg;
             [enc setComputePipelineState:e->p_gdn_ba_proj];
             [enc setBytes:bp_cfg length:sizeof(bp_cfg) atIndex:0];
             [enc setBuffer:ly->ba_f16.buf offset:ly->ba_f16.off atIndex:1];
             [enc setBuffer:e->b_xn offset:0 atIndex:2];
             [enc setBuffer:ly->ssm_a.buf offset:ly->ssm_a.off atIndex:3];
             [enc setBuffer:ly->ssm_dt.buf offset:ly->ssm_dt.off atIndex:4];
-            [enc setBuffer:e->b_bg offset:0 atIndex:5];
+            [enc setBuffer:bg_dst offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((HV + 3u) / 4u, total_tok, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+            if (is_verify) {
+                uint32_t c_cfg[6] = { HK, HV, SD, cfg->ssm_conv_kernel, eps_bits, n_tok };
+                [enc setComputePipelineState:e->p_gdn_conv_verify];
+                [enc setBytes:c_cfg length:sizeof(c_cfg) atIndex:0];
+                [enc setBuffer:e->b_qkv offset:0 atIndex:1];
+                [enc setBuffer:ly->ssm_conv1d.buf offset:ly->ssm_conv1d.off atIndex:2];
+                [enc setBuffer:ly->conv_state offset:0 atIndex:3];
+                [enc setBuffer:ly->v_conv_win offset:0 atIndex:4];
+                [enc setBuffer:ly->v_conv_out offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(2u * HK + HV, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                uint32_t r_cfg[5] = { HK, HV, SD, n_tok, (uint32_t)cfg->gdn_head_tiled };
+                if (SD == 128u) {
+                    [enc setComputePipelineState:e->p_gdn_rec_verify128];
+                    [enc setBytes:r_cfg length:sizeof(r_cfg) atIndex:0];
+                    [enc setBuffer:ly->v_conv_out offset:0 atIndex:1];
+                    [enc setBuffer:ly->v_bg offset:0 atIndex:2];
+                    [enc setBuffer:ly->ssm_state offset:0 atIndex:3];
+                    [enc setBuffer:e->b_gdn_raw offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(16u, HV, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:e->p_gdn_rec_verify];
+                    [enc setBytes:r_cfg length:sizeof(r_cfg) atIndex:0];
+                    [enc setBuffer:ly->v_conv_out offset:0 atIndex:1];
+                    [enc setBuffer:ly->v_bg offset:0 atIndex:2];
+                    [enc setBuffer:ly->ssm_state offset:0 atIndex:3];
+                    [enc setBuffer:e->b_gdn_raw offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((SD + 3u) / 4u, HV, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                uint32_t ng_cfg[3] = { HV, SD, eps_bits };
+                [enc setComputePipelineState:e->p_gdn_norm];
+                [enc setBytes:ng_cfg length:sizeof(ng_cfg) atIndex:0];
+                [enc setBuffer:e->b_gdn_raw offset:0 atIndex:1];
+                [enc setBuffer:ly->ssm_norm.buf offset:ly->ssm_norm.off atIndex:2];
+                [enc setBuffer:e->b_z offset:0 atIndex:3];
+                [enc setBuffer:e->b_gdn_out offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(HV, total_tok, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                encode_gemv_or_gemm(e, enc, &ly->ssm_out, e->b_gdn_out, 0, e->b_x, 0, total_tok, D, v_dim, 1u);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            } else {
             if (n_tok == 1u) {
                 uint32_t c_cfg[5] = { HK, HV, SD, cfg->ssm_conv_kernel, eps_bits };
                 [enc setComputePipelineState:e->p_gdn_conv_step];
@@ -1032,6 +1093,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
 
                 encode_gemv_or_gemm(e, enc, &ly->ssm_out, e->b_gdn_out, 0, e->b_x, 0, total_tok, D, v_dim, 1u);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
             }
         } else {
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -1375,9 +1437,9 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
     }
 
     if (run_lm_head) {
-        uint32_t out_rows = (n_tok == 1u) ? n_seqs : 1u;
+        uint32_t out_rows = is_verify ? n_tok : ((n_tok == 1u) ? n_seqs : 1u);
         e->last_out_rows = out_rows;
-        NSUInteger x_last_off = (n_tok == 1u) ? 0 : (NSUInteger)((size_t)(n_tok - 1u) * D * sizeof(float));
+        NSUInteger x_last_off = (is_verify || n_tok == 1u) ? 0 : (NSUInteger)((size_t)(n_tok - 1u) * D * sizeof(float));
         uint32_t rms_cfg[2] = { D, eps_bits };
         [enc setComputePipelineState:e->p_rmsnorm];
         [enc setBytes:rms_cfg length:sizeof(rms_cfg) atIndex:0];
@@ -1692,6 +1754,12 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_ssm_out_q6_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q6_k_nt1");
     e->p_gdn_rec_pf128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128");
     e->p_gdn_rec = make_pso(e->dev, e->lib, @"mcpo_gdn_recurrence");
+    e->p_gdn_conv_verify = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_verify");
+    e->p_gdn_rec_verify128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_verify128");
+    e->p_gdn_rec_verify = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_verify");
+    e->p_gdn_commit_conv = make_pso(e->dev, e->lib, @"mcpo_gdn_commit_conv_one");
+    e->p_gdn_commit_ssm128 = make_pso(e->dev, e->lib, @"mcpo_gdn_commit_ssm_one128");
+    e->p_gdn_commit_ssm = make_pso(e->dev, e->lib, @"mcpo_gdn_commit_ssm_one");
     e->p_gdn_norm = make_pso(e->dev, e->lib, @"mcpo_gdn_norm_gated");
     e->p_qk_rope_kv = make_pso(e->dev, e->lib, @"mcpo_qk_norm_rope_kv");
     e->p_gqa_splitk = make_pso(e->dev, e->lib, @"mcpo_gqa_decode_splitk");
@@ -1832,6 +1900,9 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
                          e->cfg.ssm_state_size * sizeof(uint16_t);
             ly->conv_state = alloc_buf(e, csz);
             ly->ssm_state = alloc_buf(e, ssz);
+            ly->v_conv_win = alloc_buf(e, (size_t)(hist + MCPO_MAX_VERIFY) * qkv_dim * sizeof(float));
+            ly->v_conv_out = alloc_buf(e, (size_t)MCPO_MAX_VERIFY * qkv_dim * sizeof(float));
+            ly->v_bg = alloc_buf(e, (size_t)MCPO_MAX_VERIFY * 2u * e->cfg.ssm_dt_rank * sizeof(float));
         } else {
             snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", l);
             ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, nm, 1, 1, &ly->attn_q);
@@ -1901,10 +1972,11 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->b_u_exp = alloc_buf(e, (size_t)(e->cfg.n_experts + 2u) * sizeof(int32_t));
     e->b_u_mask = alloc_buf(e, (size_t)(e->cfg.n_experts + 2u) * sizeof(uint32_t));
     e->b_u_slot = alloc_buf(e, (size_t)(e->cfg.n_experts + 2u) * 8u * sizeof(uint32_t));
-    e->b_logits = alloc_buf(e, (size_t)e->max_batch * e->cfg.vocab_size * sizeof(float));
-    e->b_arg_vals = alloc_buf(e, (size_t)e->max_batch * MCPO_ARGMAX_PARTS * sizeof(float));
-    e->b_arg_idxs = alloc_buf(e, (size_t)e->max_batch * MCPO_ARGMAX_PARTS * sizeof(int32_t));
-    e->b_arg_out = alloc_buf(e, (size_t)e->max_batch * sizeof(int32_t));
+    uint32_t max_out = e->max_batch > MCPO_MAX_VERIFY ? e->max_batch : MCPO_MAX_VERIFY;
+    e->b_logits = alloc_buf(e, (size_t)max_out * e->cfg.vocab_size * sizeof(float));
+    e->b_arg_vals = alloc_buf(e, (size_t)max_out * MCPO_ARGMAX_PARTS * sizeof(float));
+    e->b_arg_idxs = alloc_buf(e, (size_t)max_out * MCPO_ARGMAX_PARTS * sizeof(int32_t));
+    e->b_arg_out = alloc_buf(e, (size_t)max_out * sizeof(int32_t));
 
     if (opts && opts->vision_path && opts->vision_path[0]) {
         e->vision = load_gpu_vision(e, opts->vision_path);
@@ -2011,7 +2083,7 @@ int mcpo_metal_prefill_tokens(mcpo_metal_engine_t *e, const int32_t *tokens, siz
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             encode_llm_forward(e, enc, chunk, 1u, e->pos, is_last, is_last && out_next_tok != NULL,
-                               out_next_tok == NULL);
+                               out_next_tok == NULL, 0);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -2039,7 +2111,7 @@ int mcpo_metal_prefill_embeds(mcpo_metal_engine_t *e, const float *embeds, size_
             id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             encode_llm_forward(e, enc, chunk, 1u, e->pos, is_last, is_last && out_next_tok != NULL,
-                               out_next_tok == NULL);
+                               out_next_tok == NULL, 0);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -2071,7 +2143,7 @@ int mcpo_metal_decode_step(mcpo_metal_engine_t *e, int32_t token_id, int32_t *ou
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        encode_llm_forward(e, enc, 1u, 1u, e->pos, 1, out_next_tok != NULL, out_next_tok == NULL);
+        encode_llm_forward(e, enc, 1u, 1u, e->pos, 1, out_next_tok != NULL, out_next_tok == NULL, 0);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -2103,6 +2175,90 @@ int mcpo_metal_get_logits(mcpo_metal_engine_t *e, float *out_logits)
     return 0;
 }
 
+static int mcpo_metal_verify_tokens(mcpo_metal_engine_t *e, const int32_t *vtoks, uint32_t nt,
+                                    int32_t *out_ver)
+{
+    if (!e || !vtoks || !out_ver || nt < 2u || nt > MCPO_MAX_VERIFY) return -1;
+    if (e->pos + nt > e->max_ctx) return -1;
+    uint32_t D = e->cfg.n_embd;
+    uint32_t rb = (uint32_t)mcpo_ggml_row_bytes(e->tok_embd.ggml_type, D);
+    memcpy([e->b_tok_ids contents], vtoks, nt * sizeof(int32_t));
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
+        [enc setComputePipelineState:e->p_embed];
+        [enc setBytes:ecfg length:sizeof(ecfg) atIndex:0];
+        [enc setBuffer:e->tok_embd.buf offset:e->tok_embd.off atIndex:1];
+        [enc setBuffer:e->b_tok_ids offset:0 atIndex:2];
+        [enc setBuffer:e->b_x offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, nt, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        encode_llm_forward(e, enc, nt, 1u, e->pos, 1, 1, 0, 1);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) return -1;
+    }
+    memcpy(out_ver, [e->b_arg_out contents], nt * sizeof(int32_t));
+    return 0;
+}
+
+static int mcpo_metal_commit_gdn(mcpo_metal_engine_t *e, uint32_t nt, uint32_t n_commit, int wait_sync)
+{
+    if (!e || n_commit == 0u || n_commit > nt) return -1;
+    const mcpo_llm_cfg_t *cfg = &e->cfg;
+    uint32_t HK = cfg->ssm_group_count;
+    uint32_t HV = cfg->ssm_dt_rank;
+    uint32_t SD = cfg->ssm_state_size;
+    uint32_t qkv_dim = (2u * HK + HV) * SD;
+    uint32_t hist = cfg->ssm_conv_kernel - 1u;
+    uint32_t cc_cfg[4] = { qkv_dim, hist, nt, n_commit };
+    uint32_t cs_cfg[5] = { HK, HV, SD, n_commit, (uint32_t)cfg->gdn_head_tiled };
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        for (uint32_t l = 0; l < cfg->n_layers; l++) {
+            mcpo_gpu_layer_t *ly = &e->layers[l];
+            if (!ly->is_gdn) continue;
+            [enc setComputePipelineState:e->p_gdn_commit_conv];
+            [enc setBytes:cc_cfg length:sizeof(cc_cfg) atIndex:0];
+            [enc setBuffer:ly->v_conv_win offset:0 atIndex:1];
+            [enc setBuffer:ly->conv_state offset:0 atIndex:2];
+            [enc dispatchThreads:MTLSizeMake(qkv_dim, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            if (SD == 128u) {
+                [enc setComputePipelineState:e->p_gdn_commit_ssm128];
+                [enc setBytes:cs_cfg length:sizeof(cs_cfg) atIndex:0];
+                [enc setBuffer:ly->v_conv_out offset:0 atIndex:1];
+                [enc setBuffer:ly->v_bg offset:0 atIndex:2];
+                [enc setBuffer:ly->ssm_state offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(16u, HV, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:e->p_gdn_commit_ssm];
+                [enc setBytes:cs_cfg length:sizeof(cs_cfg) atIndex:0];
+                [enc setBuffer:ly->v_conv_out offset:0 atIndex:1];
+                [enc setBuffer:ly->v_bg offset:0 atIndex:2];
+                [enc setBuffer:ly->ssm_state offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((SD + 3u) / 4u, HV, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        if (wait_sync) {
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) return -1;
+        }
+    }
+    return 0;
+}
+
 int mcpo_metal_generate(mcpo_metal_engine_t *e, const int32_t *prompt_ids, size_t n_prompt,
                         const mcpo_gen_params_t *params, mcpo_token_cb cb, void *user_ctx,
                         mcpo_gen_stats_t *out_stats)
@@ -2111,6 +2267,9 @@ int mcpo_metal_generate(mcpo_metal_engine_t *e, const int32_t *prompt_ids, size_
     mcpo_metal_reset(e);
     uint64_t rng = params->seed ? params->seed : 0x123456789ABCDEFULL;
     int greedy = (params->temperature <= 0.0f);
+    int use_sam = (greedy && params->sam_k > 0);
+    int sam_max_k = params->sam_k;
+    if (sam_max_k > (int)(MCPO_MAX_VERIFY - 1u)) sam_max_k = (int)(MCPO_MAX_VERIFY - 1u);
 
     double t0 = mcpo_now_sec();
     int32_t next_tok = 0;
@@ -2122,27 +2281,155 @@ int mcpo_metal_generate(mcpo_metal_engine_t *e, const int32_t *prompt_ids, size_
 
     int gen = 0;
     int stop_reason = 0;
+    int sam_steps = 0;
     double dec_t0 = mcpo_now_sec();
     char piece[512];
 
-    for (int step = 0; step < params->max_tokens; step++) {
+    if (use_sam) {
+        nc_sam_t sam;
+        if (nc_sam_init(&sam, n_prompt + (size_t)params->max_tokens + 64u) != 0) return -1;
+        nc_sam_sync_prompt(&sam, prompt_ids, n_prompt);
+
         if ((uint32_t)next_tok == e->cfg.eos_id || (uint32_t)next_tok == e->cfg.pad_id) {
             stop_reason = 1;
-            break;
-        }
-        gen++;
-        if (cb) {
-            size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, next_tok, piece, sizeof(piece)) : 0;
-            if (cb(next_tok, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) {
-                stop_reason = 2;
-                break;
+        } else {
+            gen = 1;
+            nc_sam_append(&sam, next_tok);
+            if (cb) {
+                size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, next_tok, piece, sizeof(piece)) : 0;
+                if (cb(next_tok, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) stop_reason = 2;
             }
         }
-        if (step + 1 >= params->max_tokens || e->pos >= e->max_ctx) break;
-        int32_t cur = next_tok;
-        if (mcpo_metal_decode_step(e, cur, greedy ? &next_tok : NULL) != 0) return -1;
-        if (!greedy) {
-            next_tok = mcpo_sample_token((const float *)[e->b_logits contents], e->cfg.vocab_size, params, &rng);
+
+        int suf_cooldown = 0;
+        int32_t draft[MCPO_MAX_VERIFY];
+        int32_t vtoks[MCPO_MAX_VERIFY];
+        int32_t ver[MCPO_MAX_VERIFY];
+
+        while (stop_reason == 0 && gen < params->max_tokens && e->pos < e->max_ctx) {
+            int rem_tok = params->max_tokens - gen;
+            int rem_ctx = (int)(e->max_ctx - e->pos) - 1;
+            int max_d = sam_max_k;
+            if (rem_tok < max_d) max_d = rem_tok;
+            if (rem_ctx < max_d) max_d = rem_ctx;
+
+            int nd = 0;
+            if (max_d >= 3) {
+                nc_sam_match_t sm = nc_sam_draft_direct(&sam, 6, max_d, draft);
+                nd = sm.n_draft;
+                if (suf_cooldown > 0 && sm.match_len < 10) nd = 0;
+                if (nd < 3) nd = 0;
+            }
+
+            if (nd == 0) {
+                int32_t cur = next_tok;
+                if (mcpo_metal_decode_step(e, cur, &next_tok) != 0) {
+                    nc_sam_free(&sam);
+                    return -1;
+                }
+                sam_steps++;
+                if (suf_cooldown > 0) suf_cooldown--;
+                if ((uint32_t)next_tok == e->cfg.eos_id || (uint32_t)next_tok == e->cfg.pad_id) {
+                    stop_reason = 1;
+                    break;
+                }
+                gen++;
+                nc_sam_append(&sam, next_tok);
+                if (cb) {
+                    size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, next_tok, piece, sizeof(piece)) : 0;
+                    if (cb(next_tok, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) {
+                        stop_reason = 2;
+                        break;
+                    }
+                }
+            } else {
+                uint32_t nt = 1u + (uint32_t)nd;
+                vtoks[0] = next_tok;
+                for (int k = 0; k < nd; k++) vtoks[1 + k] = draft[k];
+                if (mcpo_metal_verify_tokens(e, vtoks, nt, ver) != 0) {
+                    nc_sam_free(&sam);
+                    return -1;
+                }
+                sam_steps++;
+
+                uint32_t n_commit = 1u;
+                int all_matched = 1;
+                for (int k = 0; k < nd; k++) {
+                    int32_t tk = ver[k];
+                    if ((uint32_t)tk == e->cfg.eos_id || (uint32_t)tk == e->cfg.pad_id) {
+                        stop_reason = 1;
+                        all_matched = 0;
+                        break;
+                    }
+                    gen++;
+                    nc_sam_append(&sam, tk);
+                    if (cb) {
+                        size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, tk, piece, sizeof(piece)) : 0;
+                        if (cb(tk, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) {
+                            stop_reason = 2;
+                            all_matched = 0;
+                            break;
+                        }
+                    }
+                    if (gen >= params->max_tokens) {
+                        all_matched = 0;
+                        break;
+                    }
+                    if (tk == draft[k]) {
+                        n_commit++;
+                    } else {
+                        next_tok = tk;
+                        all_matched = 0;
+                        break;
+                    }
+                }
+                if (all_matched && stop_reason == 0 && gen < params->max_tokens) {
+                    int32_t bonus = ver[nd];
+                    if ((uint32_t)bonus == e->cfg.eos_id || (uint32_t)bonus == e->cfg.pad_id) {
+                        stop_reason = 1;
+                    } else {
+                        gen++;
+                        nc_sam_append(&sam, bonus);
+                        next_tok = bonus;
+                        if (cb) {
+                            size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, bonus, piece, sizeof(piece)) : 0;
+                            if (cb(bonus, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) {
+                                stop_reason = 2;
+                            }
+                        }
+                    }
+                }
+                e->pos += n_commit;
+                int will_stop = (stop_reason != 0 || gen >= params->max_tokens || e->pos >= e->max_ctx);
+                if (mcpo_metal_commit_gdn(e, nt, n_commit, will_stop) != 0) {
+                    nc_sam_free(&sam);
+                    return -1;
+                }
+                if (n_commit == 1u) suf_cooldown = 2;
+                else if (suf_cooldown > 0) suf_cooldown--;
+            }
+        }
+        nc_sam_free(&sam);
+    } else {
+        for (int step = 0; step < params->max_tokens; step++) {
+            if ((uint32_t)next_tok == e->cfg.eos_id || (uint32_t)next_tok == e->cfg.pad_id) {
+                stop_reason = 1;
+                break;
+            }
+            gen++;
+            if (cb) {
+                size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, next_tok, piece, sizeof(piece)) : 0;
+                if (cb(next_tok, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) {
+                    stop_reason = 2;
+                    break;
+                }
+            }
+            if (step + 1 >= params->max_tokens || e->pos >= e->max_ctx) break;
+            int32_t cur = next_tok;
+            if (mcpo_metal_decode_step(e, cur, greedy ? &next_tok : NULL) != 0) return -1;
+            if (!greedy) {
+                next_tok = mcpo_sample_token((const float *)[e->b_logits contents], e->cfg.vocab_size, params, &rng);
+            }
         }
     }
     double t_dec = mcpo_now_sec() - dec_t0;
@@ -2162,6 +2449,8 @@ int mcpo_metal_generate(mcpo_metal_engine_t *e, const int32_t *prompt_ids, size_
         out_stats->peak_rss_mb = rss_mb;
         out_stats->peak_phys_mb = phys_mb;
         out_stats->stop_reason = stop_reason;
+        out_stats->sam_steps = sam_steps;
+        out_stats->sam_accept_mean = (sam_steps > 0 && gen > 1) ? ((double)(gen - 1) / (double)sam_steps) : 1.0;
     }
     return 0;
 }
@@ -2230,7 +2519,7 @@ int mcpo_metal_generate_batch(mcpo_metal_engine_t *e, uint32_t batch_size,
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-            encode_llm_forward(e, enc, 1u, batch_size, e->pos, 1, 1, 0);
+            encode_llm_forward(e, enc, 1u, batch_size, e->pos, 1, 1, 0, 0);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

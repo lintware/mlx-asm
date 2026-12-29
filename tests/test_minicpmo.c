@@ -654,6 +654,25 @@ static int test_quants(void)
     return (min_cos < 0.995) ? 1 : 0;
 }
 
+#ifdef AI_HAS_METAL
+typedef struct {
+    int32_t *ids;
+    int cap;
+    int cnt;
+} sam_cap_t;
+
+static int sam_cap_cb(int32_t tid, const char *piece, size_t plen, int n_gen, double elapsed, void *u)
+{
+    (void)piece;
+    (void)plen;
+    (void)n_gen;
+    (void)elapsed;
+    sam_cap_t *c = (sam_cap_t *)u;
+    if (c->cnt < c->cap) c->ids[c->cnt++] = tid;
+    return 0;
+}
+#endif
+
 static int test_cpu_and_metal(void)
 {
     const char *llm_q4k_path = "/tmp/test_mcpo_llm_q4k.gguf";
@@ -807,6 +826,25 @@ static int test_cpu_and_metal(void)
         }
     }
     printf("  Metal Q4A B=4 determinism: PASS (%.1f agg tok/s)\n", btps);
+
+    int32_t ar_ids[64], sam_ids[64];
+    sam_cap_t cap_ar = { ar_ids, 64, 0 };
+    sam_cap_t cap_sam = { sam_ids, 64, 0 };
+    mcpo_gen_params_t gp_ar = { 0.0f, 1.0f, 0, 64, 1u, 0 };
+    mcpo_gen_params_t gp_sam = { 0.0f, 1.0f, 0, 64, 1u, 7 };
+    mcpo_gen_stats_t st_ar, st_sam;
+    if (mcpo_metal_generate(m_q4a, prompt, 16, &gp_ar, sam_cap_cb, &cap_ar, &st_ar) != 0 ||
+        mcpo_metal_generate(m_q4a, prompt, 16, &gp_sam, sam_cap_cb, &cap_sam, &st_sam) != 0) {
+        fail = 1;
+    } else {
+        int sam_diff = (cap_ar.cnt != cap_sam.cnt) ? 1 : 0;
+        for (int t = 0; t < cap_ar.cnt && t < cap_sam.cnt; t++) {
+            if (ar_ids[t] != sam_ids[t]) sam_diff++;
+        }
+        printf("  Metal Q4A SAM parity: %d/%d match (diff=%d, acc=%.2f)\n",
+               cap_sam.cnt - sam_diff, cap_ar.cnt, sam_diff, st_sam.sam_accept_mean);
+        if (sam_diff != 0) fail = 1;
+    }
     mcpo_metal_destroy(m_q4a_m3);
     mcpo_metal_destroy(m_q4a);
 #endif

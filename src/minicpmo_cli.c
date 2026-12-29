@@ -44,6 +44,8 @@ static void usage(const char *prog)
             "  -n TOKENS           Max tokens to generate (default 128)\n"
             "  --ctx N             Context length (default 4096)\n"
             "  --temp F            Sampling temperature (0 = greedy, default 0)\n"
+            "  --sam               Enable lossless SAM suffix speculative decoding (K=7)\n"
+            "  --sam-k N           SAM max draft tokens (1..7, 0 = off)\n"
             "  --q4a               Repack weights to interleaved 4-bit Q4A\n"
             "  --metal4 MODE       auto | on | off (default auto)\n"
             "  --shader-dir DIR    Directory holding minicpmo*.metal\n"
@@ -102,6 +104,7 @@ int main(int argc, char **argv)
     int max_tokens = 128;
     uint32_t max_ctx = 4096u;
     float temp = 0.0f;
+    int sam_k = 0;
     mcpo_weight_mode_t wmode = MCPO_W_NATIVE;
     mcpo_metal4_mode_t m4mode = MCPO_M4_AUTO;
     int use_cpu = 0;
@@ -120,6 +123,8 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "-n") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) max_ctx = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--sam") == 0) sam_k = 7;
+        else if (strcmp(argv[i], "--sam-k") == 0 && i + 1 < argc) sam_k = atoi(argv[++i]);
         else if (strcmp(argv[i], "--raw") == 0) raw = 1;
         else if (strcmp(argv[i], "--think") == 0) think = 1;
         else if (strcmp(argv[i], "--q4a") == 0) wmode = MCPO_W_Q4A;
@@ -156,6 +161,7 @@ int main(int argc, char **argv)
 
 #ifndef AI_HAS_METAL
     use_cpu = 1;
+    (void)sam_k;
     (void)shader_dir;
     (void)vision_path;
     (void)audio_path;
@@ -204,7 +210,7 @@ int main(int argc, char **argv)
         if (!has_tok) ids[0] = (int32_t)cfg->bos_id;
 
         float *logits = (float *)malloc((size_t)cfg->vocab_size * sizeof(float));
-        mcpo_gen_params_t gp = { temp, 0.95f, 20, max_tokens, 42u };
+        mcpo_gen_params_t gp = { temp, 0.95f, 20, max_tokens, 42u, 0 };
         uint64_t rng = 42u;
         double pf0 = mcpo_now_sec();
         mcpo_cpu_llm_forward_tokens(cpu, ids, n_ids, logits);
@@ -349,7 +355,7 @@ int main(int argc, char **argv)
 
     if (bench_nano) {
         const ai_tokenizer_t *tok = mcpo_metal_tokenizer(eng);
-        mcpo_gen_params_t gp = { 0.0f, 1.0f, 0, max_tokens, 1u };
+        mcpo_gen_params_t gp = { 0.0f, 1.0f, 0, max_tokens, 1u, sam_k };
         int32_t ids[4096];
         char formatted[8192];
 
@@ -361,13 +367,14 @@ int main(int argc, char **argv)
         double all_dec[64];
         double all_pf[64];
         double all_ttft[64];
+        double all_acc[64];
         int total_runs = 0;
         double peak_phys = 0.0, peak_rss = 0.0;
 
         for (int pi = 0; pi < 4; pi++) {
             mcpo_format_chat_prompt(NULL, NANO_PROMPTS[pi], 0, formatted, sizeof(formatted));
             size_t np = ai_tokenizer_encode(tok, formatted, ids, 4096);
-            double decs[16], pfs[16], ttfts[16];
+            double decs[16], pfs[16], ttfts[16], accs[16];
             int nrep = repeats > 16 ? 16 : repeats;
             int last_gen = 0;
             for (int r = 0; r < nrep; r++) {
@@ -380,11 +387,13 @@ int main(int argc, char **argv)
                 decs[r] = st.decode_tps;
                 pfs[r] = st.prefill_tps;
                 ttfts[r] = st.ttft_sec * 1e3;
+                accs[r] = st.sam_accept_mean;
                 last_gen = st.gen_tokens;
                 if (total_runs < 64) {
                     all_dec[total_runs] = st.decode_tps;
                     all_pf[total_runs] = st.prefill_tps;
                     all_ttft[total_runs] = st.ttft_sec * 1e3;
+                    all_acc[total_runs] = st.sam_accept_mean;
                     total_runs++;
                 }
                 if (st.peak_phys_mb > peak_phys) peak_phys = st.peak_phys_mb;
@@ -393,18 +402,34 @@ int main(int argc, char **argv)
             sort_doubles(decs, nrep);
             sort_doubles(pfs, nrep);
             sort_doubles(ttfts, nrep);
-            printf("NANO_PROMPT %-12s prompt=%zu gen=%d  decode=%.2f tok/s [%.2f, %.2f]  prefill=%.1f tok/s  ttft=%.2f ms\n",
-                   NANO_PROMPT_NAMES[pi], np, last_gen,
-                   decs[nrep / 2], decs[0], decs[nrep - 1],
-                   pfs[nrep / 2], ttfts[nrep / 2]);
+            sort_doubles(accs, nrep);
+            if (sam_k > 0) {
+                printf("NANO_PROMPT %-12s prompt=%zu gen=%d  decode=%.2f tok/s [%.2f, %.2f]  acc=%.2f  prefill=%.1f tok/s  ttft=%.2f ms\n",
+                       NANO_PROMPT_NAMES[pi], np, last_gen,
+                       decs[nrep / 2], decs[0], decs[nrep - 1],
+                       accs[nrep / 2], pfs[nrep / 2], ttfts[nrep / 2]);
+            } else {
+                printf("NANO_PROMPT %-12s prompt=%zu gen=%d  decode=%.2f tok/s [%.2f, %.2f]  prefill=%.1f tok/s  ttft=%.2f ms\n",
+                       NANO_PROMPT_NAMES[pi], np, last_gen,
+                       decs[nrep / 2], decs[0], decs[nrep - 1],
+                       pfs[nrep / 2], ttfts[nrep / 2]);
+            }
         }
         sort_doubles(all_dec, total_runs);
         sort_doubles(all_pf, total_runs);
         sort_doubles(all_ttft, total_runs);
-        printf("NANO_SUMMARY runs=%d decode_median=%.2f tok/s [%.2f, %.2f] prefill_median=%.1f tok/s ttft_median=%.2f ms load=%.2f s peak_phys=%.2f GB peak_rss=%.2f GB\n",
-               total_runs, all_dec[total_runs / 2], all_dec[0], all_dec[total_runs - 1],
-               all_pf[total_runs / 2], all_ttft[total_runs / 2],
-               mcpo_metal_load_sec(eng), peak_phys / 1024.0, peak_rss / 1024.0);
+        sort_doubles(all_acc, total_runs);
+        if (sam_k > 0) {
+            printf("NANO_SUMMARY runs=%d decode_median=%.2f tok/s [%.2f, %.2f] acc_median=%.2f prefill_median=%.1f tok/s ttft_median=%.2f ms load=%.2f s peak_phys=%.2f GB peak_rss=%.2f GB\n",
+                   total_runs, all_dec[total_runs / 2], all_dec[0], all_dec[total_runs - 1],
+                   all_acc[total_runs / 2], all_pf[total_runs / 2], all_ttft[total_runs / 2],
+                   mcpo_metal_load_sec(eng), peak_phys / 1024.0, peak_rss / 1024.0);
+        } else {
+            printf("NANO_SUMMARY runs=%d decode_median=%.2f tok/s [%.2f, %.2f] prefill_median=%.1f tok/s ttft_median=%.2f ms load=%.2f s peak_phys=%.2f GB peak_rss=%.2f GB\n",
+                   total_runs, all_dec[total_runs / 2], all_dec[0], all_dec[total_runs - 1],
+                   all_pf[total_runs / 2], all_ttft[total_runs / 2],
+                   mcpo_metal_load_sec(eng), peak_phys / 1024.0, peak_rss / 1024.0);
+        }
     }
 
     if (bench_pp > 0) {
@@ -435,7 +460,7 @@ int main(int argc, char **argv)
     if (bench_tg > 0) {
         int32_t ptoks[16];
         for (int i = 0; i < 16; i++) ptoks[i] = 200 + i;
-        mcpo_gen_params_t gp = { 0.0f, 1.0f, 0, bench_tg, 1u };
+        mcpo_gen_params_t gp = { 0.0f, 1.0f, 0, bench_tg, 1u, sam_k };
         mcpo_gen_stats_t wst;
         mcpo_metal_generate(eng, ptoks, 16, &gp, NULL, NULL, &wst);
         double *tps = (double *)malloc((size_t)repeats * sizeof(double));
@@ -553,7 +578,7 @@ int main(int argc, char **argv)
             }
         }
 
-        mcpo_gen_params_t gp = { temp, 0.95f, 20, max_tokens, 42u };
+        mcpo_gen_params_t gp = { temp, 0.95f, 20, max_tokens, 42u, sam_k };
         int32_t *gen_ids = (int32_t *)malloc((size_t)(max_tokens + 1) * sizeof(int32_t));
         stream_ctx_t sc = { !dump_tokens, dump_tokens, gen_ids, max_tokens, 0 };
         mcpo_gen_stats_t st;
@@ -581,9 +606,15 @@ int main(int argc, char **argv)
         } else {
             printf("\n");
         }
-        fprintf(stderr, "Stats: prompt=%zu prefill=%.1f tok/s (ttft=%.2f ms) gen=%d decode=%.2f tok/s phys=%.2f GB\n",
-                st.prompt_tokens, st.prefill_tps, st.ttft_sec * 1e3,
-                st.gen_tokens, st.decode_tps, st.peak_phys_mb / 1024.0);
+        if (sam_k > 0) {
+            fprintf(stderr, "Stats: prompt=%zu prefill=%.1f tok/s (ttft=%.2f ms) gen=%d decode=%.2f tok/s sam_acc=%.2f phys=%.2f GB\n",
+                    st.prompt_tokens, st.prefill_tps, st.ttft_sec * 1e3,
+                    st.gen_tokens, st.decode_tps, st.sam_accept_mean, st.peak_phys_mb / 1024.0);
+        } else {
+            fprintf(stderr, "Stats: prompt=%zu prefill=%.1f tok/s (ttft=%.2f ms) gen=%d decode=%.2f tok/s phys=%.2f GB\n",
+                    st.prompt_tokens, st.prefill_tps, st.ttft_sec * 1e3,
+                    st.gen_tokens, st.decode_tps, st.peak_phys_mb / 1024.0);
+        }
         free(gen_ids);
     }
 
