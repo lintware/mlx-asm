@@ -276,6 +276,8 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_moe_dedup_small;
     id<MTLComputePipelineState> p_moe_gu_dedup_q4a;
     id<MTLComputePipelineState> p_moe_dn_dedup_q4a;
+    id<MTLComputePipelineState> p_mm_moe_gu_dedup_q4a;
+    id<MTLComputePipelineState> p_mm_moe_dn_dedup_q4a;
     id<MTLComputePipelineState> p_moe_gu_dedup_q4_k;
     id<MTLComputePipelineState> p_moe_dn_dedup_q6_k;
     id<MTLComputePipelineState> p_moe_gu_dedup_q8_0;
@@ -1405,7 +1407,31 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                    ((ly->ffn_gate_exps.is_q4a && ly->ffn_down_exps.is_q4a) ||
                     (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K && ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K) ||
                     (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q8_0 && ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q8_0))) {
-            uint32_t d_cfg[5] = { total_tok, cfg->n_experts, topk, n_ff, D };
+            id<MTLComputePipelineState> p_gu = nil;
+            id<MTLComputePipelineState> p_dn = nil;
+            uint32_t gu_tile_n = 8u, dn_tile_n = 4u;
+            if (ly->ffn_gate_exps.is_q4a) {
+                if ((D & 127u) == 0u && e->p_mm_moe_gu_dedup_q4a) {
+                    p_gu = e->p_mm_moe_gu_dedup_q4a;
+                    gu_tile_n = 32u;
+                } else {
+                    p_gu = e->p_moe_gu_dedup_q4a;
+                }
+                if ((n_ff & 127u) == 0u && e->p_mm_moe_dn_dedup_q4a) {
+                    p_dn = e->p_mm_moe_dn_dedup_q4a;
+                    dn_tile_n = 64u;
+                } else {
+                    p_dn = e->p_moe_dn_dedup_q4a;
+                }
+            } else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) {
+                p_gu = e->p_moe_gu_dedup_q4_k;
+                p_dn = e->p_moe_dn_dedup_q6_k;
+            } else {
+                p_gu = e->p_moe_gu_dedup_q8_0;
+                p_dn = e->p_moe_dn_dedup_q8_0;
+            }
+
+            uint32_t d_cfg[7] = { total_tok, cfg->n_experts, topk, n_ff, D, gu_tile_n, dn_tile_n };
             [enc setComputePipelineState:e->p_moe_dedup_small];
             [enc setBytes:d_cfg length:sizeof(d_cfg) atIndex:0];
             [enc setBuffer:e->b_top_ids offset:0 atIndex:1];
@@ -1418,19 +1444,6 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-            id<MTLComputePipelineState> p_gu = nil;
-            id<MTLComputePipelineState> p_dn = nil;
-            if (ly->ffn_gate_exps.is_q4a) {
-                p_gu = e->p_moe_gu_dedup_q4a;
-                p_dn = e->p_moe_dn_dedup_q4a;
-            } else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) {
-                p_gu = e->p_moe_gu_dedup_q4_k;
-                p_dn = e->p_moe_dn_dedup_q6_k;
-            } else {
-                p_gu = e->p_moe_gu_dedup_q8_0;
-                p_dn = e->p_moe_dn_dedup_q8_0;
-            }
 
             uint32_t gu_cfg[3] = { n_ff, D, topk };
             [enc setComputePipelineState:p_gu];
@@ -1920,6 +1933,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_moe_dedup_small = make_pso(e->dev, e->lib, @"mcpo_moe_dedup_small");
     e->p_moe_gu_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_gu_dedup_q4a");
     e->p_moe_dn_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_dn_dedup_q4a");
+    e->p_mm_moe_gu_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_mm_moe_gu_dedup_q4a");
+    e->p_mm_moe_dn_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_mm_moe_dn_dedup_q4a");
     e->p_moe_gu_dedup_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_gu_dedup_q4_k");
     e->p_moe_dn_dedup_q6_k = make_pso(e->dev, e->lib, @"mcpo_moe_dn_dedup_q6_k");
     e->p_moe_gu_dedup_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_dedup_q8_0");
