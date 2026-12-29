@@ -661,6 +661,46 @@ static int slice_from_tensor(const gguf_file_t *g, const mcpo_mmap_wins_t *w,
     return -1;
 }
 
+static int copy_slice_owned(mcpo_metal_engine_t *e, const gguf_file_t *g,
+                            const gguf_tensor_t *t, mcpo_slice_t *out)
+{
+    out->buf = nil;
+    out->off = 0;
+    out->ggml_type = 0;
+    out->is_q4a = 0;
+    out->rows = 0;
+    out->cols = 0;
+    if (!t) return -1;
+    size_t nb = tensor_nbytes(t);
+    id<MTLBuffer> buf = alloc_buf(e, nb);
+    if (!buf) return -1;
+    memcpy([buf contents], gguf_tensor_data(g, t), nb);
+    out->buf = buf;
+    out->off = 0;
+    out->ggml_type = t->ggml_type;
+    out->is_q4a = 0;
+    out->cols = (uint32_t)t->dims[0];
+    out->rows = (t->ndims >= 2) ? (uint32_t)t->dims[1] : 1u;
+    return 0;
+}
+
+static int slice_llm_by_name(mcpo_metal_engine_t *e, const gguf_file_t *g,
+                             const mcpo_mmap_wins_t *w, const char *name, mcpo_slice_t *out)
+{
+    const gguf_tensor_t *t = gguf_find_tensor(g, name);
+    if (!t) return -1;
+    if (e->weight_mode == MCPO_W_Q4A) return copy_slice_owned(e, g, t, out);
+    return slice_from_tensor(g, w, t, out);
+}
+
+static int slice_llm_layer(mcpo_metal_engine_t *e, const gguf_file_t *g,
+                           const mcpo_mmap_wins_t *w, uint32_t l, const char *suf, mcpo_slice_t *out)
+{
+    char nm[128];
+    snprintf(nm, sizeof(nm), "blk.%u.%s", l, suf);
+    return slice_llm_by_name(e, g, w, nm, out);
+}
+
 static int slice_by_name(const gguf_file_t *g, const mcpo_mmap_wins_t *w,
                          const char *name, mcpo_slice_t *out)
 {
@@ -804,7 +844,11 @@ static int load_matrix_slice(mcpo_metal_engine_t *e, const gguf_file_t *g,
     if (allow_q4a && e->weight_mode == MCPO_W_Q4A && (t->dims[0] % 64u) == 0 && t->ggml_type != GGUF_TYPE_F32) {
         return repack_slice_q4a(e, g, t, n_slices, out);
     }
-    if (slice_from_tensor(g, w, t, out) != 0) return -1;
+    if (e->weight_mode == MCPO_W_Q4A) {
+        if (copy_slice_owned(e, g, t, out) != 0) return -1;
+    } else {
+        if (slice_from_tensor(g, w, t, out) != 0) return -1;
+    }
     e->weight_bytes += tensor_nbytes(t);
     return 0;
 }
@@ -2329,14 +2373,16 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         return NULL;
     }
     if (e->gguf.vocab_size > 0) ai_tokenizer_init(&e->tok, &e->gguf);
-    if (map_gguf_windows(e, &e->gguf, &e->llm_wins) != 0) {
-        mcpo_metal_destroy(e);
-        return NULL;
+    if (e->weight_mode != MCPO_W_Q4A) {
+        if (map_gguf_windows(e, &e->gguf, &e->llm_wins) != 0) {
+            mcpo_metal_destroy(e);
+            return NULL;
+        }
     }
 
     int ok = 0;
     ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, "token_embd.weight", 1, 0, &e->tok_embd);
-    ok |= slice_by_name(&e->gguf, &e->llm_wins, "output_norm.weight", &e->output_norm);
+    ok |= slice_llm_by_name(e, &e->gguf, &e->llm_wins, "output_norm.weight", &e->output_norm);
     if (gguf_find_tensor(&e->gguf, "output.weight")) {
         ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, "output.weight", 1, 1, &e->output);
     } else {
@@ -2352,8 +2398,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         mcpo_gpu_layer_t *ly = &e->layers[l];
         ly->is_gdn = mcpo_llm_layer_is_gdn(&e->cfg, l);
         char nm[128];
-        ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "attn_norm.weight", &ly->attn_norm);
-        ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "post_attention_norm.weight", &ly->post_norm);
+        ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "attn_norm.weight", &ly->attn_norm);
+        ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "post_attention_norm.weight", &ly->post_norm);
         ok |= build_router_f16(e, &e->gguf, l, &ly->router_f16);
 
         snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_exps.weight", l);
@@ -2376,10 +2422,10 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
             snprintf(nm, sizeof(nm), "blk.%u.attn_gate.weight", l);
             ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, nm, 1, 1, &ly->attn_gate);
             ok |= build_ba_f16(e, &e->gguf, l, &ly->ba_f16);
-            ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "ssm_a", &ly->ssm_a);
-            ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "ssm_dt.bias", &ly->ssm_dt);
-            ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "ssm_conv1d.weight", &ly->ssm_conv1d);
-            ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "ssm_norm.weight", &ly->ssm_norm);
+            ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "ssm_a", &ly->ssm_a);
+            ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "ssm_dt.bias", &ly->ssm_dt);
+            ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "ssm_conv1d.weight", &ly->ssm_conv1d);
+            ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "ssm_norm.weight", &ly->ssm_norm);
             snprintf(nm, sizeof(nm), "blk.%u.ssm_out.weight", l);
             ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, nm, 1, 1, &ly->ssm_out);
 
@@ -2400,8 +2446,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
             ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, nm, 1, 1, &ly->attn_v);
             snprintf(nm, sizeof(nm), "blk.%u.attn_output.weight", l);
             ok |= load_matrix_slice(e, &e->gguf, &e->llm_wins, nm, 1, 1, &ly->attn_o);
-            ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "attn_q_norm.weight", &ly->attn_q_norm);
-            ok |= slice_layer_t(&e->gguf, &e->llm_wins, l, "attn_k_norm.weight", &ly->attn_k_norm);
+            ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "attn_q_norm.weight", &ly->attn_q_norm);
+            ok |= slice_llm_layer(e, &e->gguf, &e->llm_wins, l, "attn_k_norm.weight", &ly->attn_k_norm);
 
             size_t kvsz = (size_t)e->max_batch * e->max_ctx * e->cfg.n_kv_heads * e->cfg.head_dim * sizeof(uint16_t);
             ly->k_cache = alloc_buf(e, kvsz);
