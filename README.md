@@ -194,7 +194,7 @@ Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to 
 |---|---|---|
 | **Dense transformers** | `src/model.c` | Zero-copy GGUF v2/v3 for **Qwen3 / Qwen2 / Llama-style** architectures across `Q8_0`, `Q4_0`, `F16`, `BF16`, and `F32` weights, with automatic tied/untied embeddings and optional QK-RMSNorm. |
 | **Hybrid MoE + speculative** | `src/metal/qwen4_*` | **Qwen4-35B-A3B**: 40-layer Gated DeltaNet, 256-expert top-8 MoE, 4-stream Hyper-Connections, 500K native QSA sparse attention, and **DFlash2** speculative decoding. |
-| **Omni-modal Hybrid MoE** | `src/minicpmo_*`, `src/metal/minicpmo*` | **MiniCPM-o 5.5 (35B-A3B)**: 40-layer hybrid GatedDeltaNet + Full GQA MoE (`Q4_K`/`Q6_K`/`Q8_0`/`Q4A`/`F16`/`BF16`/`F32`), 27-layer SigLIP2 Vision + `vit_merger` + resampler, and 24-layer Whisper Audio + projector, with Metal 3 and runtime-gated Metal 4 `matmul2d`. |
+| **Omni-modal Hybrid MoE** | `src/minicpmo_*`, `src/metal/minicpmo*` | **MiniCPM-o 5.5 (35B-A3B)**: 40-layer hybrid GatedDeltaNet + Full GQA MoE (`159.2 tok/s` Q4A / `113.6 tok/s` zero-copy NATIVE pure AR, `390.0 agg tok/s` at `B=8`, `254.5 tok/s` lossless `--sam` code-edit on M3 Ultra), 27-layer SigLIP2 Vision + `vit_merger` + resampler, and 24-layer Whisper Audio + projector, with Metal 3 and runtime-gated Metal 4 `32x128` `matmul2d` (`8,686 tok/s` Q4A / `8,181 tok/s` NATIVE 4L `pp512` on M5 Air). |
 
 ## Runtime flags
 
