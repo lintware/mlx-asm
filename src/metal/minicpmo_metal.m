@@ -199,6 +199,8 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_rmsnorm;
     id<MTLComputePipelineState> p_add;
     id<MTLComputePipelineState> p_gemv_q4a[4];
+    id<MTLComputePipelineState> p_mm_q4a_nt8;
+    id<MTLComputePipelineState> p_mm_q4a_nt8_32r;
     id<MTLComputePipelineState> p_gemv_q6_k[4];
     id<MTLComputePipelineState> p_gemv_q4_k[4];
     id<MTLComputePipelineState> p_gemv_q8_0[4];
@@ -787,6 +789,26 @@ static void encode_gemv_or_gemm(mcpo_metal_engine_t *e, id<MTLComputeCommandEnco
         uint32_t bkt = nt_bucket(M);
         uint32_t cfg[4] = { N, K, add_res, M };
         if (W->is_q4a) {
+            if (M >= 2u && (K & 127u) == 0u && e->p_mm_q4a_nt8) {
+                if (N <= 2048u && (K & 255u) == 0u && e->p_mm_q4a_nt8_32r) {
+                    [enc setComputePipelineState:e->p_mm_q4a_nt8_32r];
+                    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+                    [enc setBuffer:W->buf offset:W->off atIndex:1];
+                    [enc setBuffer:X offset:x_off atIndex:2];
+                    [enc setBuffer:Y offset:y_off atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 7u) / 8u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:e->p_mm_q4a_nt8];
+                    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+                    [enc setBuffer:W->buf offset:W->off atIndex:1];
+                    [enc setBuffer:X offset:x_off atIndex:2];
+                    [enc setBuffer:Y offset:y_off atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 7u) / 8u, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                return;
+            }
             [enc setComputePipelineState:e->p_gemv_q4a[bkt]];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:W->buf offset:W->off atIndex:1];
@@ -1633,6 +1655,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         e->p_gemv_q4_k[i] = make_pso(e->dev, e->lib, [@"mcpo_gemv_q4_k_nt" stringByAppendingString:nt_suf[i]]);
         e->p_gemv_q8_0[i] = make_pso(e->dev, e->lib, [@"mcpo_gemv_q8_0_nt" stringByAppendingString:nt_suf[i]]);
     }
+    e->p_mm_q4a_nt8 = make_pso(e->dev, e->lib, @"mcpo_mm_q4a_nt8");
+    e->p_mm_q4a_nt8_32r = make_pso(e->dev, e->lib, @"mcpo_mm_q4a_nt8_32r");
     e->p_gemv_q4_0 = make_pso(e->dev, e->lib, @"mcpo_gemv_q4_0");
     e->p_gemv_f16 = make_pso(e->dev, e->lib, @"mcpo_gemv_f16");
     e->p_gemv_bf16 = make_pso(e->dev, e->lib, @"mcpo_gemv_bf16");
