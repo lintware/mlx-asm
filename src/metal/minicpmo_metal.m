@@ -245,6 +245,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_ssm_out_q4a_nt1;
     id<MTLComputePipelineState> p_ssm_out_q6_k_nt1;
     id<MTLComputePipelineState> p_gdn_rec_pf128;
+    id<MTLComputePipelineState> p_gdn_rec_pf128_8r;
     id<MTLComputePipelineState> p_gdn_rec;
     id<MTLComputePipelineState> p_gdn_conv_verify;
     id<MTLComputePipelineState> p_gdn_rec_verify128;
@@ -1250,14 +1251,15 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                     [enc dispatchThreadgroups:MTLSizeMake(32u, HV, n_seqs)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else if (SD == 128u && n_tok >= 2u) {
-                    [enc setComputePipelineState:e->p_gdn_rec_pf128];
+                    int use_8r = e->metal4_active && e->p_gdn_rec_pf128_8r != nil;
+                    [enc setComputePipelineState:(use_8r ? e->p_gdn_rec_pf128_8r : e->p_gdn_rec_pf128)];
                     [enc setBytes:r_cfg length:sizeof(r_cfg) atIndex:0];
                     [enc setBuffer:e->b_conv offset:0 atIndex:1];
                     [enc setBuffer:e->b_bg offset:0 atIndex:2];
                     [enc setBuffer:ly->ssm_state offset:0 atIndex:3];
                     [enc setBuffer:e->b_gdn_raw offset:0 atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(16u, HV, n_seqs)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc dispatchThreadgroups:MTLSizeMake(use_8r ? 4u : 8u, HV, n_seqs)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     [enc setComputePipelineState:e->p_gdn_rec];
                     [enc setBytes:r_cfg length:sizeof(r_cfg) atIndex:0];
@@ -2197,6 +2199,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_ssm_out_q4a_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1");
     e->p_ssm_out_q6_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q6_k_nt1");
     e->p_gdn_rec_pf128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128");
+    e->p_gdn_rec_pf128_8r = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128_8r");
     e->p_gdn_rec = make_pso(e->dev, e->lib, @"mcpo_gdn_recurrence");
     e->p_gdn_conv_verify = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_verify");
     e->p_gdn_rec_verify128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_verify128");
