@@ -6585,10 +6585,11 @@ kernel void mcpo_layernorm_f32(
         sm += (v.x + v.y) + (v.z + v.w);
     }
     sm = simd_sum(sm);
-    threadgroup float ps[4];
-    if (lane == 0u) ps[sg] = sm;
+    threadgroup float pm[4];
+    threadgroup float pv[4];
+    if (lane == 0u) pm[sg] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = ((ps[0] + ps[1]) + (ps[2] + ps[3])) / float(dim);
+    float mean = ((pm[0] + pm[1]) + (pm[2] + pm[3])) / float(dim);
 
     float sv = 0.0f;
     for (uint i = tid; i < n4; i += 128u) {
@@ -6596,9 +6597,9 @@ kernel void mcpo_layernorm_f32(
         sv += dot(d, d);
     }
     sv = simd_sum(sv);
-    if (lane == 0u) ps[sg] = sv;
+    if (lane == 0u) pv[sg] = sv;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv = rsqrt(((ps[0] + ps[1]) + (ps[2] + ps[3])) / float(dim) + eps);
+    float inv = rsqrt(((pv[0] + pv[1]) + (pv[2] + pv[3])) / float(dim) + eps);
 
     for (uint i = tid; i < n4; i += 128u) {
         o4[i] = (x4[i] - mean) * inv * w4[i] + b4[i];

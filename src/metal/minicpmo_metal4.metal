@@ -2404,3 +2404,400 @@ kernel void mcpo_m4_lm_argmax_q4a(
         p_idxs[ulong(lane) * n_tgs + tg_id] = fi;
     }
 }
+
+kernel void mcpo_m4_pf_gqa_8h(
+    constant uint *cfg [[buffer(0)]],
+    device const float4 *q [[buffer(1)]],
+    device const float4 *qfull [[buffer(2)]],
+    device const half *k_cache [[buffer(3)]],
+    device const half *v_cache [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint pos0 = cfg[3];
+    uint max_ctx = cfg[4];
+    uint M = cfg[5];
+    uint kvh = tg.x;
+    uint tok0 = tg.y * 2u;
+    uint seq_idx = tg.z;
+    uint nt_q = min(2u, M - tok0);
+    uint max_pos = pos0 + tok0 + nt_q - 1u;
+    const float scale = 1.0f / 16.0f;
+    ulong seq_kv_off = ulong(seq_idx) * max_ctx * 2u * 256u;
+    ushort2 c = m4_lane_at(lane);
+
+    threadgroup half sq[16][256];
+    threadgroup float shared_blk[4096];
+    threadgroup half p_mat[16][32];
+    threadgroup float row_m[16];
+    threadgroup float row_l[16];
+    threadgroup float row_alpha[16];
+
+    {
+        uint qr = tid >> 3;
+        uint qc = (tid & 7u) * 8u;
+        uint qt = qr >> 3;
+        uint h = kvh * 8u + (qr & 7u);
+        threadgroup half4 *sq4 = (threadgroup half4 *)(sq[qr] + qc * 4u);
+        if (qt < nt_q) {
+            ulong tidx = ulong(seq_idx) * M + tok0 + qt;
+            device const float4 *qp = q + tidx * 1024u + h * 64u + qc;
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) sq4[j] = half4(qp[j]);
+        } else {
+            #pragma unroll
+            for (uint j = 0u; j < 8u; ++j) sq4[j] = half4(0.0h);
+        }
+    }
+    if (tid < 16u) { row_m[tid] = -1e30f; row_l[tid] = 0.0f; }
+
+    matmul2d<MCPO_M4_TILE, execution_simdgroup> op;
+    auto L = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto R = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto O0 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    auto O1 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) { O0[e] = 0.0f; O1[e] = 0.0f; }
+
+    uint d_sg = sg * 64u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t0 = 0u; t0 <= max_pos; t0 += 32u) {
+        uint tn = min(32u, max_pos + 1u - t0);
+
+        auto S = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) S[e] = 0.0f;
+
+        #pragma unroll
+        for (uint dd = 0u; dd < 64u; dd += 16u) {
+            uint kcol = d_sg + dd + c.x;
+            half4 a0 = *(threadgroup const half4 *)(sq[c.y] + kcol);
+            half4 a1 = *(threadgroup const half4 *)(sq[c.y + 8u] + kcol);
+            L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+            L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                uint kt = c.y + 8u * j;
+                half4 kv = (kt < tn)
+                    ? *(device const half4 *)(k_cache + seq_kv_off + (ulong(t0 + kt) * 2u + kvh) * 256u + kcol)
+                    : half4(0.0h);
+                R[4u * j + 0u] = kv.x; R[4u * j + 1u] = kv.y; R[4u * j + 2u] = kv.z; R[4u * j + 3u] = kv.w;
+            }
+            op.run(L, R, S);
+        }
+
+        threadgroup float *sp_my = shared_blk + sg * 512u;
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+            uint r = c.y + ((e >> 2) & 1u) * 8u;
+            uint col = c.x + (e >> 3) * 16u + (e & 3u);
+            sp_my[r * 32u + col] = S[e];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint i = 0u; i < 4u; ++i) {
+            uint r = sg * 4u + i;
+            uint qt = r >> 3;
+            uint lim_pos = pos0 + tok0 + qt;
+            uint idx = r * 32u + lane;
+            float sv_val = (lane < tn && qt < nt_q && (t0 + lane) <= lim_pos)
+                ? ((shared_blk[idx] + shared_blk[512u + idx]) + (shared_blk[1024u + idx] + shared_blk[1536u + idx])) * scale
+                : -1e30f;
+            float rm = simd_max(sv_val);
+            float old_m = row_m[r], old_l = row_l[r];
+            float new_m = max(old_m, rm);
+            float alpha = (old_l > 0.0f) ? exp(old_m - new_m) : 0.0f;
+            float pv = (sv_val > -1e20f) ? exp(sv_val - new_m) : 0.0f;
+            float ls = simd_sum(pv);
+            p_mat[r][lane] = half(pv);
+            if (lane == 0u) {
+                row_m[r] = new_m;
+                row_l[r] = old_l * alpha + ls;
+                row_alpha[r] = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup half *sv = (threadgroup half *)shared_blk;
+        {
+            uint kt = tid >> 2;
+            uint dc = (tid & 3u) * 64u;
+            if (kt < tn) {
+                device const half4 *vp = (device const half4 *)(v_cache + seq_kv_off + (ulong(t0 + kt) * 2u + kvh) * 256u + dc);
+                #pragma unroll
+                for (uint j = 0u; j < 16u; ++j) {
+                    half4 vv = vp[j];
+                    uint d0 = dc + j * 4u;
+                    sv[(d0 + 0u) * 32u + kt] = vv.x;
+                    sv[(d0 + 1u) * 32u + kt] = vv.y;
+                    sv[(d0 + 2u) * 32u + kt] = vv.z;
+                    sv[(d0 + 3u) * 32u + kt] = vv.w;
+                }
+            } else {
+                #pragma unroll
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint d0 = dc + j * 4u;
+                    sv[(d0 + 0u) * 32u + kt] = 0.0h;
+                    sv[(d0 + 1u) * 32u + kt] = 0.0h;
+                    sv[(d0 + 2u) * 32u + kt] = 0.0h;
+                    sv[(d0 + 3u) * 32u + kt] = 0.0h;
+                }
+            }
+        }
+        if (t0 > 0u) {
+            float a0 = row_alpha[c.y];
+            float a1 = row_alpha[c.y + 8u];
+            #pragma unroll
+            for (ushort q_i = 0u; q_i < 4u; ++q_i) {
+                O0[q_i] *= a0; O0[8u + q_i] *= a0;
+                O1[q_i] *= a0; O1[8u + q_i] *= a0;
+                O0[4u + q_i] *= a1; O0[12u + q_i] *= a1;
+                O1[4u + q_i] *= a1; O1[12u + q_i] *= a1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            half4 p0 = *(threadgroup const half4 *)(p_mat[c.y] + kk + c.x);
+            half4 p1 = *(threadgroup const half4 *)(p_mat[c.y + 8u] + kk + c.x);
+            L[0] = p0.x; L[1] = p0.y; L[2] = p0.z; L[3] = p0.w;
+            L[4] = p1.x; L[5] = p1.y; L[6] = p1.z; L[7] = p1.w;
+
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                half4 vv = *(threadgroup const half4 *)(sv + (d_sg + c.y + 8u * j) * 32u + kk + c.x);
+                R[4u * j + 0u] = vv.x; R[4u * j + 1u] = vv.y; R[4u * j + 2u] = vv.z; R[4u * j + 3u] = vv.w;
+            }
+            op.run(L, R, O0);
+
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                half4 vv = *(threadgroup const half4 *)(sv + (d_sg + 32u + c.y + 8u * j) * 32u + kk + c.x);
+                R[4u * j + 0u] = vv.x; R[4u * j + 1u] = vv.y; R[4u * j + 2u] = vv.z; R[4u * j + 3u] = vv.w;
+            }
+            op.run(L, R, O1);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint h = kvh * 8u + c.y;
+    {
+        float inv0 = 1.0f / row_l[c.y];
+        ulong tidx0 = ulong(seq_idx) * M + tok0;
+        device const float4 *g_base = qfull + tidx0 * 2048u + h * 128u + 64u;
+        device float4 *o_base = (device float4 *)(out + (tidx0 * 16u + h) * 256u);
+        uint c4 = (d_sg + c.x) >> 2;
+        float4 v00 = float4(O0[0], O0[1], O0[2], O0[3]) * inv0;
+        float4 v01 = float4(O0[8], O0[9], O0[10], O0[11]) * inv0;
+        float4 v10 = float4(O1[0], O1[1], O1[2], O1[3]) * inv0;
+        float4 v11 = float4(O1[8], O1[9], O1[10], O1[11]) * inv0;
+        o_base[c4] = v00 / (1.0f + exp(-g_base[c4]));
+        o_base[c4 + 4u] = v01 / (1.0f + exp(-g_base[c4 + 4u]));
+        o_base[c4 + 8u] = v10 / (1.0f + exp(-g_base[c4 + 8u]));
+        o_base[c4 + 12u] = v11 / (1.0f + exp(-g_base[c4 + 12u]));
+    }
+    if (nt_q > 1u) {
+        float inv1 = 1.0f / row_l[c.y + 8u];
+        ulong tidx1 = ulong(seq_idx) * M + tok0 + 1u;
+        device const float4 *g_base = qfull + tidx1 * 2048u + h * 128u + 64u;
+        device float4 *o_base = (device float4 *)(out + (tidx1 * 16u + h) * 256u);
+        uint c4 = (d_sg + c.x) >> 2;
+        float4 v00 = float4(O0[4], O0[5], O0[6], O0[7]) * inv1;
+        float4 v01 = float4(O0[12], O0[13], O0[14], O0[15]) * inv1;
+        float4 v10 = float4(O1[4], O1[5], O1[6], O1[7]) * inv1;
+        float4 v11 = float4(O1[12], O1[13], O1[14], O1[15]) * inv1;
+        o_base[c4] = v00 / (1.0f + exp(-g_base[c4]));
+        o_base[c4 + 4u] = v01 / (1.0f + exp(-g_base[c4 + 4u]));
+        o_base[c4 + 8u] = v10 / (1.0f + exp(-g_base[c4 + 8u]));
+        o_base[c4 + 12u] = v11 / (1.0f + exp(-g_base[c4 + 12u]));
+    }
+}
+
+template <uint NO>
+kernel void mcpo_m4_sdpa_bidir_t(
+    constant uint *cfg [[buffer(0)]],
+    device const float *q [[buffer(1)]],
+    device const float *k [[buffer(2)]],
+    device const float *v [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint seq = cfg[0];
+    uint n_heads = cfg[1];
+    uint hd = cfg[2];
+    uint dim = n_heads * hd;
+    uint h = tg.x;
+    uint q0 = tg.y * 64u;
+    if (h >= n_heads || q0 >= seq) return;
+    float scale = rsqrt(float(hd));
+    ushort2 c = m4_lane_at(lane);
+
+    threadgroup half sq[64][80];
+    threadgroup half skv_mem[3072];
+    threadgroup float ss[4][16][32];
+    threadgroup half sp[4][16][32];
+    threadgroup float row_m[4][16];
+    threadgroup float row_l[4][16];
+    threadgroup float row_a[4][16];
+
+    for (uint idx = tid; idx < 64u * 80u; idx += 128u) {
+        uint r = idx / 80u;
+        uint col = idx % 80u;
+        uint gr = q0 + r;
+        sq[r][col] = (gr < seq && col < hd) ? half(q[ulong(gr) * dim + h * hd + col]) : 0.0h;
+    }
+    if (lane < 16u) {
+        row_m[sg][lane] = -1e30f;
+        row_l[sg][lane] = 0.0f;
+        row_a[sg][lane] = 0.0f;
+    }
+
+    matmul2d<MCPO_M4_TILE, execution_simdgroup> op;
+    auto L = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto R = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto O0 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    auto O1 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    auto O2 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) { O0[e] = 0.0f; O1[e] = 0.0f; if (NO > 2u) O2[e] = 0.0f; }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t0 = 0u; t0 < seq; t0 += 32u) {
+        uint tn = min(32u, seq - t0);
+        for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
+            uint r = idx / 80u;
+            uint col = idx % 80u;
+            skv_mem[idx] = (r < tn && col < hd) ? half(k[ulong(t0 + r) * dim + h * hd + col]) : 0.0h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto S = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) S[e] = 0.0f;
+
+        uint qr0 = sg * 16u + c.y;
+        uint qr1 = qr0 + 8u;
+        for (uint dd = 0u; dd < hd; dd += 16u) {
+            uint kc = dd + c.x;
+            half4 a0 = *(threadgroup const half4 *)(sq[qr0] + kc);
+            half4 a1 = *(threadgroup const half4 *)(sq[qr1] + kc);
+            L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+            L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                half4 kv = *(threadgroup const half4 *)(skv_mem + (c.y + 8u * j) * 80u + kc);
+                R[4u * j + 0u] = kv.x; R[4u * j + 1u] = kv.y; R[4u * j + 2u] = kv.z; R[4u * j + 3u] = kv.w;
+            }
+            op.run(L, R, S);
+        }
+
+        m4_tile_to_tg(S, ss[sg], c);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint r = 0u; r < 16u; ++r) {
+            float sv_val = (lane < tn) ? (ss[sg][r][lane] * scale) : -1e30f;
+            float rm = simd_max(sv_val);
+            float old_m = row_m[sg][r], old_l = row_l[sg][r];
+            float new_m = max(old_m, rm);
+            float alpha = (old_l > 0.0f) ? exp(old_m - new_m) : 0.0f;
+            float pv = (lane < tn) ? exp(sv_val - new_m) : 0.0f;
+            float ls = simd_sum(pv);
+            sp[sg][r][lane] = half(pv);
+            if (lane == 0u) {
+                row_m[sg][r] = new_m;
+                row_l[sg][r] = old_l * alpha + ls;
+                row_a[sg][r] = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint v_cols = NO * 32u;
+        for (uint idx = tid; idx < 32u * v_cols; idx += 128u) {
+            uint kt = idx / v_cols;
+            uint d = idx % v_cols;
+            skv_mem[d * 32u + kt] = (kt < tn && d < hd) ? half(v[ulong(t0 + kt) * dim + h * hd + d]) : 0.0h;
+        }
+        if (t0 > 0u) {
+            float a0 = row_a[sg][c.y];
+            float a1 = row_a[sg][c.y + 8u];
+            #pragma unroll
+            for (ushort q_i = 0u; q_i < 4u; ++q_i) {
+                O0[q_i] *= a0; O0[8u + q_i] *= a0;
+                O0[4u + q_i] *= a1; O0[12u + q_i] *= a1;
+                O1[q_i] *= a0; O1[8u + q_i] *= a0;
+                O1[4u + q_i] *= a1; O1[12u + q_i] *= a1;
+                if (NO > 2u) {
+                    O2[q_i] *= a0; O2[8u + q_i] *= a0;
+                    O2[4u + q_i] *= a1; O2[12u + q_i] *= a1;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; kk += 16u) {
+            half4 p0 = *(threadgroup const half4 *)(sp[sg][c.y] + kk + c.x);
+            half4 p1 = *(threadgroup const half4 *)(sp[sg][c.y + 8u] + kk + c.x);
+            L[0] = p0.x; L[1] = p0.y; L[2] = p0.z; L[3] = p0.w;
+            L[4] = p1.x; L[5] = p1.y; L[6] = p1.z; L[7] = p1.w;
+
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                half4 vv = *(threadgroup const half4 *)(skv_mem + (c.y + 8u * j) * 32u + kk + c.x);
+                R[4u * j + 0u] = vv.x; R[4u * j + 1u] = vv.y; R[4u * j + 2u] = vv.z; R[4u * j + 3u] = vv.w;
+            }
+            op.run(L, R, O0);
+
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                half4 vv = *(threadgroup const half4 *)(skv_mem + (32u + c.y + 8u * j) * 32u + kk + c.x);
+                R[4u * j + 0u] = vv.x; R[4u * j + 1u] = vv.y; R[4u * j + 2u] = vv.z; R[4u * j + 3u] = vv.w;
+            }
+            op.run(L, R, O1);
+
+            if (NO > 2u) {
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    half4 vv = *(threadgroup const half4 *)(skv_mem + (64u + c.y + 8u * j) * 32u + kk + c.x);
+                    R[4u * j + 0u] = vv.x; R[4u * j + 1u] = vv.y; R[4u * j + 2u] = vv.z; R[4u * j + 3u] = vv.w;
+                }
+                op.run(L, R, O2);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv0 = 1.0f / row_l[sg][c.y];
+    float inv1 = 1.0f / row_l[sg][c.y + 8u];
+    uint gr0 = q0 + sg * 16u + c.y;
+    uint gr1 = gr0 + 8u;
+
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) {
+        uint is_hi_r = (e >> 2) & 1u;
+        uint gr = is_hi_r ? gr1 : gr0;
+        float inv = is_hi_r ? inv1 : inv0;
+        uint col0 = c.x + (e >> 3) * 16u + (e & 3u);
+        if (gr < seq) {
+            ulong base = ulong(gr) * dim + h * hd;
+            if (col0 < hd) out[base + col0] = O0[e] * inv;
+            if (col0 + 32u < hd) out[base + col0 + 32u] = O1[e] * inv;
+            if (NO > 2u && col0 + 64u < hd) out[base + col0 + 64u] = O2[e] * inv;
+        }
+    }
+}
+
+template [[host_name("mcpo_m4_sdpa_bidir_2")]] kernel void mcpo_m4_sdpa_bidir_t<2u>(
+    constant uint*, device const float*, device const float*, device const float*, device float*, uint2, ushort, ushort, ushort);
+template [[host_name("mcpo_m4_sdpa_bidir_3")]] kernel void mcpo_m4_sdpa_bidir_t<3u>(
+    constant uint*, device const float*, device const float*, device const float*, device float*, uint2, ushort, ushort, ushort);

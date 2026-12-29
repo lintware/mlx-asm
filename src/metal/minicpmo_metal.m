@@ -332,6 +332,9 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_m4_moe_gu_dedup_q4a;
     id<MTLComputePipelineState> p_m4_moe_dn_dedup_q4a;
     id<MTLComputePipelineState> p_m4_lm_argmax_q4a;
+    id<MTLComputePipelineState> p_m4_pf_gqa_8h;
+    id<MTLComputePipelineState> p_m4_sdpa_bidir_2;
+    id<MTLComputePipelineState> p_m4_sdpa_bidir_3;
 
     mcpo_gpu_vision_t *vision;
     mcpo_gpu_audio_t *audio;
@@ -1255,7 +1258,9 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                     cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, pos0, e->max_ctx, n_tok
                 };
                 if (cfg->n_heads == 16u && cfg->n_kv_heads == 2u && cfg->head_dim == 256u) {
-                    [enc setComputePipelineState:e->p_pf_gqa_8h];
+                    id<MTLComputePipelineState> p_gqa = (e->metal4_active && e->p_m4_pf_gqa_8h)
+                        ? e->p_m4_pf_gqa_8h : e->p_pf_gqa_8h;
+                    [enc setComputePipelineState:p_gqa];
                     [enc setBytes:pf_cfg length:sizeof(pf_cfg) atIndex:0];
                     [enc setBuffer:e->b_qrot offset:0 atIndex:1];
                     [enc setBuffer:e->b_qfull offset:0 atIndex:2];
@@ -2101,6 +2106,9 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         e->p_m4_moe_gu_dedup_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_moe_gu_dedup_q4a");
         e->p_m4_moe_dn_dedup_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_moe_dn_dedup_q4a");
         e->p_m4_lm_argmax_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_lm_argmax_q4a");
+        e->p_m4_pf_gqa_8h = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_gqa_8h");
+        e->p_m4_sdpa_bidir_2 = make_pso(e->dev, e->m4lib, @"mcpo_m4_sdpa_bidir_2");
+        e->p_m4_sdpa_bidir_3 = make_pso(e->dev, e->m4lib, @"mcpo_m4_sdpa_bidir_3");
     }
 
     if (gguf_open(&e->gguf, gguf_path) != 0 || mcpo_parse_llm_cfg(&e->gguf, &e->cfg) != 0) {
@@ -2839,6 +2847,20 @@ static void encode_sdpa_bidir(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
                               uint32_t seq, uint32_t n_heads, uint32_t hd)
 {
     uint32_t s_cfg[3] = { seq, n_heads, hd };
+    if (e->metal4_active && hd <= 80u) {
+        id<MTLComputePipelineState> pso = (hd <= 64u) ? e->p_m4_sdpa_bidir_2 : e->p_m4_sdpa_bidir_3;
+        if (pso) {
+            [enc setComputePipelineState:pso];
+            [enc setBytes:s_cfg length:sizeof(s_cfg) atIndex:0];
+            [enc setBuffer:b_q offset:0 atIndex:1];
+            [enc setBuffer:b_k offset:0 atIndex:2];
+            [enc setBuffer:b_v offset:0 atIndex:3];
+            [enc setBuffer:b_ao offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(n_heads, (seq + 63u) / 64u, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
+    }
     if (hd <= 80u) {
         [enc setComputePipelineState:e->p_sdpa_bidir_tc];
         [enc setBytes:s_cfg length:sizeof(s_cfg) atIndex:0];
