@@ -200,6 +200,7 @@ struct mcpo_metal_engine {
     id<MTLBuffer> b_arg_vals;
     id<MTLBuffer> b_arg_idxs;
     id<MTLBuffer> b_arg_out;
+    id<MTLBuffer> b_tok_ring;
     id<MTLBuffer> b_i8_codes;
     id<MTLBuffer> b_i8_scales;
 
@@ -1089,9 +1090,10 @@ static void encode_i8_gemm_q4a(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
-                               uint32_t n_tok, uint32_t n_seqs, uint32_t pos0,
-                               int run_lm_head, int run_argmax, int need_logits, int is_verify)
+static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                                  uint32_t n_tok, uint32_t n_seqs, uint32_t pos0,
+                                  int run_lm_head, int run_argmax, int need_logits, int is_verify,
+                                  id<MTLBuffer> arg_out_buf, NSUInteger arg_out_off)
 {
     const mcpo_llm_cfg_t *cfg = &e->cfg;
     uint32_t total_tok = n_tok * n_seqs;
@@ -1932,7 +1934,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             [enc setBytes:&n_parts length:4 atIndex:0];
             [enc setBuffer:e->b_arg_vals offset:0 atIndex:1];
             [enc setBuffer:e->b_arg_idxs offset:0 atIndex:2];
-            [enc setBuffer:e->b_arg_out offset:0 atIndex:3];
+            [enc setBuffer:arg_out_buf offset:arg_out_off atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             e->logits_valid = 0;
@@ -1996,7 +1998,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             [enc setBytes:&n_parts length:4 atIndex:0];
             [enc setBuffer:e->b_arg_vals offset:0 atIndex:1];
             [enc setBuffer:e->b_arg_idxs offset:0 atIndex:2];
-            [enc setBuffer:e->b_arg_out offset:0 atIndex:3];
+            [enc setBuffer:arg_out_buf offset:arg_out_off atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(out_rows, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             e->logits_valid = 0;
@@ -2020,13 +2022,49 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 [enc setBytes:&n_parts length:4 atIndex:0];
                 [enc setBuffer:e->b_arg_vals offset:0 atIndex:1];
                 [enc setBuffer:e->b_arg_idxs offset:0 atIndex:2];
-                [enc setBuffer:e->b_arg_out offset:0 atIndex:3];
+                [enc setBuffer:arg_out_buf offset:arg_out_off atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(out_rows, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
         }
         }
     }
+}
+
+static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                               uint32_t n_tok, uint32_t n_seqs, uint32_t pos0,
+                               int run_lm_head, int run_argmax, int need_logits, int is_verify)
+{
+    encode_llm_forward_ex(e, enc, n_tok, n_seqs, pos0, run_lm_head, run_argmax, need_logits, is_verify,
+                          e->b_arg_out, 0u);
+}
+
+static id<MTLCommandBuffer> submit_decode_cb(mcpo_metal_engine_t *e, uint32_t batch_size,
+                                             id<MTLBuffer> tok_buf, NSUInteger tok_off,
+                                             id<MTLBuffer> arg_buf, NSUInteger arg_off,
+                                             uint32_t step_pos)
+{
+    id<MTLCommandBuffer> cb = nil;
+    @autoreleasepool {
+        uint32_t D = e->cfg.n_embd;
+        uint32_t rb = (uint32_t)mcpo_ggml_row_bytes(e->tok_embd.ggml_type, D);
+        cb = [e->queue commandBufferWithUnretainedReferences];
+        if (!cb) return nil;
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
+        [enc setComputePipelineState:e->p_embed];
+        [enc setBytes:ecfg length:sizeof(ecfg) atIndex:0];
+        [enc setBuffer:e->tok_embd.buf offset:e->tok_embd.off atIndex:1];
+        [enc setBuffer:tok_buf offset:tok_off atIndex:2];
+        [enc setBuffer:e->b_x offset:0 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, batch_size, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        encode_llm_forward_ex(e, enc, 1u, batch_size, step_pos, 1, 1, 0, 0, arg_buf, arg_off);
+        [enc endEncoding];
+        [cb commit];
+    }
+    return cb;
 }
 
 static mcpo_gpu_vision_t *load_gpu_vision(mcpo_metal_engine_t *e, const char *path)
@@ -2511,6 +2549,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->b_arg_vals = alloc_buf(e, (size_t)max_out * MCPO_ARGMAX_PARTS * sizeof(float));
     e->b_arg_idxs = alloc_buf(e, (size_t)max_out * MCPO_ARGMAX_PARTS * sizeof(int32_t));
     e->b_arg_out = alloc_buf(e, (size_t)max_out * sizeof(int32_t));
+    e->b_tok_ring = alloc_buf(e, 4u * 256u);
     if (e->metal4_i8_active) {
         size_t i8_max = (size_t)max_t * D;
         size_t s_v = (size_t)max_t * v_dim;
@@ -2643,6 +2682,7 @@ void mcpo_metal_destroy(mcpo_metal_engine_t *e)
         e->b_work_tiles = nil; e->b_ind_gu = nil; e->b_ind_dn = nil;
         e->b_n_uniq = nil; e->b_u_exp = nil; e->b_u_mask = nil; e->b_u_slot = nil;
         e->b_logits = nil; e->b_arg_vals = nil; e->b_arg_idxs = nil; e->b_arg_out = nil;
+        e->b_tok_ring = nil;
         e->b_i8_codes = nil; e->b_i8_scales = nil;
         e->owned_bufs = nil;
         e->lib = nil;
@@ -3057,6 +3097,75 @@ int mcpo_metal_generate(mcpo_metal_engine_t *e, const int32_t *prompt_ids, size_
             }
         }
         nc_sam_free(&sam);
+    } else if (greedy) {
+        if ((uint32_t)next_tok == e->cfg.eos_id || (uint32_t)next_tok == e->cfg.pad_id) {
+            stop_reason = 1;
+        } else {
+            gen = 1;
+            if (cb) {
+                size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, next_tok, piece, sizeof(piece)) : 0;
+                if (cb(next_tok, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) stop_reason = 2;
+            }
+        }
+        if (stop_reason == 0 && gen < params->max_tokens && e->pos < e->max_ctx) {
+            int rem = params->max_tokens - gen;
+            int max_rem = (int)(e->max_ctx - e->pos);
+            if (rem > max_rem) rem = max_rem;
+            uint8_t *ring = (uint8_t *)[e->b_tok_ring contents];
+            *(int32_t *)ring = next_tok;
+            uint32_t cur_pos = e->pos;
+            uint32_t pending_slot = 1u;
+            id<MTLCommandBuffer> pending_cb = submit_decode_cb(e, 1u, e->b_tok_ring, 0u,
+                                                               e->b_tok_ring, 256u, cur_pos);
+            if (!pending_cb) return -1;
+            cur_pos++;
+            for (int k = 0; k < rem; k++) {
+                id<MTLCommandBuffer> next_cb = nil;
+                uint32_t next_slot = (pending_slot + 1u) & 3u;
+                if (k + 1 < rem) {
+                    next_cb = submit_decode_cb(e, 1u, e->b_tok_ring, (NSUInteger)pending_slot * 256u,
+                                               e->b_tok_ring, (NSUInteger)next_slot * 256u, cur_pos);
+                    if (!next_cb) {
+                        [pending_cb waitUntilCompleted];
+                        return -1;
+                    }
+                    cur_pos++;
+                }
+                [pending_cb waitUntilCompleted];
+                MTLCommandBufferStatus st = [pending_cb status];
+                pending_cb = nil;
+                if (st != MTLCommandBufferStatusCompleted) {
+                    if (next_cb) [next_cb waitUntilCompleted];
+                    return -1;
+                }
+                e->pos++;
+                int32_t tok = *(const int32_t *)(ring + (size_t)pending_slot * 256u);
+                if ((uint32_t)tok == e->cfg.eos_id || (uint32_t)tok == e->cfg.pad_id) {
+                    stop_reason = 1;
+                    if (next_cb) {
+                        [next_cb waitUntilCompleted];
+                        e->pos++;
+                        next_cb = nil;
+                    }
+                    break;
+                }
+                gen++;
+                if (cb) {
+                    size_t plen = e->tok.g ? ai_tokenizer_decode_piece(&e->tok, tok, piece, sizeof(piece)) : 0;
+                    if (cb(tok, piece, plen, gen, mcpo_now_sec() - t0, user_ctx) != 0) {
+                        stop_reason = 2;
+                        if (next_cb) {
+                            [next_cb waitUntilCompleted];
+                            e->pos++;
+                            next_cb = nil;
+                        }
+                        break;
+                    }
+                }
+                pending_cb = next_cb;
+                pending_slot = next_slot;
+            }
+        }
     } else {
         for (int step = 0; step < params->max_tokens; step++) {
             if ((uint32_t)next_tok == e->cfg.eos_id || (uint32_t)next_tok == e->cfg.pad_id) {
@@ -3073,10 +3182,8 @@ int mcpo_metal_generate(mcpo_metal_engine_t *e, const int32_t *prompt_ids, size_
             }
             if (step + 1 >= params->max_tokens || e->pos >= e->max_ctx) break;
             int32_t cur = next_tok;
-            if (mcpo_metal_decode_step(e, cur, greedy ? &next_tok : NULL) != 0) return -1;
-            if (!greedy) {
-                next_tok = mcpo_sample_token((const float *)[e->b_logits contents], e->cfg.vocab_size, params, &rng);
-            }
+            if (mcpo_metal_decode_step(e, cur, NULL) != 0) return -1;
+            next_tok = mcpo_sample_token((const float *)[e->b_logits contents], e->cfg.vocab_size, params, &rng);
         }
     }
     double t_dec = mcpo_now_sec() - dec_t0;
@@ -3108,12 +3215,10 @@ int mcpo_metal_generate_batch(mcpo_metal_engine_t *e, uint32_t batch_size,
                               double *out_prefill_sec, double *out_decode_sec,
                               double *out_decode_tps)
 {
-    if (!e || batch_size == 0 || batch_size > e->max_batch || !prompt_ids || n_prompt == 0 || max_tokens <= 0) {
+    if (!e || batch_size == 0 || batch_size > e->max_batch || batch_size > 32u || !prompt_ids || n_prompt == 0 || max_tokens <= 0) {
         return -1;
     }
     mcpo_metal_reset(e);
-    uint32_t D = e->cfg.n_embd;
-    uint32_t rb = (uint32_t)mcpo_ggml_row_bytes(e->tok_embd.ggml_type, D);
 
     double t0 = mcpo_now_sec();
     int32_t first_tok = 0;
@@ -3149,36 +3254,50 @@ int mcpo_metal_generate_batch(mcpo_metal_engine_t *e, uint32_t batch_size,
         if (out_tokens) out_tokens[s * (uint32_t)max_tokens] = first_tok;
     }
 
+    int rem = max_tokens - 1;
+    int max_rem = (int)(e->max_ctx - e->pos);
+    if (rem > max_rem) rem = max_rem;
+    uint8_t *ring = (uint8_t *)[e->b_tok_ring contents];
+    memcpy(ring, cur_toks, batch_size * sizeof(int32_t));
+
     double d0 = mcpo_now_sec();
     int steps_done = 0;
-    for (int step = 1; step < max_tokens && e->pos < e->max_ctx; step++) {
-        memcpy([e->b_tok_ids contents], cur_toks, batch_size * sizeof(int32_t));
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
-            [enc setComputePipelineState:e->p_embed];
-            [enc setBytes:ecfg length:sizeof(ecfg) atIndex:0];
-            [enc setBuffer:e->tok_embd.buf offset:e->tok_embd.off atIndex:1];
-            [enc setBuffer:e->b_tok_ids offset:0 atIndex:2];
-            [enc setBuffer:e->b_x offset:0 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, batch_size, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-            encode_llm_forward(e, enc, 1u, batch_size, e->pos, 1, 1, 0, 0);
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if ([cb status] != MTLCommandBufferStatusCompleted) return -1;
+    if (rem > 0) {
+        uint32_t cur_pos = e->pos;
+        uint32_t pending_slot = 1u;
+        id<MTLCommandBuffer> pending_cb = submit_decode_cb(e, batch_size, e->b_tok_ring, 0u,
+                                                           e->b_tok_ring, 256u, cur_pos);
+        if (!pending_cb) return -1;
+        cur_pos++;
+        for (int k = 0; k < rem; k++) {
+            id<MTLCommandBuffer> next_cb = nil;
+            uint32_t next_slot = (pending_slot + 1u) & 3u;
+            if (k + 1 < rem) {
+                next_cb = submit_decode_cb(e, batch_size, e->b_tok_ring, (NSUInteger)pending_slot * 256u,
+                                           e->b_tok_ring, (NSUInteger)next_slot * 256u, cur_pos);
+                if (!next_cb) {
+                    [pending_cb waitUntilCompleted];
+                    return -1;
+                }
+                cur_pos++;
+            }
+            [pending_cb waitUntilCompleted];
+            MTLCommandBufferStatus st = [pending_cb status];
+            pending_cb = nil;
+            if (st != MTLCommandBufferStatusCompleted) {
+                if (next_cb) [next_cb waitUntilCompleted];
+                return -1;
+            }
+            e->pos++;
+            const int32_t *nexts = (const int32_t *)(ring + (size_t)pending_slot * 256u);
+            for (uint32_t s = 0; s < batch_size; s++) {
+                cur_toks[s] = nexts[s];
+                if (out_tokens) out_tokens[s * (uint32_t)max_tokens + (uint32_t)(k + 1)] = nexts[s];
+            }
+            steps_done++;
+            pending_cb = next_cb;
+            pending_slot = next_slot;
         }
-        e->pos++;
-        const int32_t *nexts = (const int32_t *)[e->b_arg_out contents];
-        for (uint32_t s = 0; s < batch_size; s++) {
-            cur_toks[s] = nexts[s];
-            if (out_tokens) out_tokens[s * (uint32_t)max_tokens + (uint32_t)step] = nexts[s];
-        }
-        steps_done++;
     }
     double t_dec = mcpo_now_sec() - d0;
     if (out_prefill_sec) *out_prefill_sec = t_pf;
@@ -4020,34 +4139,28 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
     mcpo_metal_prefill_tokens(e, ptoks, ctx_pos, &next_tok);
     for (int w = 0; w < 3; w++) mcpo_metal_decode_step(e, next_tok, &next_tok);
 
-    double e2e_gpu[15], e2e_wall[15];
+    double e2e_gpu[31];
     uint32_t rb = (uint32_t)mcpo_ggml_row_bytes(e->tok_embd.ggml_type, D);
-    for (int r = 0; r < 15; r++) {
-        int32_t t_in = next_tok;
-        ((int32_t *)[e->b_tok_ids contents])[0] = t_in;
-        double tw0 = mcpo_now_sec();
-        @autoreleasepool {
-            id<MTLCommandBuffer> cb = [e->queue commandBufferWithUnretainedReferences];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            uint32_t ecfg[3] = { D, e->tok_embd.ggml_type, rb };
-            [enc setComputePipelineState:e->p_embed];
-            [enc setBytes:ecfg length:sizeof(ecfg) atIndex:0];
-            [enc setBuffer:e->tok_embd.buf offset:e->tok_embd.off atIndex:1];
-            [enc setBuffer:e->b_tok_ids offset:0 atIndex:2];
-            [enc setBuffer:e->b_x offset:0 atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            encode_llm_forward(e, enc, 1u, 1u, ctx_pos + (uint32_t)r, 1, 1, 0, 0);
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            e2e_gpu[r] = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+    uint8_t *ring = (uint8_t *)[e->b_tok_ring contents];
+    *(int32_t *)ring = next_tok;
+    double tw0 = mcpo_now_sec();
+    uint32_t pslot = 1u;
+    id<MTLCommandBuffer> pcb = submit_decode_cb(e, 1u, e->b_tok_ring, 0u, e->b_tok_ring, 256u, ctx_pos);
+    for (int r = 0; r < 31; r++) {
+        id<MTLCommandBuffer> ncb = nil;
+        uint32_t nslot = (pslot + 1u) & 3u;
+        if (r + 1 < 31) {
+            ncb = submit_decode_cb(e, 1u, e->b_tok_ring, (NSUInteger)pslot * 256u,
+                                   e->b_tok_ring, (NSUInteger)nslot * 256u, ctx_pos + (uint32_t)(r + 1));
         }
-        e2e_wall[r] = (mcpo_now_sec() - tw0) * 1e3;
-        next_tok = ((const int32_t *)[e->b_arg_out contents])[0];
+        [pcb waitUntilCompleted];
+        e2e_gpu[r] = ([pcb GPUEndTime] - [pcb GPUStartTime]) * 1e3;
+        next_tok = *(const int32_t *)(ring + (size_t)pslot * 256u);
+        pcb = ncb;
+        pslot = nslot;
     }
-    double dec_gpu_ms = median_d(e2e_gpu, 15);
-    double dec_wall_ms = median_d(e2e_wall, 15);
+    double dec_wall_ms = ((mcpo_now_sec() - tw0) * 1e3) / 31.0;
+    double dec_gpu_ms = median_d(e2e_gpu, 31);
 
     typedef struct {
         const char *name;
