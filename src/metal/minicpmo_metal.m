@@ -138,6 +138,7 @@ struct mcpo_metal_engine {
     id residency_set;
     char dev_name[128];
     int metal4_active;
+    int metal4_i8_active;
     mcpo_weight_mode_t weight_mode;
     double load_sec;
     uint64_t weight_bytes;
@@ -199,6 +200,8 @@ struct mcpo_metal_engine {
     id<MTLBuffer> b_arg_vals;
     id<MTLBuffer> b_arg_idxs;
     id<MTLBuffer> b_arg_out;
+    id<MTLBuffer> b_i8_codes;
+    id<MTLBuffer> b_i8_scales;
 
     id<MTLComputePipelineState> p_embed;
     id<MTLComputePipelineState> p_rmsnorm;
@@ -335,6 +338,12 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_m4_pf_gqa_8h;
     id<MTLComputePipelineState> p_m4_sdpa_bidir_2;
     id<MTLComputePipelineState> p_m4_sdpa_bidir_3;
+    id<MTLComputePipelineState> p_m4_i8_q64;
+    id<MTLComputePipelineState> p_m4_i8_gemm_q4a;
+    id<MTLComputePipelineState> p_m4_i8_pf_shexp_gu_q4a;
+    id<MTLComputePipelineState> p_m4_i8_pf_shexp_dn_q4a;
+    id<MTLComputePipelineState> p_m4_i8_pf_moe_gu_q4a;
+    id<MTLComputePipelineState> p_m4_i8_pf_moe_dn_q4a;
 
     mcpo_gpu_vision_t *vision;
     mcpo_gpu_audio_t *audio;
@@ -425,9 +434,9 @@ static id<MTLComputePipelineState> make_pso_epilogue(id<MTLDevice> dev, id<MTLLi
     return pso;
 }
 
-static int probe_metal4(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> m4lib)
+static int probe_metal4_kernel(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> m4lib, NSString *name)
 {
-    id<MTLComputePipelineState> pso = make_pso(dev, m4lib, @"mcpo_m4_layout_probe");
+    id<MTLComputePipelineState> pso = make_pso(dev, m4lib, name);
     if (!pso) return 0;
     id<MTLBuffer> out = [dev newBufferWithLength:32 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     memset([out contents], 0xFF, 32 * sizeof(uint32_t));
@@ -444,6 +453,11 @@ static int probe_metal4(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibr
     uint32_t bad = 0;
     for (int i = 0; i < 32; i++) bad |= res[i];
     return bad == 0;
+}
+
+static int probe_metal4(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> m4lib)
+{
+    return probe_metal4_kernel(dev, queue, m4lib, @"mcpo_m4_layout_probe");
 }
 
 static id<MTLLibrary> try_load_metal4(id<MTLDevice> dev, id<MTLCommandQueue> queue,
@@ -956,6 +970,34 @@ static void encode_f16_linear(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
+static void encode_i8_quantize64(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                                 id<MTLBuffer> src, uint32_t n_elems)
+{
+    uint32_t n_groups = n_elems >> 6;
+    [enc setComputePipelineState:e->p_m4_i8_q64];
+    [enc setBytes:&n_groups length:4 atIndex:0];
+    [enc setBuffer:src offset:0 atIndex:1];
+    [enc setBuffer:e->b_i8_codes offset:0 atIndex:2];
+    [enc setBuffer:e->b_i8_scales offset:0 atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(n_groups, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void encode_i8_gemm_q4a(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
+                               const mcpo_slice_t *W, id<MTLBuffer> Y, NSUInteger y_off,
+                               uint32_t M, uint32_t N, uint32_t K, uint32_t add_res)
+{
+    uint32_t cfg[4] = { M, N, K, add_res };
+    [enc setComputePipelineState:e->p_m4_i8_gemm_q4a];
+    [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
+    [enc setBuffer:e->b_i8_codes offset:0 atIndex:1];
+    [enc setBuffer:e->b_i8_scales offset:0 atIndex:2];
+    [enc setBuffer:W->buf offset:W->off atIndex:3];
+    [enc setBuffer:Y offset:y_off atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((N + 127u) / 128u, (M + 31u) / 32u, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncoder> enc,
                                uint32_t n_tok, uint32_t n_seqs, uint32_t pos0,
                                int run_lm_head, int run_argmax, int need_logits, int is_verify)
@@ -1012,18 +1054,34 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 [enc dispatchThreadgroups:MTLSizeMake((HV + 3u) / 4u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
-                encode_gemv_or_gemm(e, enc, &ly->attn_qkv, e->b_xn, 0, e->b_qkv, 0, total_tok, qkv_dim, D, 0u);
-                encode_gemv_or_gemm(e, enc, &ly->attn_gate, e->b_xn, 0, e->b_z, 0, total_tok, v_dim, D, 0u);
                 uint32_t bp_cfg[2] = { HV, D };
-                [enc setComputePipelineState:e->p_gdn_ba_proj];
-                [enc setBytes:bp_cfg length:sizeof(bp_cfg) atIndex:0];
-                [enc setBuffer:ly->ba_f16.buf offset:ly->ba_f16.off atIndex:1];
-                [enc setBuffer:e->b_xn offset:0 atIndex:2];
-                [enc setBuffer:ly->ssm_a.buf offset:ly->ssm_a.off atIndex:3];
-                [enc setBuffer:ly->ssm_dt.buf offset:ly->ssm_dt.off atIndex:4];
-                [enc setBuffer:bg_dst offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake((HV + 3u) / 4u, total_tok, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (total_tok >= 32u && e->metal4_i8_active && ly->attn_qkv.is_q4a && ly->attn_gate.is_q4a) {
+                    encode_i8_quantize64(e, enc, e->b_xn, total_tok * D);
+                    [enc setComputePipelineState:e->p_gdn_ba_proj];
+                    [enc setBytes:bp_cfg length:sizeof(bp_cfg) atIndex:0];
+                    [enc setBuffer:ly->ba_f16.buf offset:ly->ba_f16.off atIndex:1];
+                    [enc setBuffer:e->b_xn offset:0 atIndex:2];
+                    [enc setBuffer:ly->ssm_a.buf offset:ly->ssm_a.off atIndex:3];
+                    [enc setBuffer:ly->ssm_dt.buf offset:ly->ssm_dt.off atIndex:4];
+                    [enc setBuffer:bg_dst offset:0 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((HV + 3u) / 4u, total_tok, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    encode_i8_gemm_q4a(e, enc, &ly->attn_qkv, e->b_qkv, 0, total_tok, qkv_dim, D, 0u);
+                    encode_i8_gemm_q4a(e, enc, &ly->attn_gate, e->b_z, 0, total_tok, v_dim, D, 0u);
+                } else {
+                    encode_gemv_or_gemm(e, enc, &ly->attn_qkv, e->b_xn, 0, e->b_qkv, 0, total_tok, qkv_dim, D, 0u);
+                    encode_gemv_or_gemm(e, enc, &ly->attn_gate, e->b_xn, 0, e->b_z, 0, total_tok, v_dim, D, 0u);
+                    [enc setComputePipelineState:e->p_gdn_ba_proj];
+                    [enc setBytes:bp_cfg length:sizeof(bp_cfg) atIndex:0];
+                    [enc setBuffer:ly->ba_f16.buf offset:ly->ba_f16.off atIndex:1];
+                    [enc setBuffer:e->b_xn offset:0 atIndex:2];
+                    [enc setBuffer:ly->ssm_a.buf offset:ly->ssm_a.off atIndex:3];
+                    [enc setBuffer:ly->ssm_dt.buf offset:ly->ssm_dt.off atIndex:4];
+                    [enc setBuffer:bg_dst offset:0 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake((HV + 3u) / 4u, total_tok, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
             }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -1178,7 +1236,13 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                encode_gemv_or_gemm(e, enc, &ly->ssm_out, e->b_gdn_out, 0, e->b_x, 0, total_tok, D, v_dim, 1u);
+                if (total_tok >= 32u && e->metal4_i8_active && ly->ssm_out.is_q4a) {
+                    encode_i8_quantize64(e, enc, e->b_gdn_out, total_tok * v_dim);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    encode_i8_gemm_q4a(e, enc, &ly->ssm_out, e->b_x, 0, total_tok, D, v_dim, 1u);
+                } else {
+                    encode_gemv_or_gemm(e, enc, &ly->ssm_out, e->b_gdn_out, 0, e->b_x, 0, total_tok, D, v_dim, 1u);
+                }
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
             }
@@ -1188,9 +1252,18 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 encode_gemv_nt1_rms(e, enc, &ly->attn_k, e->b_x, &ly->attn_norm, e->b_kcur, kv_dim, D, 0u, eps_bits);
                 encode_gemv_nt1_rms(e, enc, &ly->attn_v, e->b_x, &ly->attn_norm, e->b_vcur, kv_dim, D, 0u, eps_bits);
             } else {
-                encode_gemv_or_gemm(e, enc, &ly->attn_q, e->b_xn, 0, e->b_qfull, 0, total_tok, full_q_dim, D, 0u);
-                encode_gemv_or_gemm(e, enc, &ly->attn_k, e->b_xn, 0, e->b_kcur, 0, total_tok, kv_dim, D, 0u);
-                encode_gemv_or_gemm(e, enc, &ly->attn_v, e->b_xn, 0, e->b_vcur, 0, total_tok, kv_dim, D, 0u);
+                if (total_tok >= 32u && e->metal4_i8_active &&
+                    ly->attn_q.is_q4a && ly->attn_k.is_q4a && ly->attn_v.is_q4a) {
+                    encode_i8_quantize64(e, enc, e->b_xn, total_tok * D);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    encode_i8_gemm_q4a(e, enc, &ly->attn_q, e->b_qfull, 0, total_tok, full_q_dim, D, 0u);
+                    encode_i8_gemm_q4a(e, enc, &ly->attn_k, e->b_kcur, 0, total_tok, kv_dim, D, 0u);
+                    encode_i8_gemm_q4a(e, enc, &ly->attn_v, e->b_vcur, 0, total_tok, kv_dim, D, 0u);
+                } else {
+                    encode_gemv_or_gemm(e, enc, &ly->attn_q, e->b_xn, 0, e->b_qfull, 0, total_tok, full_q_dim, D, 0u);
+                    encode_gemv_or_gemm(e, enc, &ly->attn_k, e->b_xn, 0, e->b_kcur, 0, total_tok, kv_dim, D, 0u);
+                    encode_gemv_or_gemm(e, enc, &ly->attn_v, e->b_xn, 0, e->b_vcur, 0, total_tok, kv_dim, D, 0u);
+                }
             }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -1283,8 +1356,14 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
 
-            encode_gemv_or_gemm(e, enc, &ly->attn_o, e->b_attn_out, 0, e->b_x, 0,
-                                total_tok, D, cfg->n_heads * cfg->head_dim, 1u);
+            if (total_tok >= 32u && e->metal4_i8_active && ly->attn_o.is_q4a) {
+                encode_i8_quantize64(e, enc, e->b_attn_out, total_tok * cfg->n_heads * cfg->head_dim);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                encode_i8_gemm_q4a(e, enc, &ly->attn_o, e->b_x, 0, total_tok, D, cfg->n_heads * cfg->head_dim, 1u);
+            } else {
+                encode_gemv_or_gemm(e, enc, &ly->attn_o, e->b_attn_out, 0, e->b_x, 0,
+                                    total_tok, D, cfg->n_heads * cfg->head_dim, 1u);
+            }
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
@@ -1295,6 +1374,10 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
         [enc setBuffer:e->b_xn offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(total_tok, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        int use_i8_moe = (total_tok >= 32u && e->metal4_i8_active && cfg->n_ff_shexp == n_ff &&
+                          ly->ffn_gate_exps.is_q4a && ly->ffn_up_exps.is_q4a && ly->ffn_down_exps.is_q4a &&
+                          ly->ffn_gate_shexp.is_q4a && ly->ffn_up_shexp.is_q4a && ly->ffn_down_shexp.is_q4a);
 
         if (total_tok == 1u) {
             uint32_t rg_cfg[3] = { cfg->n_experts, D, eps_bits };
@@ -1320,6 +1403,9 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_f16_linear(e, enc, &ly->router_f16, NULL, e->b_xn, 0, e->b_rlogits, 0,
                               total_tok, cfg->n_experts + 1u, D, 0u, 0u);
+            if (use_i8_moe) {
+                encode_i8_quantize64(e, enc, e->b_xn, total_tok * D);
+            }
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -1386,7 +1472,74 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            if (fuse_m4_shexp) {
+            if (use_i8_moe && fuse_m4_shexp) {
+                uint32_t sgu_cfg[4] = { total_tok, n_ff, D, topk };
+                [enc setComputePipelineState:e->p_m4_i8_pf_shexp_gu_q4a];
+                [enc setBytes:sgu_cfg length:sizeof(sgu_cfg) atIndex:0];
+                [enc setBuffer:ly->ffn_gate_shexp.buf offset:ly->ffn_gate_shexp.off atIndex:1];
+                [enc setBuffer:ly->ffn_up_shexp.buf offset:ly->ffn_up_shexp.off atIndex:2];
+                [enc setBuffer:e->b_i8_codes offset:0 atIndex:3];
+                [enc setBuffer:e->b_i8_scales offset:0 atIndex:4];
+                [enc setBuffer:e->b_moe_act offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 31u) / 32u, (total_tok + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                uint32_t gu_cfg[3] = { n_ff, D, topk };
+                [enc setComputePipelineState:e->p_m4_i8_pf_moe_gu_q4a];
+                [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
+                [enc setBuffer:ly->ffn_gate_exps.buf offset:ly->ffn_gate_exps.off atIndex:1];
+                [enc setBuffer:ly->ffn_up_exps.buf offset:ly->ffn_up_exps.off atIndex:2];
+                [enc setBuffer:e->b_i8_codes offset:0 atIndex:3];
+                [enc setBuffer:e->b_i8_scales offset:0 atIndex:4];
+                [enc setBuffer:e->b_bucket_tok offset:0 atIndex:5];
+                [enc setBuffer:e->b_bucket_slot offset:0 atIndex:6];
+                [enc setBuffer:e->b_work_tiles offset:0 atIndex:7];
+                [enc setBuffer:e->b_moe_act offset:0 atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_ind_gu indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                encode_i8_quantize64(e, enc, e->b_moe_act, total_tok * (topk + 1u) * n_ff);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                uint32_t dn_cfg[3] = { D, n_ff, topk };
+                [enc setComputePipelineState:e->p_m4_i8_pf_moe_dn_q4a];
+                [enc setBytes:dn_cfg length:sizeof(dn_cfg) atIndex:0];
+                [enc setBuffer:ly->ffn_down_exps.buf offset:ly->ffn_down_exps.off atIndex:1];
+                [enc setBuffer:e->b_i8_codes offset:0 atIndex:2];
+                [enc setBuffer:e->b_i8_scales offset:0 atIndex:3];
+                [enc setBuffer:e->b_top_w offset:0 atIndex:4];
+                [enc setBuffer:e->b_bucket_tok offset:0 atIndex:5];
+                [enc setBuffer:e->b_bucket_slot offset:0 atIndex:6];
+                [enc setBuffer:e->b_work_tiles offset:0 atIndex:7];
+                [enc setBuffer:e->b_slot_out offset:0 atIndex:8];
+                [enc dispatchThreadgroupsWithIndirectBuffer:e->b_ind_dn indirectBufferOffset:0
+                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                uint32_t sdn_cfg[4] = { total_tok, D, n_ff, topk };
+                [enc setComputePipelineState:e->p_m4_i8_pf_shexp_dn_q4a];
+                [enc setBytes:sdn_cfg length:sizeof(sdn_cfg) atIndex:0];
+                [enc setBuffer:ly->ffn_down_shexp.buf offset:ly->ffn_down_shexp.off atIndex:1];
+                [enc setBuffer:e->b_i8_codes offset:0 atIndex:2];
+                [enc setBuffer:e->b_i8_scales offset:0 atIndex:3];
+                [enc setBuffer:e->b_top_w offset:0 atIndex:4];
+                [enc setBuffer:e->b_slot_out offset:0 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 127u) / 128u, (total_tok + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+                uint32_t red_cfg[4] = { D, total_tok, topk, 0u };
+                [enc setComputePipelineState:e->p_moe_reduce_add];
+                [enc setBytes:red_cfg length:sizeof(red_cfg) atIndex:0];
+                [enc setBuffer:e->b_slot_out offset:0 atIndex:1];
+                [enc setBuffer:e->b_shexp_out offset:0 atIndex:2];
+                [enc setBuffer:e->b_top_w offset:0 atIndex:3];
+                [enc setBuffer:e->b_x offset:0 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(D >> 2, total_tok, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            } else if (fuse_m4_shexp) {
                 uint32_t sgu_cfg[4] = { total_tok, n_ff, D, topk };
                 [enc setComputePipelineState:m4_sh_gu];
                 [enc setBytes:sgu_cfg length:sizeof(sgu_cfg) atIndex:0];
@@ -2109,6 +2262,17 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         e->p_m4_pf_gqa_8h = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_gqa_8h");
         e->p_m4_sdpa_bidir_2 = make_pso(e->dev, e->m4lib, @"mcpo_m4_sdpa_bidir_2");
         e->p_m4_sdpa_bidir_3 = make_pso(e->dev, e->m4lib, @"mcpo_m4_sdpa_bidir_3");
+        if (probe_metal4_kernel(e->dev, e->queue, e->m4lib, @"mcpo_m4_layout_probe_i8")) {
+            e->p_m4_i8_q64 = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_quantize64");
+            e->p_m4_i8_gemm_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_gemm_q4a");
+            e->p_m4_i8_pf_shexp_gu_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_shexp_gu_q4a");
+            e->p_m4_i8_pf_shexp_dn_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_shexp_dn_q4a");
+            e->p_m4_i8_pf_moe_gu_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_moe_gu_q4a");
+            e->p_m4_i8_pf_moe_dn_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_moe_dn_q4a");
+            e->metal4_i8_active = (e->p_m4_i8_q64 != nil && e->p_m4_i8_gemm_q4a != nil &&
+                                   e->p_m4_i8_pf_shexp_gu_q4a != nil && e->p_m4_i8_pf_shexp_dn_q4a != nil &&
+                                   e->p_m4_i8_pf_moe_gu_q4a != nil && e->p_m4_i8_pf_moe_dn_q4a != nil);
+        }
     }
 
     if (gguf_open(&e->gguf, gguf_path) != 0 || mcpo_parse_llm_cfg(&e->gguf, &e->cfg) != 0) {
@@ -2252,6 +2416,17 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->b_arg_vals = alloc_buf(e, (size_t)max_out * MCPO_ARGMAX_PARTS * sizeof(float));
     e->b_arg_idxs = alloc_buf(e, (size_t)max_out * MCPO_ARGMAX_PARTS * sizeof(int32_t));
     e->b_arg_out = alloc_buf(e, (size_t)max_out * sizeof(int32_t));
+    if (e->metal4_i8_active) {
+        size_t i8_max = (size_t)max_t * D;
+        size_t s_v = (size_t)max_t * v_dim;
+        size_t s_ao = (size_t)max_t * e->cfg.n_heads * e->cfg.head_dim;
+        size_t s_ma = (size_t)max_t * (topk + 1u) * e->cfg.n_ff_exp;
+        if (s_v > i8_max) i8_max = s_v;
+        if (s_ao > i8_max) i8_max = s_ao;
+        if (s_ma > i8_max) i8_max = s_ma;
+        e->b_i8_codes = alloc_buf(e, i8_max);
+        e->b_i8_scales = alloc_buf(e, ((i8_max + 63u) / 64u) * 2u * sizeof(float));
+    }
 
     if (opts && opts->vision_path && opts->vision_path[0]) {
         e->vision = load_gpu_vision(e, opts->vision_path);
@@ -3309,8 +3484,17 @@ int mcpo_metal_bench_kernels(mcpo_metal_engine_t *e)
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [e->queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                int use_i8 = (M >= 32u && e->metal4_i8_active && w->is_q4a);
+                if (use_i8) {
+                    encode_i8_quantize64(e, enc, e->b_xn, M * K);
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                }
                 for (int r = 0; r < reps; r++) {
-                    encode_gemv_or_gemm(e, enc, w, e->b_xn, 0, e->b_qkv, 0, M, N, K, 0u);
+                    if (use_i8) {
+                        encode_i8_gemm_q4a(e, enc, w, e->b_qkv, 0, M, N, K, 0u);
+                    } else {
+                        encode_gemv_or_gemm(e, enc, w, e->b_xn, 0, e->b_qkv, 0, M, N, K, 0u);
+                    }
                 }
                 [enc endEncoding];
                 [cb commit];

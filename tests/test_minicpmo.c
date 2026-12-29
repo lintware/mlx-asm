@@ -817,6 +817,25 @@ static int test_cpu_and_metal(void)
            mcpo_metal_is_metal4(m_q4a), cos_pf, max_pf, cos_dec, max_dec);
     if (cos_pf < 0.9999 || cos_dec < 0.9999) fail = 1;
 
+    int32_t prompt32[32];
+    for (int i = 0; i < 32; i++) prompt32[i] = (int32_t)((i * 7 + 3) % 64);
+    int32_t g32_m3 = 0, g32_m4 = 0, gd32_m3 = 0, gd32_m4 = 0;
+    mcpo_metal_reset(m_q4a_m3);
+    mcpo_metal_reset(m_q4a);
+    mcpo_metal_prefill_tokens(m_q4a_m3, prompt32, 32, &g32_m3);
+    mcpo_metal_get_logits(m_q4a_m3, q4a_m3_pf);
+    mcpo_metal_decode_step(m_q4a_m3, dec_tok, &gd32_m3);
+    mcpo_metal_get_logits(m_q4a_m3, q4a_m3_dec);
+    mcpo_metal_prefill_tokens(m_q4a, prompt32, 32, &g32_m4);
+    mcpo_metal_get_logits(m_q4a, mg_pf);
+    mcpo_metal_decode_step(m_q4a, dec_tok, &gd32_m4);
+    mcpo_metal_get_logits(m_q4a, mg_dec);
+    cos_pf = cosine_sim(q4a_m3_pf, mg_pf, 64, &max_pf);
+    cos_dec = cosine_sim(q4a_m3_dec, mg_dec, 64, &max_dec);
+    printf("  Metal(m4=%d) Q4A M=32 INT8 vs M3: prefill cos=%.6f max=%.5f arg=(%d,%d) | decode cos=%.6f max=%.5f arg=(%d,%d)\n",
+           mcpo_metal_is_metal4(m_q4a), cos_pf, max_pf, g32_m3, g32_m4, cos_dec, max_dec, gd32_m3, gd32_m4);
+    if (cos_pf < 0.99 || cos_dec < 0.99 || g32_m3 != g32_m4 || gd32_m3 != gd32_m4) fail = 1;
+
     int32_t batch_out[16];
     double bpf = 0, bdec = 0, btps = 0;
     if (mcpo_metal_generate_batch(m_q4a, 4, prompt, 16, 4, batch_out, &bpf, &bdec, &btps) != 0) fail = 1;

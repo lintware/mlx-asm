@@ -433,8 +433,13 @@ int main(int argc, char **argv)
     }
 
     if (bench_pp > 0) {
+        uint32_t vsz = mcpo_metal_llm_cfg(eng)->vocab_size;
+        uint32_t base = (vsz > 100u) ? 100u : 0u;
+        uint32_t span = (vsz > 100u) ? (vsz - 100u) : vsz;
+        if (span > 1000u) span = 1000u;
+        if (span == 0u) span = 1u;
         int32_t *ptoks = (int32_t *)malloc((size_t)bench_pp * sizeof(int32_t));
-        for (int i = 0; i < bench_pp; i++) ptoks[i] = 100 + (i % 1000);
+        for (int i = 0; i < bench_pp; i++) ptoks[i] = (int32_t)(base + ((uint32_t)i % span));
         int32_t dummy = 0;
         mcpo_metal_reset(eng);
         mcpo_metal_prefill_tokens(eng, ptoks, (size_t)bench_pp, &dummy);
@@ -458,8 +463,9 @@ int main(int argc, char **argv)
     }
 
     if (bench_tg > 0) {
+        uint32_t vsz = mcpo_metal_llm_cfg(eng)->vocab_size;
         int32_t ptoks[16];
-        for (int i = 0; i < 16; i++) ptoks[i] = 200 + i;
+        for (int i = 0; i < 16; i++) ptoks[i] = (int32_t)((200u + (uint32_t)i) % (vsz ? vsz : 1u));
         mcpo_gen_params_t gp = { 0.0f, 1.0f, 0, bench_tg, 1u, sam_k };
         mcpo_gen_stats_t wst;
         mcpo_metal_generate(eng, ptoks, 16, &gp, NULL, NULL, &wst);
@@ -476,8 +482,9 @@ int main(int argc, char **argv)
     }
 
     if (bench_batch > 0) {
+        uint32_t vsz = mcpo_metal_llm_cfg(eng)->vocab_size;
         int32_t ptoks[32];
-        for (int i = 0; i < 32; i++) ptoks[i] = 300 + i;
+        for (int i = 0; i < 32; i++) ptoks[i] = (int32_t)((300u + (uint32_t)i) % (vsz ? vsz : 1u));
         double pf_s = 0.0, dec_s = 0.0, dtps = 0.0;
         mcpo_metal_generate_batch(eng, (uint32_t)bench_batch, ptoks, 32, max_tokens, NULL, &pf_s, &dec_s, &dtps);
         double *tps = (double *)malloc((size_t)repeats * sizeof(double));

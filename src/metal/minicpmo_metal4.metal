@@ -2801,3 +2801,331 @@ template [[host_name("mcpo_m4_sdpa_bidir_2")]] kernel void mcpo_m4_sdpa_bidir_t<
     constant uint*, device const float*, device const float*, device const float*, device float*, uint2, ushort, ushort, ushort);
 template [[host_name("mcpo_m4_sdpa_bidir_3")]] kernel void mcpo_m4_sdpa_bidir_t<3u>(
     constant uint*, device const float*, device const float*, device const float*, device float*, uint2, ushort, ushort, ushort);
+
+constexpr constant auto MCPO_M4_TILE_I8 = matmul2d_descriptor(
+    16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+constexpr constant auto MCPO_M4_TILE_I8_SET = matmul2d_descriptor(
+    16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply);
+
+static inline char4 m4_nibble_codes(ushort w) {
+    uint x = w;
+    x = (x | (x << 8)) & 0x00FF00FFu;
+    return as_type<char4>((x | (x << 4)) & 0x0F0F0F0Fu);
+}
+
+template <typename LT>
+static inline void m4_load_L_i8(
+    thread LT &L, device const char *codes,
+    ulong o0, bool ok0, ulong o1, bool ok1, uint kcol)
+{
+    char4 a0 = ok0 ? *(device const char4 *)(codes + o0 + kcol) : char4(0);
+    char4 a1 = ok1 ? *(device const char4 *)(codes + o1 + kcol) : char4(0);
+    L[0] = a0.x; L[1] = a0.y; L[2] = a0.z; L[3] = a0.w;
+    L[4] = a1.x; L[5] = a1.y; L[6] = a1.z; L[7] = a1.w;
+}
+
+template <typename DT>
+static inline void m4_i8_accum_dm(
+    thread float (&out0)[16], thread float (&out1)[16],
+    thread const DT &D0, thread const DT &D1, bool has_m1,
+    float4 d0, float4 m0, float4 d1, float4 m1,
+    float2 s00, float2 s01, float2 s10, float2 s11)
+{
+    float4 dv[2] = { d0, d1 };
+    float4 mv[2] = { m0, m1 };
+    float2 s0[2] = { s00, s01 };
+    float2 s1[2] = { s10, s11 };
+    #pragma unroll
+    for (ushort h = 0u; h < 2u; ++h) {
+        #pragma unroll
+        for (ushort i = 0u; i < 2u; ++i) {
+            ushort b = h * 8u + i * 4u;
+            float4 a0 = float4(int4(D0[b], D0[b + 1u], D0[b + 2u], D0[b + 3u]));
+            float4 y0 = fma(dv[h] * s0[i].x, a0, mv[h] * s0[i].y);
+            out0[b] += y0.x; out0[b + 1u] += y0.y; out0[b + 2u] += y0.z; out0[b + 3u] += y0.w;
+            if (has_m1) {
+                float4 a1 = float4(int4(D1[b], D1[b + 1u], D1[b + 2u], D1[b + 3u]));
+                float4 y1 = fma(dv[h] * s1[i].x, a1, mv[h] * s1[i].y);
+                out1[b] += y1.x; out1[b + 1u] += y1.y; out1[b + 2u] += y1.z; out1[b + 3u] += y1.w;
+            }
+        }
+    }
+}
+
+static inline void m4_i8_tile_q4a(
+    device const uchar *W, uint N, uint K,
+    device const char *codes, device const float2 *scales,
+    ulong o0, bool ok0, ulong o1, bool ok1, ulong o2, bool ok2, ulong o3, bool ok3,
+    bool has_m1, uint n0, uint g_start, uint g_step, ushort2 c,
+    thread float (&out0)[16], thread float (&out1)[16])
+{
+    uint ng = K >> 6;
+    uint k4 = K >> 2;
+    uint ch = c.x >> 2;
+    device const ushort *q_all = (device const ushort *)W;
+    device const half2 *dm_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+
+    matmul2d<MCPO_M4_TILE_I8, execution_simdgroup> op;
+    matmul2d<MCPO_M4_TILE_I8_SET, execution_simdgroup> op_set;
+    auto L = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto R = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto D0 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+    auto D1 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) { out0[e] = 0.0f; out1[e] = 0.0f; }
+
+    ulong so0 = o0 >> 6, so1 = o1 >> 6, so2 = o2 >> 6, so3 = o3 >> 6;
+    uint c_lo = n0 + c.x;
+    uint c_hi = c_lo + 16u;
+
+    for (uint g = g_start; g < ng; g += g_step) {
+        ushort4 nb_w[4];
+        #pragma unroll
+        for (ushort j = 0u; j < 4u; ++j) {
+            uint row = n0 + c.y + 8u * j;
+            if (row < N) {
+                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
+                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
+            } else {
+                nb_w[j] = ushort4(0u);
+            }
+        }
+        #pragma unroll
+        for (ushort qk = 0u; qk < 4u; ++qk) {
+            uint kcol = g * 64u + qk * 16u + c.x;
+            #pragma unroll
+            for (ushort j = 0u; j < 4u; ++j) {
+                char4 wv = m4_nibble_codes(nb_w[j][qk]);
+                R[4u * j + 0u] = wv.x; R[4u * j + 1u] = wv.y; R[4u * j + 2u] = wv.z; R[4u * j + 3u] = wv.w;
+            }
+            m4_load_L_i8(L, codes, o0, ok0, o1, ok1, kcol);
+            if (qk == 0u) op_set.run(L, R, D0); else op.run(L, R, D0);
+            if (has_m1) {
+                m4_load_L_i8(L, codes, o2, ok2, o3, ok3, kcol);
+                if (qk == 0u) op_set.run(L, R, D1); else op.run(L, R, D1);
+            }
+        }
+        half2 h00 = (c_lo + 0u < N) ? dm_all[ulong(c_lo + 0u) * ng + g] : half2(0.0h);
+        half2 h01 = (c_lo + 1u < N) ? dm_all[ulong(c_lo + 1u) * ng + g] : half2(0.0h);
+        half2 h02 = (c_lo + 2u < N) ? dm_all[ulong(c_lo + 2u) * ng + g] : half2(0.0h);
+        half2 h03 = (c_lo + 3u < N) ? dm_all[ulong(c_lo + 3u) * ng + g] : half2(0.0h);
+        half2 h10 = (c_hi + 0u < N) ? dm_all[ulong(c_hi + 0u) * ng + g] : half2(0.0h);
+        half2 h11 = (c_hi + 1u < N) ? dm_all[ulong(c_hi + 1u) * ng + g] : half2(0.0h);
+        half2 h12 = (c_hi + 2u < N) ? dm_all[ulong(c_hi + 2u) * ng + g] : half2(0.0h);
+        half2 h13 = (c_hi + 3u < N) ? dm_all[ulong(c_hi + 3u) * ng + g] : half2(0.0h);
+        float4 d0 = float4(h00.x, h01.x, h02.x, h03.x);
+        float4 m0 = float4(h00.y, h01.y, h02.y, h03.y);
+        float4 d1 = float4(h10.x, h11.x, h12.x, h13.x);
+        float4 m1 = float4(h10.y, h11.y, h12.y, h13.y);
+        float2 s00 = ok0 ? scales[so0 + g] : float2(0.0f);
+        float2 s01 = ok1 ? scales[so1 + g] : float2(0.0f);
+        float2 s10 = ok2 ? scales[so2 + g] : float2(0.0f);
+        float2 s11 = ok3 ? scales[so3 + g] : float2(0.0f);
+        m4_i8_accum_dm(out0, out1, D0, D1, has_m1, d0, m0, d1, m1, s00, s01, s10, s11);
+    }
+}
+
+kernel void mcpo_m4_layout_probe_i8(
+    device uint *bad [[buffer(0)]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort width [[threads_per_simdgroup]])
+{
+    matmul2d<MCPO_M4_TILE_I8, execution_simdgroup> op;
+    auto L = op.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto R = op.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto D = op.get_destination_cooperative_tensor<decltype(L), decltype(R), int32_t>();
+    ushort2 c = m4_lane_at(lane);
+    uint n = (width != 32u || L.get_capacity() != 8u || R.get_capacity() != 16u || D.get_capacity() != 16u) ? 1u : 0u;
+    for (ushort e = 0u; e < 8u; ++e) {
+        auto i = L.get_multidimensional_index(e);
+        n += (int(i[0]) != c.x + e % 4 || int(i[1]) != c.y + (e / 4) * 8);
+    }
+    for (ushort e = 0u; e < 16u; ++e) {
+        auto i = R.get_multidimensional_index(e);
+        n += (int(i[0]) != c.x + e % 4 || int(i[1]) != c.y + (e / 4) * 8);
+    }
+    for (ushort e = 0u; e < 16u; ++e) {
+        auto i = D.get_multidimensional_index(e);
+        n += (int(i[0]) != c.x + (e / 8) * 16 + e % 4 || int(i[1]) != c.y + (e / 4 % 2) * 8);
+    }
+    bad[lane] = n;
+}
+
+kernel void mcpo_m4_i8_quantize64(
+    constant uint *cfg [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device char *codes [[buffer(2)]],
+    device float2 *scales [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= cfg[0]) return;
+    device const float4 *in = (device const float4 *)(x + ulong(tid) * 64u);
+    device char4 *out = (device char4 *)(codes + ulong(tid) * 64u);
+    float4 peak4 = 0.0f;
+    #pragma unroll
+    for (ushort i = 0u; i < 16u; ++i) peak4 = max(peak4, fabs(in[i]));
+    float peak = max(max(peak4.x, peak4.y), max(peak4.z, peak4.w));
+    float inv = peak > 0x1p-100f ? (127.0f / peak) : 0.0f;
+    float step = peak > 0x1p-100f ? (peak / 127.0f) : 0.0f;
+    int4 total = 0;
+    #pragma unroll
+    for (ushort i = 0u; i < 16u; ++i) {
+        int4 q = int4(clamp(rint(in[i] * inv), -127.0f, 127.0f));
+        out[i] = char4(q);
+        total += q;
+    }
+    scales[tid] = float2(step, step * float((total.x + total.y) + (total.z + total.w)));
+}
+
+kernel void mcpo_m4_i8_gemm_q4a(
+    constant uint *cfg [[buffer(0)]],
+    device const char *codes [[buffer(1)]],
+    device const float2 *scales [[buffer(2)]],
+    device const uchar *W [[buffer(3)]],
+    device float *C [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint M = cfg[0], N = cfg[1], K = cfg[2], add_res = cfg[3];
+    uint m0 = tg.y * 32u;
+    uint n0 = (tg.x * 4u + sg) * 32u;
+    if (m0 >= M || n0 >= N) return;
+    bool has_m1 = (m0 + 16u) < M;
+    ushort2 c = m4_lane_at(lane);
+    uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
+    ulong o0 = ulong(r0) * K, o1 = ulong(r1) * K, o2 = ulong(r2) * K, o3 = ulong(r3) * K;
+    float out0[16], out1[16];
+    m4_i8_tile_q4a(W, N, K, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, 0u, 1u, c, out0, out1);
+    m4_store_dense(out0, C, M, N, m0, n0, add_res, c);
+    if (has_m1) m4_store_dense(out1, C, M, N, m0 + 16u, n0, add_res, c);
+}
+
+kernel void mcpo_m4_i8_pf_shexp_gu_q4a(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_gate [[buffer(1)]],
+    device const uchar *w_up [[buffer(2)]],
+    device const char *codes [[buffer(3)]],
+    device const float2 *scales [[buffer(4)]],
+    device float *moe_act [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint M = cfg[0], n_ff = cfg[1], dim = cfg[2], topk = cfg[3];
+    uint m0 = tg.y * 32u;
+    uint n0 = tg.x * 32u;
+    if (m0 >= M || n0 >= n_ff) return;
+    uint cnt = min(32u, M - m0);
+    bool has_m1 = cnt > 16u;
+    device const uchar *W = (sg >= 2u) ? w_up : w_gate;
+    ushort2 c = m4_lane_at(lane);
+    uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
+    ulong o0 = ulong(r0) * dim, o1 = ulong(r1) * dim, o2 = ulong(r2) * dim, o3 = ulong(r3) * dim;
+    float out0[16], out1[16];
+    m4_i8_tile_q4a(W, n_ff, dim, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, sg & 1u, 2u, c, out0, out1);
+    threadgroup float red[4][16][32];
+    m4_reduce_shexp_gu(out0, out1, red, moe_act, m0, cnt, n_ff, topk, n0, sg, lane, c);
+}
+
+kernel void mcpo_m4_i8_pf_shexp_dn_q4a(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_dn [[buffer(1)]],
+    device const char *codes [[buffer(2)]],
+    device const float2 *scales [[buffer(3)]],
+    device const float *top_w [[buffer(4)]],
+    device float *slot_out [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint M = cfg[0], dim = cfg[1], n_ff = cfg[2], topk = cfg[3];
+    uint m0 = tg.y * 32u;
+    uint n0 = (tg.x * 4u + sg) * 32u;
+    if (m0 >= M || n0 >= dim) return;
+    bool has_m1 = (m0 + 16u) < M;
+    ushort2 c = m4_lane_at(lane);
+    uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
+    ulong o0 = ok0 ? (ulong(r0) * (topk + 1u) + topk) * n_ff : 0ul;
+    ulong o1 = ok1 ? (ulong(r1) * (topk + 1u) + topk) * n_ff : 0ul;
+    ulong o2 = ok2 ? (ulong(r2) * (topk + 1u) + topk) * n_ff : 0ul;
+    ulong o3 = ok3 ? (ulong(r3) * (topk + 1u) + topk) * n_ff : 0ul;
+    float out0[16], out1[16];
+    m4_i8_tile_q4a(w_dn, dim, n_ff, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, 0u, 1u, c, out0, out1);
+    m4_store_shexp_dn(out0, slot_out, top_w, M, dim, topk, m0, n0, c);
+    if (has_m1) m4_store_shexp_dn(out1, slot_out, top_w, M, dim, topk, m0 + 16u, n0, c);
+}
+
+kernel void mcpo_m4_i8_pf_moe_gu_q4a(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_gate_exps [[buffer(1)]],
+    device const uchar *w_up_exps [[buffer(2)]],
+    device const char *codes [[buffer(3)]],
+    device const float2 *scales [[buffer(4)]],
+    device const uint *b_tok [[buffer(5)]],
+    device const uint *b_slot [[buffer(6)]],
+    device const uint4 *work_tiles [[buffer(7)]],
+    device float *moe_act [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_ff = cfg[0], dim = cfg[1], topk = cfg[2];
+    uint4 wt = work_tiles[tg.y];
+    uint exp_id = wt.x, off = wt.y, cnt = wt.z;
+    uint n0 = tg.x * 32u;
+    if (n0 >= n_ff) return;
+    bool has_m1 = cnt > 16u;
+    ulong exp_stride = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * (dim >> 6) * 4u;
+    device const uchar *W = ((sg >= 2u) ? w_up_exps : w_gate_exps) + ulong(exp_id) * exp_stride;
+    ushort2 c = m4_lane_at(lane);
+    uint r0 = c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < cnt, ok1 = r1 < cnt, ok2 = r2 < cnt, ok3 = r3 < cnt;
+    ulong o0 = ok0 ? ulong(b_tok[off + r0]) * dim : 0ul;
+    ulong o1 = ok1 ? ulong(b_tok[off + r1]) * dim : 0ul;
+    ulong o2 = ok2 ? ulong(b_tok[off + r2]) * dim : 0ul;
+    ulong o3 = ok3 ? ulong(b_tok[off + r3]) * dim : 0ul;
+    float out0[16], out1[16];
+    m4_i8_tile_q4a(W, n_ff, dim, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, sg & 1u, 2u, c, out0, out1);
+    threadgroup float red[4][16][32];
+    m4_reduce_moe_gu(out0, out1, red, b_tok, b_slot, moe_act, off, cnt, n_ff, topk, n0, sg, lane, c);
+}
+
+kernel void mcpo_m4_i8_pf_moe_dn_q4a(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_dn_exps [[buffer(1)]],
+    device const char *codes [[buffer(2)]],
+    device const float2 *scales [[buffer(3)]],
+    device const float *top_w [[buffer(4)]],
+    device const uint *b_tok [[buffer(5)]],
+    device const uint *b_slot [[buffer(6)]],
+    device const uint4 *work_tiles [[buffer(7)]],
+    device float *slot_out [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint dim = cfg[0], n_ff = cfg[1], topk = cfg[2];
+    uint4 wt = work_tiles[tg.y];
+    uint exp_id = wt.x, off = wt.y, cnt = wt.z;
+    uint n0 = (tg.x * 4u + sg) * 32u;
+    if (n0 >= dim) return;
+    bool has_m1 = cnt > 16u;
+    ulong exp_stride = ulong(dim) * (n_ff >> 1) + ulong(dim) * (n_ff >> 6) * 4u;
+    device const uchar *wd = w_dn_exps + ulong(exp_id) * exp_stride;
+    ushort2 c = m4_lane_at(lane);
+    uint r0 = c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < cnt, ok1 = r1 < cnt, ok2 = r2 < cnt, ok3 = r3 < cnt;
+    ulong o0 = ok0 ? (ulong(b_tok[off + r0]) * (topk + 1u) + b_slot[off + r0]) * n_ff : 0ul;
+    ulong o1 = ok1 ? (ulong(b_tok[off + r1]) * (topk + 1u) + b_slot[off + r1]) * n_ff : 0ul;
+    ulong o2 = ok2 ? (ulong(b_tok[off + r2]) * (topk + 1u) + b_slot[off + r2]) * n_ff : 0ul;
+    ulong o3 = ok3 ? (ulong(b_tok[off + r3]) * (topk + 1u) + b_slot[off + r3]) * n_ff : 0ul;
+    float out0[16], out1[16];
+    m4_i8_tile_q4a(wd, dim, n_ff, codes, scales, o0, ok0, o1, ok1, o2, ok2, o3, ok3, has_m1, n0, 0u, 1u, c, out0, out1);
+    m4_store_moe_dn(out0, slot_out, top_w, b_tok, b_slot, off, cnt, dim, topk, 0u, n0, c);
+    if (has_m1) m4_store_moe_dn(out1, slot_out, top_w, b_tok, b_slot, off, cnt, dim, topk, 16u, n0, c);
+}
