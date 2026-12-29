@@ -316,16 +316,16 @@ static inline void deq16_q6_k_h(device const block_q6_K &blk, uint sb, uint h_w,
 }
 
 struct LoaderQ4A {
-    device const uint2 *wq2;
-    device const half2 *wdm;
-    uint nb32;
-    uint ng;
-    LoaderQ4A(device const uchar *W, uint N, uint K, uint row_g, uint half_flag)
-        : wq2((device const uint2 *)W + ulong(row_g) * ((K >> 5) * 2u) + half_flag),
-          wdm((device const half2 *)(W + ulong(N) * (K >> 1)) + ulong(row_g) * (K >> 6)),
-          nb32(K >> 5), ng(K >> 6) {}
+    device const uint2 *wq_s;
+    device const half2 *wd_s;
+    uint half_flag;
+    LoaderQ4A(device const uchar *W, uint N, uint K, uint row_g, uint hf)
+        : wq_s((device const uint2 *)W + ulong(row_g >> 5) * (K >> 6) * 128u + ulong(row_g & 31u) * 4u + hf),
+          wd_s((device const half2 *)(W + ulong((N + 31u) & ~31u) * (K >> 1)) + ulong(row_g >> 5) * (K >> 6) * 32u + (row_g & 31u)),
+          half_flag(hf) {}
     void load(uint b32, uint, thread half out[16]) const {
-        deq16_q4a_h(wq2[b32 * 2u], wdm[b32 >> 1], out);
+        uint g = b32 >> 1;
+        deq16_q4a_h(wq_s[ulong(g) * 128u + (b32 & 1u) * 2u], wd_s[ulong(g) * 32u], out);
     }
 };
 
@@ -502,16 +502,10 @@ kernel void mcpo_ssm_out_q4a_nt1(
     bool ok1 = (r0 + 1u) < N, ok2 = (r0 + 2u) < N, ok3 = (r0 + 3u) < N;
     uint nb16 = K >> 4;
     uint ng = K >> 6;
-    device const uint2 *wq_all = (device const uint2 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
-    device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-    device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-    device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-    device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-    device const half2 *wd0 = wd_all + ulong(r0) * ng;
-    device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-    device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-    device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+    uint n_pad = (N + 31u) & ~31u;
+    uint s = r0 >> 5, lr = r0 & 31u;
+    device const uint2 *wq_s = (device const uint2 *)W + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wd_s = (device const half2 *)(W + ulong(n_pad) * (K >> 1)) + ulong(s) * ng * 32u + lr;
     device const float4 *x4 = (device const float4 *)X;
     const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
@@ -524,11 +518,15 @@ kernel void mcpo_ssm_out_q4a_nt1(
                    + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w))) * inv;
         float4 sci = sc * inv;
         v0 *= sci; v1 *= sci; v2 *= sci; v3 *= sci;
-        uint g = b >> 2;
-        a0 += q4a_dot16_ns(wq0[b], v0, v1, v2, v3, xsum, wd0[g]);
-        a1 += q4a_dot16_ns(wq1[b], v0, v1, v2, v3, xsum, wd1[g]);
-        a2 += q4a_dot16_ns(wq2[b], v0, v1, v2, v3, xsum, wd2[g]);
-        a3 += q4a_dot16_ns(wq3[b], v0, v1, v2, v3, xsum, wd3[g]);
+        uint g = b >> 2, sub = b & 3u;
+        device const uint2 *qg = wq_s + ulong(g) * 128u + sub;
+        device const half2 *dg = wd_s + ulong(g) * 32u;
+        half4 d01 = *(device const half4 *)(dg);
+        half4 d23 = *(device const half4 *)(dg + 2u);
+        a0 += q4a_dot16_ns(qg[0], v0, v1, v2, v3, xsum, d01.xy);
+        a1 += q4a_dot16_ns(qg[4], v0, v1, v2, v3, xsum, d01.zw);
+        a2 += q4a_dot16_ns(qg[8], v0, v1, v2, v3, xsum, d23.xy);
+        a3 += q4a_dot16_ns(qg[12], v0, v1, v2, v3, xsum, d23.zw);
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     if (lane == 0u) {
@@ -625,16 +623,10 @@ kernel void mcpo_gemv_q4a_nt1(
     bool ok1 = (r0 + 1u) < N, ok2 = (r0 + 2u) < N, ok3 = (r0 + 3u) < N;
     uint nb16 = K >> 4;
     uint ng = K >> 6;
-    device const uint2 *wq_all = (device const uint2 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
-    device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-    device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-    device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-    device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-    device const half2 *wd0 = wd_all + ulong(r0) * ng;
-    device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-    device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-    device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+    uint n_pad = (N + 31u) & ~31u;
+    uint s = r0 >> 5, lr = r0 & 31u;
+    device const uint2 *wq_s = (device const uint2 *)W + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wd_s = (device const half2 *)(W + ulong(n_pad) * (K >> 1)) + ulong(s) * ng * 32u + lr;
     device const float4 *x4 = (device const float4 *)X;
     const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
@@ -645,13 +637,15 @@ kernel void mcpo_gemv_q4a_nt1(
         float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                    + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
         v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-        uint g = b >> 2;
-        uint2 q0 = wq0[b], q1 = wq1[b], q2 = wq2[b], q3 = wq3[b];
-        half2 d0 = wd0[g], d1 = wd1[g], d2 = wd2[g], d3 = wd3[g];
-        a0 += q4a_dot16_ns(q0, v0, v1, v2, v3, xsum, d0);
-        a1 += q4a_dot16_ns(q1, v0, v1, v2, v3, xsum, d1);
-        a2 += q4a_dot16_ns(q2, v0, v1, v2, v3, xsum, d2);
-        a3 += q4a_dot16_ns(q3, v0, v1, v2, v3, xsum, d3);
+        uint g = b >> 2, sub = b & 3u;
+        device const uint2 *qg = wq_s + ulong(g) * 128u + sub;
+        device const half2 *dg = wd_s + ulong(g) * 32u;
+        half4 d01 = *(device const half4 *)(dg);
+        half4 d23 = *(device const half4 *)(dg + 2u);
+        a0 += q4a_dot16_ns(qg[0], v0, v1, v2, v3, xsum, d01.xy);
+        a1 += q4a_dot16_ns(qg[4], v0, v1, v2, v3, xsum, d01.zw);
+        a2 += q4a_dot16_ns(qg[8], v0, v1, v2, v3, xsum, d23.xy);
+        a3 += q4a_dot16_ns(qg[12], v0, v1, v2, v3, xsum, d23.zw);
     }
     a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
     if (lane == 0u) {
@@ -688,16 +682,10 @@ kernel void mcpo_gemv_q4a_nt1_rms(
     bool ok1 = (r0 + 1u) < N, ok2 = (r0 + 2u) < N, ok3 = (r0 + 3u) < N;
     uint nb16 = K >> 4;
     uint ng = K >> 6;
-    device const uint2 *wq_all = (device const uint2 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
-    device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-    device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-    device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-    device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-    device const half2 *wd0 = wd_all + ulong(r0) * ng;
-    device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-    device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-    device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+    uint n_pad = (N + 31u) & ~31u;
+    uint s = r0 >> 5, lr = r0 & 31u;
+    device const uint2 *wq_s = (device const uint2 *)W + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wd_s = (device const half2 *)(W + ulong(n_pad) * (K >> 1)) + ulong(s) * ng * 32u + lr;
     device const float4 *x4 = (device const float4 *)X;
     device const float4 *wn4 = (device const float4 *)Wn;
     const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
@@ -712,13 +700,15 @@ kernel void mcpo_gemv_q4a_nt1_rms(
         float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                    + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
         v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-        uint g = b >> 2;
-        uint2 q0 = wq0[b], q1 = wq1[b], q2 = wq2[b], q3 = wq3[b];
-        half2 d0 = wd0[g], d1 = wd1[g], d2 = wd2[g], d3 = wd3[g];
-        a0 += q4a_dot16_ns(q0, v0, v1, v2, v3, xsum, d0);
-        a1 += q4a_dot16_ns(q1, v0, v1, v2, v3, xsum, d1);
-        a2 += q4a_dot16_ns(q2, v0, v1, v2, v3, xsum, d2);
-        a3 += q4a_dot16_ns(q3, v0, v1, v2, v3, xsum, d3);
+        uint g = b >> 2, sub = b & 3u;
+        device const uint2 *qg = wq_s + ulong(g) * 128u + sub;
+        device const half2 *dg = wd_s + ulong(g) * 32u;
+        half4 d01 = *(device const half4 *)(dg);
+        half4 d23 = *(device const half4 *)(dg + 2u);
+        a0 += q4a_dot16_ns(qg[0], v0, v1, v2, v3, xsum, d01.xy);
+        a1 += q4a_dot16_ns(qg[4], v0, v1, v2, v3, xsum, d01.zw);
+        a2 += q4a_dot16_ns(qg[8], v0, v1, v2, v3, xsum, d23.xy);
+        a3 += q4a_dot16_ns(qg[12], v0, v1, v2, v3, xsum, d23.zw);
     }
     float inv = rsqrt(simd_sum(ss) / float(K) + eps);
     a0 = simd_sum(a0) * inv; a1 = simd_sum(a1) * inv; a2 = simd_sum(a2) * inv; a3 = simd_sum(a3) * inv;
@@ -770,18 +760,19 @@ kernel void mcpo_mm_q4a_nt8(
     uint N = cfg[0], K = cfg[1], add_res = cfg[2], M = cfg[3];
     uint t_base = tgpig.y * 8u;
     uint nt = min(8u, M - t_base);
-    uint nb = K >> 5;
+    uint ng = K >> 6;
+    uint n_pad = (N + 31u) & ~31u;
     ushort fr = mma_fm(lane), fc = mma_fn(lane);
     uint c = fc >> 1;
     uint r_base = (tgpig.x * 4u + sg) * 16u;
-    uint r0 = min(r_base + fr, N - 1u);
-    uint r1 = min(r_base + 8u + fr, N - 1u);
-    device const uint4 *wq_all = (device const uint4 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
-    device const uint4 *wq0 = wq_all + ulong(r0) * nb;
-    device const half2 *wd0 = wd_all + ulong(r0) * (nb >> 1);
-    device const uint4 *wq1 = wq_all + ulong(r1) * nb;
-    device const half2 *wd1 = wd_all + ulong(r1) * (nb >> 1);
+    uint s = r_base >> 5;
+    uint lr0 = (r_base & 31u) + fr;
+    uint lr1 = lr0 + 8u;
+    bool valid_s = r_base < n_pad;
+    ulong s_q = valid_s ? (ulong(s) * ng * 64u) : 0ul;
+    ulong s_d = valid_s ? (ulong(s) * ng * 32u) : 0ul;
+    device const uint4 *wq_s = (device const uint4 *)W + s_q;
+    device const half2 *wd_s = (device const half2 *)(W + ulong(n_pad) * (K >> 1)) + s_d;
     device const float *xb = X + ulong(t_base) * K;
 
     simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -792,8 +783,11 @@ kernel void mcpo_mm_q4a_nt8(
         threadgroup half *cur_As = As + buf * 1024u;
         mcpo_q4a_fill_as_k128(xb, K, nt, k0, tid, 128u, cur_As);
         uint bi = (k0 >> 5) + c;
-        uint4 q0 = wq0[bi], q1 = wq1[bi];
-        half2 dm0 = wd0[bi >> 1], dm1 = wd1[bi >> 1];
+        uint g = bi >> 1, h32 = bi & 1u;
+        uint4 q0 = wq_s[ulong(g) * 64u + lr0 * 2u + h32];
+        uint4 q1 = wq_s[ulong(g) * 64u + lr1 * 2u + h32];
+        half2 dm0 = wd_s[ulong(g) * 32u + lr0];
+        half2 dm1 = wd_s[ulong(g) * 32u + lr1];
         half s0 = dm0.x * 16.0h, m0 = fma(-16.0h, dm0.x, dm0.y);
         half s1 = dm1.x * 16.0h, m1 = fma(-16.0h, dm1.x, dm1.y);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -846,20 +840,21 @@ kernel void mcpo_mm_q4a_nt8_32r(
     uint N = cfg[0], K = cfg[1], add_res = cfg[2], M = cfg[3];
     uint t_base = tgpig.y * 8u;
     uint nt = min(8u, M - t_base);
-    uint nb = K >> 5;
+    uint ng = K >> 6;
+    uint n_pad = (N + 31u) & ~31u;
     ushort fr = mma_fm(lane), fc = mma_fn(lane);
     uint c = fc >> 1;
     uint rg = sg >> 1u;
     uint kh = sg & 1u;
     uint r_base = tgpig.x * 32u + rg * 16u;
-    uint i0 = min(r_base + fr, N - 1u);
-    uint i1 = min(r_base + 8u + fr, N - 1u);
-    device const uint4 *wq_all = (device const uint4 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
-    device const uint4 *wq0 = wq_all + ulong(i0) * nb;
-    device const half2 *wd0 = wd_all + ulong(i0) * (nb >> 1);
-    device const uint4 *wq1 = wq_all + ulong(i1) * nb;
-    device const half2 *wd1 = wd_all + ulong(i1) * (nb >> 1);
+    uint s = tgpig.x;
+    uint lr0 = rg * 16u + fr;
+    uint lr1 = lr0 + 8u;
+    bool valid_s = r_base < n_pad;
+    ulong s_q = valid_s ? (ulong(s) * ng * 64u) : 0ul;
+    ulong s_d = valid_s ? (ulong(s) * ng * 32u) : 0ul;
+    device const uint4 *wq_s = (device const uint4 *)W + s_q;
+    device const half2 *wd_s = (device const half2 *)(W + ulong(n_pad) * (K >> 1)) + s_d;
     device const float *xb = X + ulong(t_base) * K;
 
     simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -871,8 +866,11 @@ kernel void mcpo_mm_q4a_nt8_32r(
         threadgroup half *cur_As = As[buf][kh];
         mcpo_q4a_fill_as_k128(xb, K, nt, k0, sub_tid, 64u, cur_As);
         uint bi = (k0 >> 5) + c;
-        uint4 q0 = wq0[bi], q1 = wq1[bi];
-        half2 dm0 = wd0[bi >> 1], dm1 = wd1[bi >> 1];
+        uint g = bi >> 1, h32 = bi & 1u;
+        uint4 q0 = wq_s[ulong(g) * 64u + lr0 * 2u + h32];
+        uint4 q1 = wq_s[ulong(g) * 64u + lr1 * 2u + h32];
+        half2 dm0 = wd_s[ulong(g) * 32u + lr0];
+        half2 dm1 = wd_s[ulong(g) * 32u + lr1];
         half s0 = dm0.x * 16.0h, m0 = fma(-16.0h, dm0.x, dm0.y);
         half s1 = dm1.x * 16.0h, m1 = fma(-16.0h, dm1.x, dm1.y);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -935,11 +933,14 @@ kernel void mcpo_gemv_q4a_t(
     uint row = tg_id * 4u + sg;
     if (row >= N) return;
     uint nb = K >> 5;
+    uint ng = K >> 6;
+    uint n_pad = (N + 31u) & ~31u;
     uint k4 = K >> 2;
     uint ib = lane >> 2;
     uint iq = lane & 3u;
-    device const uint *wq = (device const uint *)W + ulong(row) * (nb << 2);
-    device const half2 *wd = (device const half2 *)(W + ulong(N) * (K >> 1)) + ulong(row) * (nb >> 1);
+    uint s = row >> 5, lr = row & 31u;
+    device const uint *wq_s = (device const uint *)W + ulong(s) * ng * 256u + lr * 8u;
+    device const half2 *wd_s = (device const half2 *)(W + ulong(n_pad) * (K >> 1)) + ulong(s) * ng * 32u + lr;
     device const float4 *x4 = (device const float4 *)X;
 
     float acc[NT];
@@ -947,8 +948,9 @@ kernel void mcpo_gemv_q4a_t(
     for (uint t = 0u; t < NT; ++t) acc[t] = 0.0f;
 
     for (uint b = ib; b < nb; b += 8u) {
-        uint q = wq[(b << 2) + iq];
-        half2 dm = wd[b >> 1];
+        uint g = b >> 1;
+        uint q = wq_s[ulong(g) * 256u + (b & 1u) * 4u + iq];
+        half2 dm = wd_s[ulong(g) * 32u];
         uint xi = (b << 3) + (iq << 1);
         #pragma unroll
         for (uint t = 0u; t < NT; ++t) {
@@ -1601,12 +1603,15 @@ kernel void mcpo_lm_argmax_q4a_nt1(
     uint K = cfg[1];
     uint nb16 = K >> 4;
     uint ng = K >> 6;
-    uint chunk = (N + n_tgs - 1u) / n_tgs;
-    uint r_beg = tg_id * chunk;
-    uint r_end = min(N, r_beg + chunk);
+    uint n_pad = (N + 31u) & ~31u;
+    uint n_strips = n_pad >> 5;
+    uint s_beg = uint((ulong(tg_id) * n_strips) / n_tgs);
+    uint s_end = uint((ulong(tg_id + 1u) * n_strips) / n_tgs);
+    uint r_beg = s_beg << 5;
+    uint r_end = min(N, s_end << 5);
 
     device const uint2 *wq_all = (device const uint2 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *wd_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
     device const float4 *x4 = (device const float4 *)X;
     const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
@@ -1615,14 +1620,9 @@ kernel void mcpo_lm_argmax_q4a_nt1(
 
     for (uint r0 = r_beg + sg * 4u; r0 < r_end; r0 += 8u) {
         bool ok1 = (r0 + 1u) < r_end, ok2 = (r0 + 2u) < r_end, ok3 = (r0 + 3u) < r_end;
-        device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-        device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-        device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-        device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-        device const half2 *wd0 = wd_all + ulong(r0) * ng;
-        device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-        device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-        device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+        uint s = r0 >> 5, lr = r0 & 31u;
+        device const uint2 *wq_s = wq_all + ulong(s) * ng * 128u + lr * 4u;
+        device const half2 *wd_s = wd_all + ulong(s) * ng * 32u + lr;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint b = lane; b < nb16; b += 32u) {
             uint xi4 = b << 2;
@@ -1630,11 +1630,15 @@ kernel void mcpo_lm_argmax_q4a_nt1(
             float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                        + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
             v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-            uint g = b >> 2;
-            a0 += q4a_dot16_ns(wq0[b], v0, v1, v2, v3, xsum, wd0[g]);
-            a1 += q4a_dot16_ns(wq1[b], v0, v1, v2, v3, xsum, wd1[g]);
-            a2 += q4a_dot16_ns(wq2[b], v0, v1, v2, v3, xsum, wd2[g]);
-            a3 += q4a_dot16_ns(wq3[b], v0, v1, v2, v3, xsum, wd3[g]);
+            uint g = b >> 2, sub = b & 3u;
+            device const uint2 *qg = wq_s + ulong(g) * 128u + sub;
+            device const half2 *dg = wd_s + ulong(g) * 32u;
+            half4 d01 = *(device const half4 *)(dg);
+            half4 d23 = *(device const half4 *)(dg + 2u);
+            a0 += q4a_dot16_ns(qg[0], v0, v1, v2, v3, xsum, d01.xy);
+            a1 += q4a_dot16_ns(qg[4], v0, v1, v2, v3, xsum, d01.zw);
+            a2 += q4a_dot16_ns(qg[8], v0, v1, v2, v3, xsum, d23.xy);
+            a3 += q4a_dot16_ns(qg[12], v0, v1, v2, v3, xsum, d23.zw);
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
         if (lane == 0u) {
@@ -1891,12 +1895,15 @@ kernel void mcpo_lm_argmax_q4a_nt1_rms(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint chunk = (N + n_tgs - 1u) / n_tgs;
-    uint r_beg = tg_id * chunk;
-    uint r_end = min(N, r_beg + chunk);
+    uint n_pad = (N + 31u) & ~31u;
+    uint n_strips = n_pad >> 5;
+    uint s_beg = uint((ulong(tg_id) * n_strips) / n_tgs);
+    uint s_end = uint((ulong(tg_id + 1u) * n_strips) / n_tgs);
+    uint r_beg = s_beg << 5;
+    uint r_end = min(N, s_end << 5);
 
     device const uint2 *wq_all = (device const uint2 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *wd_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
     const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
     float bv = -INFINITY;
@@ -1904,14 +1911,9 @@ kernel void mcpo_lm_argmax_q4a_nt1_rms(
 
     for (uint r0 = r_beg + sg * 4u; r0 < r_end; r0 += 8u) {
         bool ok1 = (r0 + 1u) < r_end, ok2 = (r0 + 2u) < r_end, ok3 = (r0 + 3u) < r_end;
-        device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-        device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-        device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-        device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-        device const half2 *wd0 = wd_all + ulong(r0) * ng;
-        device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-        device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-        device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+        uint s = r0 >> 5, lr = r0 & 31u;
+        device const uint2 *wq_s = wq_all + ulong(s) * ng * 128u + lr * 4u;
+        device const half2 *wd_s = wd_all + ulong(s) * ng * 32u + lr;
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint b = lane; b < nb16; b += 32u) {
             uint xi4 = b << 2;
@@ -1919,11 +1921,15 @@ kernel void mcpo_lm_argmax_q4a_nt1_rms(
             float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                        + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
             v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-            uint g = b >> 2;
-            a0 += q4a_dot16_ns(wq0[b], v0, v1, v2, v3, xsum, wd0[g]);
-            a1 += q4a_dot16_ns(wq1[b], v0, v1, v2, v3, xsum, wd1[g]);
-            a2 += q4a_dot16_ns(wq2[b], v0, v1, v2, v3, xsum, wd2[g]);
-            a3 += q4a_dot16_ns(wq3[b], v0, v1, v2, v3, xsum, wd3[g]);
+            uint g = b >> 2, sub = b & 3u;
+            device const uint2 *qg = wq_s + ulong(g) * 128u + sub;
+            device const half2 *dg = wd_s + ulong(g) * 32u;
+            half4 d01 = *(device const half4 *)(dg);
+            half4 d23 = *(device const half4 *)(dg + 2u);
+            a0 += q4a_dot16_ns(qg[0], v0, v1, v2, v3, xsum, d01.xy);
+            a1 += q4a_dot16_ns(qg[4], v0, v1, v2, v3, xsum, d01.zw);
+            a2 += q4a_dot16_ns(qg[8], v0, v1, v2, v3, xsum, d23.xy);
+            a3 += q4a_dot16_ns(qg[12], v0, v1, v2, v3, xsum, d23.zw);
         }
         a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);
         if (lane == 0u) {
@@ -2247,7 +2253,8 @@ kernel void mcpo_mm_q4a_lm_argmax_s1(
     uint N = cfg[0];
     uint K = cfg[1];
     uint M = cfg[2];
-    uint nb = K >> 5;
+    uint ng = K >> 6;
+    uint n_pad = (N + 31u) & ~31u;
     uint n_tiles = (N + 63u) >> 6;
     uint t_beg = uint((ulong(tg_id) * n_tiles) / n_tgs);
     uint t_end = uint((ulong(tg_id + 1u) * n_tiles) / n_tgs);
@@ -2257,7 +2264,7 @@ kernel void mcpo_mm_q4a_lm_argmax_s1(
     ushort fr = mma_fm(lane), fc = mma_fn(lane);
     uint c = fc >> 1;
     device const uint4 *wq_all = (device const uint4 *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *wd_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
 
     float bv0 = -INFINITY, bv1 = -INFINITY;
     int bi0 = 0, bi1 = 0;
@@ -2267,12 +2274,12 @@ kernel void mcpo_mm_q4a_lm_argmax_s1(
 
     for (uint r_tile = r_beg; r_tile < r_end; r_tile += 64u) {
         uint r_base = r_tile + sg * 16u;
-        uint r0 = min(r_base + fr, N - 1u);
-        uint r1 = min(r_base + 8u + fr, N - 1u);
-        device const uint4 *wq0 = wq_all + ulong(r0) * nb;
-        device const half2 *wd0 = wd_all + ulong(r0) * (nb >> 1);
-        device const uint4 *wq1 = wq_all + ulong(r1) * nb;
-        device const half2 *wd1 = wd_all + ulong(r1) * (nb >> 1);
+        uint s = r_base >> 5;
+        uint lr0 = (r_base & 31u) + fr;
+        uint lr1 = lr0 + 8u;
+        bool valid_s = r_base < n_pad;
+        device const uint4 *wq_s = wq_all + (valid_s ? (ulong(s) * ng * 64u) : 0ul);
+        device const half2 *wd_s = wd_all + (valid_s ? (ulong(s) * ng * 32u) : 0ul);
 
         simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -2280,8 +2287,11 @@ kernel void mcpo_mm_q4a_lm_argmax_s1(
             threadgroup half *cur_As = As + buf * 1024u;
             mcpo_q4a_fill_as_k128(X, K, M, k0, tid, 128u, cur_As);
             uint bi = (k0 >> 5) + c;
-            uint4 q0 = wq0[bi], q1 = wq1[bi];
-            half2 dm0 = wd0[bi >> 1], dm1 = wd1[bi >> 1];
+            uint g = bi >> 1, h32 = bi & 1u;
+            uint4 q0 = wq_s[ulong(g) * 64u + lr0 * 2u + h32];
+            uint4 q1 = wq_s[ulong(g) * 64u + lr1 * 2u + h32];
+            half2 dm0 = wd_s[ulong(g) * 32u + lr0];
+            half2 dm1 = wd_s[ulong(g) * 32u + lr1];
             half s0 = dm0.x * 16.0h, m0 = fma(-16.0h, dm0.x, dm0.y);
             half s1 = dm1.x * 16.0h, m1 = fma(-16.0h, dm1.x, dm1.y);
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2353,6 +2363,8 @@ kernel void mcpo_lm_argmax_q4a_s1(
     uint K = cfg[1];
     uint M = cfg[2];
     uint nb = K >> 5;
+    uint ng = K >> 6;
+    uint n_pad = (N + 31u) & ~31u;
     uint k4 = K >> 2;
     uint ib = lane >> 2;
     uint iq = lane & 3u;
@@ -2361,7 +2373,7 @@ kernel void mcpo_lm_argmax_q4a_s1(
     uint r_end = min(N, r_beg + chunk);
 
     device const uint *wq_all = (device const uint *)W;
-    device const half2 *wd_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *wd_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
     device const float4 *x4 = (device const float4 *)X;
 
     float bv[8];
@@ -2369,13 +2381,15 @@ kernel void mcpo_lm_argmax_q4a_s1(
     for (uint t = 0u; t < 8u; ++t) { bv[t] = -INFINITY; bi[t] = 0; }
 
     for (uint r = r_beg + sg; r < r_end; r += 4u) {
-        device const uint *wq = wq_all + ulong(r) * (nb << 2);
-        device const half2 *wd = wd_all + ulong(r) * (nb >> 1);
+        uint s = r >> 5, lr = r & 31u;
+        device const uint *wq_s = wq_all + ulong(s) * ng * 256u + lr * 8u;
+        device const half2 *wd_s = wd_all + ulong(s) * ng * 32u + lr;
         float acc[8];
         for (uint t = 0u; t < M; ++t) acc[t] = 0.0f;
         for (uint b = ib; b < nb; b += 8u) {
-            uint q = wq[(b << 2) + iq];
-            half2 dm = wd[b >> 1];
+            uint g = b >> 1;
+            uint q = wq_s[ulong(g) * 256u + (b & 1u) * 4u + iq];
+            half2 dm = wd_s[ulong(g) * 32u];
             uint xi = (b << 3) + (iq << 1);
             for (uint t = 0u; t < M; ++t) {
                 float4 x0 = x4[ulong(t) * k4 + xi];
@@ -4247,19 +4261,21 @@ kernel void mcpo_moe_gu_q4a(
     uint topk = cfg[2];
     uint nb16 = dim >> 4;
     uint ng = dim >> 6;
-    ulong exp_bytes = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * ng * 4u;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
     uint r0 = (tgpig.x * 2u + sg) * 4u;
     uint slot = tgpig.y;
     uint tok = tgpig.z;
     if (r0 >= n_ff) return;
     bool ok1 = (r0 + 1u) < n_ff, ok2 = (r0 + 2u) < n_ff, ok3 = (r0 + 3u) < n_ff;
+    uint s = r0 >> 5, lr = r0 & 31u;
 
     device const uchar *wg = (slot < topk) ? (w_gate_exps + ulong(top_ids[ulong(tok) * topk + slot]) * exp_bytes) : w_gate_sh;
     device const uchar *wu = (slot < topk) ? (w_up_exps + ulong(top_ids[ulong(tok) * topk + slot]) * exp_bytes) : w_up_sh;
-    device const uint2 *wgq = (device const uint2 *)wg + ulong(r0) * nb16;
-    device const half2 *wgd = (device const half2 *)(wg + ulong(n_ff) * (dim >> 1)) + ulong(r0) * ng;
-    device const uint2 *wuq = (device const uint2 *)wu + ulong(r0) * nb16;
-    device const half2 *wud = (device const half2 *)(wu + ulong(n_ff) * (dim >> 1)) + ulong(r0) * ng;
+    device const uint2 *wgq_s = (device const uint2 *)wg + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wgd_s = (device const half2 *)(wg + ulong(n_pad) * (dim >> 1)) + ulong(s) * ng * 32u + lr;
+    device const uint2 *wuq_s = (device const uint2 *)wu + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wud_s = (device const half2 *)(wu + ulong(n_pad) * (dim >> 1)) + ulong(s) * ng * 32u + lr;
     device const float4 *x4 = (device const float4 *)(x + ulong(tok) * dim);
     const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
 
@@ -4271,21 +4287,21 @@ kernel void mcpo_moe_gu_q4a(
         float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                    + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
         v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-        uint g = b >> 2;
-        g0 += q4a_dot16_ns(wgq[b], v0, v1, v2, v3, xsum, wgd[g]);
-        u0 += q4a_dot16_ns(wuq[b], v0, v1, v2, v3, xsum, wud[g]);
-        if (ok1) {
-            g1 += q4a_dot16_ns(wgq[nb16 + b], v0, v1, v2, v3, xsum, wgd[ng + g]);
-            u1 += q4a_dot16_ns(wuq[nb16 + b], v0, v1, v2, v3, xsum, wud[ng + g]);
-        }
-        if (ok2) {
-            g2 += q4a_dot16_ns(wgq[2u * nb16 + b], v0, v1, v2, v3, xsum, wgd[2u * ng + g]);
-            u2 += q4a_dot16_ns(wuq[2u * nb16 + b], v0, v1, v2, v3, xsum, wud[2u * ng + g]);
-        }
-        if (ok3) {
-            g3 += q4a_dot16_ns(wgq[3u * nb16 + b], v0, v1, v2, v3, xsum, wgd[3u * ng + g]);
-            u3 += q4a_dot16_ns(wuq[3u * nb16 + b], v0, v1, v2, v3, xsum, wud[3u * ng + g]);
-        }
+        uint g = b >> 2, sub = b & 3u;
+        ulong qo = ulong(g) * 128u + sub;
+        ulong doff = ulong(g) * 32u;
+        half4 gd01 = *(device const half4 *)(wgd_s + doff);
+        half4 gd23 = *(device const half4 *)(wgd_s + doff + 2u);
+        half4 ud01 = *(device const half4 *)(wud_s + doff);
+        half4 ud23 = *(device const half4 *)(wud_s + doff + 2u);
+        g0 += q4a_dot16_ns(wgq_s[qo], v0, v1, v2, v3, xsum, gd01.xy);
+        u0 += q4a_dot16_ns(wuq_s[qo], v0, v1, v2, v3, xsum, ud01.xy);
+        g1 += q4a_dot16_ns(wgq_s[qo + 4u], v0, v1, v2, v3, xsum, gd01.zw);
+        u1 += q4a_dot16_ns(wuq_s[qo + 4u], v0, v1, v2, v3, xsum, ud01.zw);
+        g2 += q4a_dot16_ns(wgq_s[qo + 8u], v0, v1, v2, v3, xsum, gd23.xy);
+        u2 += q4a_dot16_ns(wuq_s[qo + 8u], v0, v1, v2, v3, xsum, ud23.xy);
+        g3 += q4a_dot16_ns(wgq_s[qo + 12u], v0, v1, v2, v3, xsum, gd23.zw);
+        u3 += q4a_dot16_ns(wuq_s[qo + 12u], v0, v1, v2, v3, xsum, ud23.zw);
     }
     g0 = simd_sum(g0); g1 = simd_sum(g1); g2 = simd_sum(g2); g3 = simd_sum(g3);
     u0 = simd_sum(u0); u1 = simd_sum(u1); u2 = simd_sum(u2); u3 = simd_sum(u3);
@@ -4572,11 +4588,13 @@ kernel void mcpo_moe_dn_add_q4a(
     uint n_slots = topk + 1u;
     uint nb16 = n_ff >> 4;
     uint ng = n_ff >> 6;
-    ulong exp_bytes = ulong(dim) * (n_ff >> 1) + ulong(dim) * ng * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * ng * 4u;
     uint r0 = (tgpig.x * 2u + sg) * 2u;
     uint tok = tgpig.y;
     if (r0 >= dim) return;
     bool ok1 = (r0 + 1u) < dim;
+    uint st = r0 >> 5, lr = r0 & 31u;
 
     device const int *ids = top_ids + ulong(tok) * topk;
     device const float *ws = top_w + ulong(tok) * n_slots;
@@ -4584,8 +4602,10 @@ kernel void mcpo_moe_dn_add_q4a(
     float tot0 = 0.0f, tot1 = 0.0f;
 
     if (n_ff == 512u) {
-        uint g = lane >> 2;
+        uint g = lane >> 2, sub = lane & 3u;
         uint xi4 = lane << 2;
+        ulong qoff = ulong(st) * 8u * 128u + ulong(g) * 128u + lr * 4u + sub;
+        ulong doff = ulong(st) * 8u * 32u + ulong(g) * 32u + lr;
         uint s = 0u;
         for (; s + 1u < n_slots; s += 2u) {
             uint sl0 = (s + tgpig.x) % n_slots;
@@ -4593,30 +4613,28 @@ kernel void mcpo_moe_dn_add_q4a(
             float wgt0 = ws[sl0], wgt1 = ws[sl1];
             device const uchar *wb0 = (sl0 < topk) ? (w_dn_exps + ulong(ids[sl0]) * exp_bytes) : w_dn_sh;
             device const uchar *wb1 = (sl1 < topk) ? (w_dn_exps + ulong(ids[sl1]) * exp_bytes) : w_dn_sh;
-            device const uint2 *wq0 = (device const uint2 *)wb0 + ulong(r0) * 32u;
-            device const half2 *wd0 = (device const half2 *)(wb0 + ulong(dim) * 256u) + ulong(r0) * 8u;
-            device const uint2 *wq1 = (device const uint2 *)wb1 + ulong(r0) * 32u;
-            device const half2 *wd1 = (device const half2 *)(wb1 + ulong(dim) * 256u) + ulong(r0) * 8u;
-            uint2 qa0 = wq0[lane], qa1 = ok1 ? wq0[32u + lane] : qa0;
-            half2 da0 = wd0[g], da1 = ok1 ? wd0[8u + g] : da0;
-            uint2 qb0 = wq1[lane], qb1 = ok1 ? wq1[32u + lane] : qb0;
-            half2 db0 = wd1[g], db1 = ok1 ? wd1[8u + g] : db0;
+            device const uint2 *wq0 = (device const uint2 *)wb0 + qoff;
+            half4 da = *(device const half4 *)((device const half2 *)(wb0 + ulong(n_pad) * 256u) + doff);
+            device const uint2 *wq1 = (device const uint2 *)wb1 + qoff;
+            half4 db = *(device const half4 *)((device const half2 *)(wb1 + ulong(n_pad) * 256u) + doff);
+            uint2 qa0 = wq0[0], qa1 = wq0[4];
+            uint2 qb0 = wq1[0], qb1 = wq1[4];
 
             device const float4 *xa = (device const float4 *)(moe_act + (ulong(tok) * n_slots + sl0) * 512u) + xi4;
             float4 v0 = xa[0], v1 = xa[1], v2 = xa[2], v3 = xa[3];
             float xs = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                      + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
             v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-            tot0 = fma(q4a_dot16_ns(qa0, v0, v1, v2, v3, xs, da0), wgt0, tot0);
-            if (ok1) tot1 = fma(q4a_dot16_ns(qa1, v0, v1, v2, v3, xs, da1), wgt0, tot1);
+            tot0 = fma(q4a_dot16_ns(qa0, v0, v1, v2, v3, xs, da.xy), wgt0, tot0);
+            tot1 = fma(q4a_dot16_ns(qa1, v0, v1, v2, v3, xs, da.zw), wgt0, tot1);
 
             device const float4 *xb = (device const float4 *)(moe_act + (ulong(tok) * n_slots + sl1) * 512u) + xi4;
             v0 = xb[0]; v1 = xb[1]; v2 = xb[2]; v3 = xb[3];
             xs = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
             v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-            tot0 = fma(q4a_dot16_ns(qb0, v0, v1, v2, v3, xs, db0), wgt1, tot0);
-            if (ok1) tot1 = fma(q4a_dot16_ns(qb1, v0, v1, v2, v3, xs, db1), wgt1, tot1);
+            tot0 = fma(q4a_dot16_ns(qb0, v0, v1, v2, v3, xs, db.xy), wgt1, tot0);
+            tot1 = fma(q4a_dot16_ns(qb1, v0, v1, v2, v3, xs, db.zw), wgt1, tot1);
         }
         if (s < n_slots) {
             uint sl = (s + tgpig.x) % n_slots;
@@ -4627,10 +4645,10 @@ kernel void mcpo_moe_dn_add_q4a(
                      + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
             v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
             device const uchar *wb = (sl < topk) ? (w_dn_exps + ulong(ids[sl]) * exp_bytes) : w_dn_sh;
-            device const uint2 *wq2 = (device const uint2 *)wb + ulong(r0) * 32u;
-            device const half2 *wd = (device const half2 *)(wb + ulong(dim) * 256u) + ulong(r0) * 8u;
-            tot0 = fma(q4a_dot16_ns(wq2[lane], v0, v1, v2, v3, xs, wd[g]), wgt, tot0);
-            if (ok1) tot1 = fma(q4a_dot16_ns(wq2[32u + lane], v0, v1, v2, v3, xs, wd[8u + g]), wgt, tot1);
+            device const uint2 *wq2 = (device const uint2 *)wb + qoff;
+            half4 da = *(device const half4 *)((device const half2 *)(wb + ulong(n_pad) * 256u) + doff);
+            tot0 = fma(q4a_dot16_ns(wq2[0], v0, v1, v2, v3, xs, da.xy), wgt, tot0);
+            tot1 = fma(q4a_dot16_ns(wq2[4], v0, v1, v2, v3, xs, da.zw), wgt, tot1);
         }
     } else {
         for (uint s = 0u; s < n_slots; ++s) {
@@ -4638,8 +4656,8 @@ kernel void mcpo_moe_dn_add_q4a(
             float wgt = ws[slot];
             device const float4 *x4 = (device const float4 *)(moe_act + (ulong(tok) * n_slots + slot) * n_ff);
             device const uchar *wb = (slot < topk) ? (w_dn_exps + ulong(ids[slot]) * exp_bytes) : w_dn_sh;
-            device const uint2 *wq2 = (device const uint2 *)wb + ulong(r0) * nb16;
-            device const half2 *wd = (device const half2 *)(wb + ulong(dim) * (n_ff >> 1)) + ulong(r0) * ng;
+            device const uint2 *wq_s = (device const uint2 *)wb + ulong(st) * ng * 128u + lr * 4u;
+            device const half2 *wd_s = (device const half2 *)(wb + ulong(n_pad) * (n_ff >> 1)) + ulong(st) * ng * 32u + lr;
             float a0 = 0.0f, a1 = 0.0f;
             for (uint b = lane; b < nb16; b += 32u) {
                 uint xi4 = b << 2;
@@ -4647,9 +4665,11 @@ kernel void mcpo_moe_dn_add_q4a(
                 float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                            + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
                 v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-                uint g = b >> 2;
-                a0 += q4a_dot16_ns(wq2[b], v0, v1, v2, v3, xsum, wd[g]);
-                if (ok1) a1 += q4a_dot16_ns(wq2[nb16 + b], v0, v1, v2, v3, xsum, wd[ng + g]);
+                uint g = b >> 2, sub = b & 3u;
+                device const uint2 *qg = wq_s + ulong(g) * 128u + sub;
+                half4 da = *(device const half4 *)(wd_s + ulong(g) * 32u);
+                a0 += q4a_dot16_ns(qg[0], v0, v1, v2, v3, xsum, da.xy);
+                a1 += q4a_dot16_ns(qg[4], v0, v1, v2, v3, xsum, da.zw);
             }
             tot0 += a0 * wgt;
             tot1 += a1 * wgt;
@@ -5001,7 +5021,8 @@ kernel void mcpo_mm_moe_gu_dedup_q4a(
     uint dim = cfg[1];
     uint topk = cfg[2];
     uint ng = dim >> 6;
-    ulong exp_bytes = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * ng * 4u;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
     uint u = tgpig.y;
     int e = u_exp[u];
     uint mask = u_mask[u];
@@ -5021,25 +5042,27 @@ kernel void mcpo_mm_moe_gu_dedup_q4a(
         device const uchar *wg = (e >= 0) ? (w_gate_exps + ulong(e) * exp_bytes) : w_gate_sh;
         device const uchar *wu = (e >= 0) ? (w_up_exps + ulong(e) * exp_bytes) : w_up_sh;
         device const uint2 *wgq_all = (device const uint2 *)wg;
-        device const half2 *wgd_all = (device const half2 *)(wg + ulong(n_ff) * (dim >> 1));
+        device const half2 *wgd_all = (device const half2 *)(wg + ulong(n_pad) * (dim >> 1));
         device const uint2 *wuq_all = (device const uint2 *)wu;
-        device const half2 *wud_all = (device const half2 *)(wu + ulong(n_ff) * (dim >> 1));
+        device const half2 *wud_all = (device const half2 *)(wu + ulong(n_pad) * (dim >> 1));
         device const float4 *x4 = (device const float4 *)(x + ulong(tok) * dim);
         const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
         ulong out_base = (ulong(tok) * (topk + 1u) + sl) * n_ff;
-        uint r_sg = tgpig.x * 32u + sg * 8u;
+        uint strip = tgpig.x;
+        uint r_sg = strip * 32u + sg * 8u;
+        device const uint2 *wgq_s = wgq_all + ulong(strip) * ng * 128u;
+        device const half2 *wgd_s = wgd_all + ulong(strip) * ng * 32u;
+        device const uint2 *wuq_s = wuq_all + ulong(strip) * ng * 128u;
+        device const half2 *wud_s = wud_all + ulong(strip) * ng * 32u;
         for (uint p = 0u; p < 4u; ++p) {
             uint r0 = r_sg + p * 2u;
             if (r0 >= n_ff) break;
             bool ok1 = (r0 + 1u) < n_ff;
-            device const uint2 *qg0 = wgq_all + ulong(r0) * nb16;
-            device const uint2 *qg1 = ok1 ? (qg0 + nb16) : qg0;
-            device const half2 *dg0 = wgd_all + ulong(r0) * ng;
-            device const half2 *dg1 = ok1 ? (dg0 + ng) : dg0;
-            device const uint2 *qu0 = wuq_all + ulong(r0) * nb16;
-            device const uint2 *qu1 = ok1 ? (qu0 + nb16) : qu0;
-            device const half2 *du0 = wud_all + ulong(r0) * ng;
-            device const half2 *du1 = ok1 ? (du0 + ng) : du0;
+            uint lr = r0 & 31u;
+            device const uint2 *qg = wgq_s + lr * 4u;
+            device const half2 *dg = wgd_s + lr;
+            device const uint2 *qu = wuq_s + lr * 4u;
+            device const half2 *du = wud_s + lr;
             float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
             for (uint b = lane; b < nb16; b += 32u) {
                 uint xi4 = b << 2;
@@ -5047,11 +5070,15 @@ kernel void mcpo_mm_moe_gu_dedup_q4a(
                 float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                            + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
                 v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-                uint g = b >> 2;
-                g0 += q4a_dot16_ns(qg0[b], v0, v1, v2, v3, xsum, dg0[g]);
-                g1 += q4a_dot16_ns(qg1[b], v0, v1, v2, v3, xsum, dg1[g]);
-                u0 += q4a_dot16_ns(qu0[b], v0, v1, v2, v3, xsum, du0[g]);
-                u1 += q4a_dot16_ns(qu1[b], v0, v1, v2, v3, xsum, du1[g]);
+                uint g = b >> 2, sub = b & 3u;
+                ulong qo = ulong(g) * 128u + sub;
+                ulong doff = ulong(g) * 32u;
+                half4 gd01 = *(device const half4 *)(dg + doff);
+                half4 ud01 = *(device const half4 *)(du + doff);
+                g0 += q4a_dot16_ns(qg[qo], v0, v1, v2, v3, xsum, gd01.xy);
+                g1 += q4a_dot16_ns(qg[qo + 4u], v0, v1, v2, v3, xsum, gd01.zw);
+                u0 += q4a_dot16_ns(qu[qo], v0, v1, v2, v3, xsum, ud01.xy);
+                u1 += q4a_dot16_ns(qu[qo + 4u], v0, v1, v2, v3, xsum, ud01.zw);
             }
             g0 = simd_sum(g0); g1 = simd_sum(g1); u0 = simd_sum(u0); u1 = simd_sum(u1);
             if (lane == 0u) {
@@ -5062,23 +5089,20 @@ kernel void mcpo_mm_moe_gu_dedup_q4a(
         return;
     }
 
-    uint nb = dim >> 5;
     ushort fr = mma_fm(lane), fc = mma_fn(lane);
     uint c = fc >> 1;
     uint is_up = sg >> 1u;
     uint rg = sg & 1u;
     uint r_base = tgpig.x * 32u + rg * 16u;
-    uint i0 = min(r_base + fr, n_ff - 1u);
-    uint i1 = min(r_base + 8u + fr, n_ff - 1u);
+    uint strip = tgpig.x;
+    uint lr0 = rg * 16u + fr;
+    uint lr1 = lr0 + 8u;
     device const uchar *wb = is_up
         ? ((e >= 0) ? (w_up_exps + ulong(e) * exp_bytes) : w_up_sh)
         : ((e >= 0) ? (w_gate_exps + ulong(e) * exp_bytes) : w_gate_sh);
-    device const uint4 *wq_all = (device const uint4 *)wb;
-    device const half2 *wd_all = (device const half2 *)(wb + ulong(n_ff) * (dim >> 1));
-    device const uint4 *wq0 = wq_all + ulong(i0) * nb;
-    device const half2 *wd0 = wd_all + ulong(i0) * ng;
-    device const uint4 *wq1 = wq_all + ulong(i1) * nb;
-    device const half2 *wd1 = wd_all + ulong(i1) * ng;
+    bool valid_s = r_base < n_pad;
+    device const uint4 *wq_s = (device const uint4 *)wb + (valid_s ? (ulong(strip) * ng * 64u) : 0ul);
+    device const half2 *wd_s = (device const half2 *)(wb + ulong(n_pad) * (dim >> 1)) + (valid_s ? (ulong(strip) * ng * 32u) : 0ul);
 
     simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -5100,8 +5124,11 @@ kernel void mcpo_mm_moe_gu_dedup_q4a(
             cur_As[((j0 + 1u) * 8u + k_hi) * 8u + r] = v.w;
         }
         uint bi = (k0 >> 5) + c;
-        uint4 q0 = wq0[bi], q1 = wq1[bi];
-        half2 dm0 = wd0[bi >> 1], dm1 = wd1[bi >> 1];
+        uint g = bi >> 1, h32 = bi & 1u;
+        uint4 q0 = wq_s[ulong(g) * 64u + lr0 * 2u + h32];
+        uint4 q1 = wq_s[ulong(g) * 64u + lr1 * 2u + h32];
+        half2 dm0 = wd_s[ulong(g) * 32u + lr0];
+        half2 dm1 = wd_s[ulong(g) * 32u + lr1];
         half s0 = dm0.x * 16.0h, m0 = fma(-16.0h, dm0.x, dm0.y);
         half s1 = dm1.x * 16.0h, m1 = fma(-16.0h, dm1.x, dm1.y);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5171,7 +5198,8 @@ kernel void mcpo_mm_moe_dn_dedup_q4a(
     uint n_ff = cfg[1];
     uint topk = cfg[2];
     uint ng = n_ff >> 6;
-    ulong exp_bytes = ulong(dim) * (n_ff >> 1) + ulong(dim) * ng * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * ng * 4u;
     uint u = tgpig.y;
     int e = u_exp[u];
     uint mask = u_mask[u];
@@ -5195,23 +5223,21 @@ kernel void mcpo_mm_moe_dn_dedup_q4a(
         uint nb16 = n_ff >> 4;
         float wgt = top_w[ulong(tok) * (topk + 1u) + sl];
         device const uint2 *wq_all = (device const uint2 *)wb;
-        device const half2 *wd_all = (device const half2 *)(wb + ulong(dim) * (n_ff >> 1));
+        device const half2 *wd_all = (device const half2 *)(wb + ulong(n_pad) * (n_ff >> 1));
         device const float4 *x4 = (device const float4 *)(moe_act + (ulong(tok) * (topk + 1u) + sl) * n_ff);
         const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
         ulong out_base = (ulong(tok) * (topk + 1u) + sl) * dim;
         uint r_sg = tgpig.x * 64u + sg * 16u;
+        uint strip = r_sg >> 5;
+        device const uint2 *wq_s = wq_all + ulong(strip) * ng * 128u;
+        device const half2 *wd_s = wd_all + ulong(strip) * ng * 32u;
         for (uint p = 0u; p < 4u; ++p) {
             uint r0 = r_sg + p * 4u;
             if (r0 >= dim) break;
             bool ok1 = (r0 + 1u) < dim, ok2 = (r0 + 2u) < dim, ok3 = (r0 + 3u) < dim;
-            device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-            device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-            device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-            device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-            device const half2 *wd0 = wd_all + ulong(r0) * ng;
-            device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-            device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-            device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+            uint lr = r0 & 31u;
+            device const uint2 *wq = wq_s + lr * 4u;
+            device const half2 *wd = wd_s + lr;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (uint b = lane; b < nb16; b += 32u) {
                 uint xi4 = b << 2;
@@ -5219,11 +5245,15 @@ kernel void mcpo_mm_moe_dn_dedup_q4a(
                 float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                            + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
                 v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-                uint g = b >> 2;
-                a0 += q4a_dot16_ns(wq0[b], v0, v1, v2, v3, xsum, wd0[g]);
-                a1 += q4a_dot16_ns(wq1[b], v0, v1, v2, v3, xsum, wd1[g]);
-                a2 += q4a_dot16_ns(wq2[b], v0, v1, v2, v3, xsum, wd2[g]);
-                a3 += q4a_dot16_ns(wq3[b], v0, v1, v2, v3, xsum, wd3[g]);
+                uint g = b >> 2, sub = b & 3u;
+                ulong qo = ulong(g) * 128u + sub;
+                ulong doff = ulong(g) * 32u;
+                half4 d01 = *(device const half4 *)(wd + doff);
+                half4 d23 = *(device const half4 *)(wd + doff + 2u);
+                a0 += q4a_dot16_ns(wq[qo], v0, v1, v2, v3, xsum, d01.xy);
+                a1 += q4a_dot16_ns(wq[qo + 4u], v0, v1, v2, v3, xsum, d01.zw);
+                a2 += q4a_dot16_ns(wq[qo + 8u], v0, v1, v2, v3, xsum, d23.xy);
+                a3 += q4a_dot16_ns(wq[qo + 12u], v0, v1, v2, v3, xsum, d23.zw);
             }
             a0 = simd_sum(a0) * wgt; a1 = simd_sum(a1) * wgt;
             a2 = simd_sum(a2) * wgt; a3 = simd_sum(a3) * wgt;
@@ -5237,18 +5267,15 @@ kernel void mcpo_mm_moe_dn_dedup_q4a(
         return;
     }
 
-    uint nb = n_ff >> 5;
     ushort fr = mma_fm(lane), fc = mma_fn(lane);
     uint c = fc >> 1;
     uint r_base = (tgpig.x * 4u + sg) * 16u;
-    uint i0 = min(r_base + fr, dim - 1u);
-    uint i1 = min(r_base + 8u + fr, dim - 1u);
-    device const uint4 *wq_all = (device const uint4 *)wb;
-    device const half2 *wd_all = (device const half2 *)(wb + ulong(dim) * (n_ff >> 1));
-    device const uint4 *wq0 = wq_all + ulong(i0) * nb;
-    device const half2 *wd0 = wd_all + ulong(i0) * ng;
-    device const uint4 *wq1 = wq_all + ulong(i1) * nb;
-    device const half2 *wd1 = wd_all + ulong(i1) * ng;
+    uint strip = r_base >> 5;
+    uint lr0 = (r_base & 31u) + fr;
+    uint lr1 = lr0 + 8u;
+    bool valid_s = r_base < n_pad;
+    device const uint4 *wq_s = (device const uint4 *)wb + (valid_s ? (ulong(strip) * ng * 64u) : 0ul);
+    device const half2 *wd_s = (device const half2 *)(wb + ulong(n_pad) * (n_ff >> 1)) + (valid_s ? (ulong(strip) * ng * 32u) : 0ul);
 
     simdgroup_float8x8 mc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 mc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -5270,8 +5297,11 @@ kernel void mcpo_mm_moe_dn_dedup_q4a(
             cur_As[((j0 + 1u) * 8u + k_hi) * 8u + r] = v.w;
         }
         uint bi = (k0 >> 5) + c;
-        uint4 q0 = wq0[bi], q1 = wq1[bi];
-        half2 dm0 = wd0[bi >> 1], dm1 = wd1[bi >> 1];
+        uint g = bi >> 1, h32 = bi & 1u;
+        uint4 q0 = wq_s[ulong(g) * 64u + lr0 * 2u + h32];
+        uint4 q1 = wq_s[ulong(g) * 64u + lr1 * 2u + h32];
+        half2 dm0 = wd_s[ulong(g) * 32u + lr0];
+        half2 dm1 = wd_s[ulong(g) * 32u + lr1];
         half s0 = dm0.x * 16.0h, m0 = fma(-16.0h, dm0.x, dm0.y);
         half s1 = dm1.x * 16.0h, m1 = fma(-16.0h, dm1.x, dm1.y);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5328,21 +5358,23 @@ kernel void mcpo_moe_gu_dedup_q4a(
     uint topk = cfg[2];
     uint nb = dim >> 5;
     uint ng = dim >> 6;
+    uint n_pad = (n_ff + 31u) & ~31u;
     uint d4 = dim >> 2;
-    ulong exp_bytes = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * ng * 4u;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
     uint u = tgpig.y;
     int e = u_exp[u];
     uint mask = u_mask[u];
     uint r0 = (tgpig.x * 4u + sg) * 2u;
     if (r0 >= n_ff) return;
     bool ok1 = (r0 + 1u) < n_ff;
+    uint st = r0 >> 5, lr = r0 & 31u;
 
     device const uchar *wg = (e >= 0) ? (w_gate_exps + ulong(e) * exp_bytes) : w_gate_sh;
     device const uchar *wu = (e >= 0) ? (w_up_exps + ulong(e) * exp_bytes) : w_up_sh;
-    device const uint *wgq = (device const uint *)wg;
-    device const half2 *wgd = (device const half2 *)(wg + ulong(n_ff) * (dim >> 1));
-    device const uint *wuq = (device const uint *)wu;
-    device const half2 *wud = (device const half2 *)(wu + ulong(n_ff) * (dim >> 1));
+    device const uint *wgq = (device const uint *)wg + ulong(st) * ng * 256u + lr * 8u;
+    device const half2 *wgd = (device const half2 *)(wg + ulong(n_pad) * (dim >> 1)) + ulong(st) * ng * 32u + lr;
+    device const uint *wuq = (device const uint *)wu + ulong(st) * ng * 256u + lr * 8u;
+    device const half2 *wud = (device const half2 *)(wu + ulong(n_pad) * (dim >> 1)) + ulong(st) * ng * 32u + lr;
     device const float4 *x4 = (device const float4 *)x;
 
     uint toks[8];
@@ -5352,31 +5384,29 @@ kernel void mcpo_moe_gu_dedup_q4a(
 
     uint ib = lane >> 2;
     uint iq = lane & 3u;
-    uint row_u32 = nb << 2;
     float g0[8], g1[8], u0[8], u1[8];
     for (uint i = 0u; i < cnt; ++i) { g0[i] = 0.0f; g1[i] = 0.0f; u0[i] = 0.0f; u1[i] = 0.0f; }
 
     for (uint b = ib; b < nb; b += 8u) {
-        uint bi = (b << 2) + iq;
         uint bg = b >> 1;
-        uint qg0 = wgq[ulong(r0) * row_u32 + bi];
-        half2 dg0 = wgd[ulong(r0) * ng + bg];
-        uint qu0 = wuq[ulong(r0) * row_u32 + bi];
-        half2 du0 = wud[ulong(r0) * ng + bg];
-        uint qg1 = ok1 ? wgq[ulong(r0 + 1u) * row_u32 + bi] : 0u;
-        half2 dg1 = ok1 ? wgd[ulong(r0 + 1u) * ng + bg] : half2(0.0h);
-        uint qu1 = ok1 ? wuq[ulong(r0 + 1u) * row_u32 + bi] : 0u;
-        half2 du1 = ok1 ? wud[ulong(r0 + 1u) * ng + bg] : half2(0.0h);
+        ulong qi = ulong(bg) * 256u + (b & 1u) * 4u + iq;
+        ulong di = ulong(bg) * 32u;
+        uint qg0 = wgq[qi];
+        half4 dg01 = *(device const half4 *)(wgd + di);
+        uint qu0 = wuq[qi];
+        half4 du01 = *(device const half4 *)(wud + di);
+        uint qg1 = wgq[qi + 8u];
+        uint qu1 = wuq[qi + 8u];
         uint xi = (b << 3) + (iq << 1);
         for (uint i = 0u; i < cnt; ++i) {
             uint tok = toks[i];
             float4 x0 = x4[ulong(tok) * d4 + xi];
             float4 x1 = x4[ulong(tok) * d4 + xi + 1u];
-            g0[i] += q4a_dot8_h(qg0, x0, x1, dg0);
-            u0[i] += q4a_dot8_h(qu0, x0, x1, du0);
+            g0[i] += q4a_dot8_h(qg0, x0, x1, dg01.xy);
+            u0[i] += q4a_dot8_h(qu0, x0, x1, du01.xy);
             if (ok1) {
-                g1[i] += q4a_dot8_h(qg1, x0, x1, dg1);
-                u1[i] += q4a_dot8_h(qu1, x0, x1, du1);
+                g1[i] += q4a_dot8_h(qg1, x0, x1, dg01.zw);
+                u1[i] += q4a_dot8_h(qu1, x0, x1, du01.zw);
             }
         }
     }
@@ -5412,12 +5442,14 @@ kernel void mcpo_moe_dn_dedup_q4a(
     uint topk = cfg[2];
     uint nb = n_ff >> 5;
     uint ng = n_ff >> 6;
-    ulong exp_bytes = ulong(dim) * (n_ff >> 1) + ulong(dim) * ng * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * ng * 4u;
     uint u = tgpig.y;
     int e = u_exp[u];
     uint mask = u_mask[u];
     uint row = tgpig.x * 4u + sg;
     if (row >= dim) return;
+    uint st = row >> 5, lr = row & 31u;
 
     device const uchar *wb = (e >= 0) ? (w_dn_exps + ulong(e) * exp_bytes) : w_dn_sh;
     uint toks[8];
@@ -5429,13 +5461,10 @@ kernel void mcpo_moe_dn_dedup_q4a(
     for (uint i = 0u; i < cnt; ++i) acc[i] = 0.0f;
 
     if (n_ff == 512u) {
-        uint ib = lane >> 1;
-        uint ih = lane & 1u;
-        uint bi2 = ib * 2u + ih;
-        uint bg = ib >> 1;
-        uint xi4 = ib * 8u + ih * 4u;
-        uint2 q2 = ((device const uint2 *)wb)[ulong(row) * 32u + bi2];
-        half2 dm = ((device const half2 *)(wb + ulong(dim) * 256u))[ulong(row) * 8u + bg];
+        uint bg = lane >> 2, sub = lane & 3u;
+        uint xi4 = lane << 2;
+        uint2 q2 = ((device const uint2 *)wb)[ulong(st) * 8u * 128u + ulong(bg) * 128u + lr * 4u + sub];
+        half2 dm = ((device const half2 *)(wb + ulong(n_pad) * 256u))[ulong(st) * 8u * 32u + ulong(bg) * 32u + lr];
         for (uint i = 0u; i < cnt; ++i) {
             uint tok = toks[i];
             uint sl = u_slot[u * 8u + tok];
@@ -5445,11 +5474,12 @@ kernel void mcpo_moe_dn_dedup_q4a(
     } else {
         uint ib = lane >> 2;
         uint iq = lane & 3u;
-        device const uint *wq = (device const uint *)wb + ulong(row) * (nb << 2);
-        device const half2 *wd = (device const half2 *)(wb + ulong(dim) * (n_ff >> 1)) + ulong(row) * ng;
+        device const uint *wq_s = (device const uint *)wb + ulong(st) * ng * 256u + lr * 8u;
+        device const half2 *wd_s = (device const half2 *)(wb + ulong(n_pad) * (n_ff >> 1)) + ulong(st) * ng * 32u + lr;
         for (uint b = ib; b < nb; b += 8u) {
-            uint q = wq[(b << 2) + iq];
-            half2 dm = wd[b >> 1];
+            uint g = b >> 1;
+            uint q = wq_s[ulong(g) * 256u + (b & 1u) * 4u + iq];
+            half2 dm = wd_s[ulong(g) * 32u];
             uint xi = (b << 3) + (iq << 1);
             for (uint i = 0u; i < cnt; ++i) {
                 uint tok = toks[i];
@@ -6394,7 +6424,8 @@ kernel void mcpo_pf_moe_gu_q4a(
     threadgroup float4 smem_f4[512];
     threadgroup uint tg_tok[64], tg_slot[64];
     uint n_ff = cfg[0], dim = cfg[1], topk = cfg[2];
-    ulong eb = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * (dim >> 6) * 4u;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong eb = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * (dim >> 6) * 4u;
     mcpo_pf_moe_gu_body<LoaderQ4A>(n_ff, dim, topk, eb, wg, wu, cur, b_tok, b_slot, work_tiles, moe_act, smem_f4, tg_tok, tg_slot, tgpig, tid, simd);
 }
 
@@ -6454,7 +6485,8 @@ kernel void mcpo_pf_moe_dn_q4a(
     threadgroup float4 smem_f4[512];
     threadgroup uint tg_tok[64], tg_slot[64];
     uint dim = cfg[0], n_ff = cfg[1], topk = cfg[2];
-    ulong eb = ulong(dim) * (n_ff >> 1) + ulong(dim) * (n_ff >> 6) * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    ulong eb = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * (n_ff >> 6) * 4u;
     mcpo_pf_moe_dn_body<LoaderQ4A>(dim, n_ff, topk, eb, wd, moe_act, top_w, b_tok, b_slot, work_tiles, slot_out, smem_f4, tg_tok, tg_slot, tgpig, tid, simd);
 }
 

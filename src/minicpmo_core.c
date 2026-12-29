@@ -261,12 +261,13 @@ void mcpo_dequant_row(const void *src, uint32_t ggml_type, size_t k, float *dst)
 
 size_t mcpo_q4a_padded_rows(size_t n_rows)
 {
-    return n_rows;
+    return (n_rows + 31u) & ~(size_t)31u;
 }
 
 size_t mcpo_q4a_matrix_bytes(size_t n_rows, size_t k)
 {
-    return n_rows * (k / 2u) + n_rows * (k / 64u) * 4u;
+    size_t n_pad = mcpo_q4a_padded_rows(n_rows);
+    return n_pad * (k / 2u) + n_pad * (k / 64u) * 4u;
 }
 
 void mcpo_quantize_rows_to_q4a(const void *src, uint32_t ggml_type,
@@ -274,19 +275,19 @@ void mcpo_quantize_rows_to_q4a(const void *src, uint32_t ggml_type,
                                size_t strip_idx, uint8_t *dst_q4a)
 {
     size_t ng = k / 64u;
+    size_t n_pad = mcpo_q4a_padded_rows(n_rows);
     size_t row_bytes = mcpo_ggml_row_bytes(ggml_type, k);
     size_t r_start = strip_idx * 32u;
     if (r_start >= n_rows) return;
     size_t r_end = r_start + 32u;
     if (r_end > n_rows) r_end = n_rows;
-    uint8_t *dm_all = dst_q4a + n_rows * (k / 2u);
+    uint8_t *dm_all = dst_q4a + n_pad * (k / 2u);
     float *row_f = (float *)malloc(k * sizeof(float));
     if (!row_f) return;
 
     for (size_t r = r_start; r < r_end; r++) {
+        size_t lr = r - r_start;
         mcpo_dequant_row((const uint8_t *)src + r * row_bytes, ggml_type, k, row_f);
-        uint8_t *q_row = dst_q4a + r * (k / 2u);
-        uint8_t *dm_row = dm_all + r * ng * 4u;
         for (size_t g = 0; g < ng; g++) {
             const float *xp = row_f + g * 64u;
             float mn = xp[0];
@@ -302,7 +303,8 @@ void mcpo_quantize_rows_to_q4a(const void *src, uint32_t ggml_type,
             float q_sc = mcpo_fp16_to_f32(h_sc);
             float q_mn = mcpo_fp16_to_f32(h_mn);
             if (q_sc > 1e-12f) inv = 1.0f / q_sc;
-            uint8_t *qd = q_row + g * 32u;
+            size_t gb = strip_idx * ng + g;
+            uint8_t *qd = dst_q4a + (gb * 32u + lr) * 32u;
             for (size_t i = 0; i < 32u; i++) {
                 int v0 = (int)lrintf((xp[2u * i] - q_mn) * inv);
                 int v1 = (int)lrintf((xp[2u * i + 1u] - q_mn) * inv);
@@ -312,11 +314,18 @@ void mcpo_quantize_rows_to_q4a(const void *src, uint32_t ggml_type,
                 if (v1 > 15) v1 = 15;
                 qd[i] = (uint8_t)((v0 & 0x0F) | ((v1 & 0x0F) << 4));
             }
-            uint8_t *dmd = dm_row + g * 4u;
+            uint8_t *dmd = dm_all + (gb * 32u + lr) * 4u;
             dmd[0] = (uint8_t)(h_sc & 0xFFu);
             dmd[1] = (uint8_t)(h_sc >> 8);
             dmd[2] = (uint8_t)(h_mn & 0xFFu);
             dmd[3] = (uint8_t)(h_mn >> 8);
+        }
+    }
+    for (size_t lr = r_end - r_start; lr < 32u; lr++) {
+        for (size_t g = 0; g < ng; g++) {
+            size_t gb = strip_idx * ng + g;
+            memset(dst_q4a + (gb * 32u + lr) * 32u, 0, 32u);
+            memset(dm_all + (gb * 32u + lr) * 4u, 0, 4u);
         }
     }
     free(row_f);
@@ -335,11 +344,14 @@ void mcpo_dequant_row_q4a(const uint8_t *src_q4a, size_t n_rows, size_t k,
                           size_t row, float *dst)
 {
     size_t ng = k / 64u;
-    const uint8_t *q_row = src_q4a + row * (k / 2u);
-    const uint8_t *dm_row = src_q4a + n_rows * (k / 2u) + row * ng * 4u;
+    size_t n_pad = mcpo_q4a_padded_rows(n_rows);
+    size_t s = row >> 5;
+    size_t lr = row & 31u;
+    const uint8_t *dm_all = src_q4a + n_pad * (k / 2u);
     for (size_t g = 0; g < ng; g++) {
-        const uint8_t *qd = q_row + g * 32u;
-        const uint8_t *dmd = dm_row + g * 4u;
+        size_t gb = s * ng + g;
+        const uint8_t *qd = src_q4a + (gb * 32u + lr) * 32u;
+        const uint8_t *dmd = dm_all + (gb * 32u + lr) * 4u;
         float sc = mcpo_fp16_to_f32(rd_u16_le(dmd));
         float mn = mcpo_fp16_to_f32(rd_u16_le(dmd + 2));
         for (size_t i = 0; i < 32u; i++) {

@@ -338,16 +338,17 @@ kernel void mcpo_m4_gemm_q4a(
 {
     uint M = cfg[0], N = cfg[1], K = cfg[2], add_res = cfg[3];
     uint ng = K >> 6;
-    uint k4 = K >> 2;
+    uint n_pad = (N + 31u) & ~31u;
     uint m0 = tg.y * 32u;
     uint n0 = (tg.x * 4u + sg) * 32u;
     if (m0 >= M || n0 >= N) return;
     bool has_m1 = (m0 + 16u) < M;
+    uint strip = n0 >> 5;
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
     device const ushort *q_all = (device const ushort *)W;
-    device const half2 *dm_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
 
     matmul2d<MCPO_M4_TILE, execution_simdgroup> op;
     auto L = op.get_left_input_cooperative_tensor<half, half, float>();
@@ -362,20 +363,19 @@ kernel void mcpo_m4_gemm_q4a(
     ulong o0 = ulong(r0) * K, o1 = ulong(r1) * K, o2 = ulong(r2) * K, o3 = ulong(r3) * K;
 
     for (uint g = 0u; g < ng; ++g) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < N) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h;
-                mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h;
+            mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -409,15 +409,17 @@ kernel void mcpo_m4_gemm_q4a_sk(
 {
     uint M = cfg[0], N = cfg[1], K = cfg[2], add_res = cfg[3];
     uint ng = K >> 6;
-    uint k4 = K >> 2;
+    uint n_pad = (N + 31u) & ~31u;
     uint m0 = tg.y * 16u;
     uint cnt = min(16u, M - m0);
     uint n0 = tg.x * 32u;
+    if (n0 >= N) return;
+    uint strip = tg.x;
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
     device const ushort *q_all = (device const ushort *)W;
-    device const half2 *dm_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
 
     matmul2d<MCPO_M4_TILE, execution_simdgroup> op;
     auto L = op.get_left_input_cooperative_tensor<half, half, float>();
@@ -431,20 +433,19 @@ kernel void mcpo_m4_gemm_q4a_sk(
     ulong o0 = ulong(r0) * K, o1 = ulong(r1) * K;
 
     for (uint g = sg; g < ng; g += 4u) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < N) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h;
-                mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h;
+            mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -753,14 +754,15 @@ kernel void mcpo_m4_pf_moe_gu_q4a(
     if (n0 >= n_ff) return;
     bool has_m1 = cnt > 16u;
     uint ng = dim >> 6;
-    uint k4 = dim >> 2;
-    ulong exp_bytes = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * ng * 4u;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    uint strip = tg.x;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
 
     uint is_up = sg >> 1;
     uint k_half = sg & 1u;
     device const uchar *w_base = (is_up ? w_up_exps : w_gate_exps) + ulong(exp_id) * exp_bytes;
     device const ushort *q_all = (device const ushort *)w_base;
-    device const half2 *dm_all = (device const half2 *)(w_base + ulong(n_ff) * (dim >> 1));
+    device const half2 *dm_all = (device const half2 *)(w_base + ulong(n_pad) * (dim >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -780,20 +782,19 @@ kernel void mcpo_m4_pf_moe_gu_q4a(
     ulong o3 = ok3 ? ulong(b_tok[off + r3]) * dim : 0ul;
 
     for (uint g = k_half; g < ng; g += 2u) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < n_ff) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h;
-                mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h;
+            mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -836,12 +837,13 @@ kernel void mcpo_m4_pf_moe_dn_q4a(
     if (n0 >= dim) return;
     bool has_m1 = cnt > 16u;
     uint ng = n_ff >> 6;
-    uint k4 = n_ff >> 2;
-    ulong exp_bytes = ulong(dim) * (n_ff >> 1) + ulong(dim) * ng * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    uint strip = n0 >> 5;
+    ulong exp_bytes = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * ng * 4u;
 
     device const uchar *wd = w_dn_exps + ulong(exp_id) * exp_bytes;
     device const ushort *q_all = (device const ushort *)wd;
-    device const half2 *dm_all = (device const half2 *)(wd + ulong(dim) * (n_ff >> 1));
+    device const half2 *dm_all = (device const half2 *)(wd + ulong(n_pad) * (n_ff >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -861,19 +863,18 @@ kernel void mcpo_m4_pf_moe_dn_q4a(
     ulong o3 = ok3 ? (ulong(b_tok[off + r3]) * (topk + 1u) + b_slot[off + r3]) * n_ff : 0ul;
 
     for (uint g = 0u; g < ng; ++g) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < dim) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -1427,12 +1428,13 @@ kernel void mcpo_m4_pf_shexp_gu_q4a(
     uint cnt = min(32u, M - m0);
     bool has_m1 = cnt > 16u;
     uint ng = dim >> 6;
-    uint k4 = dim >> 2;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    uint strip = tg.x;
     uint is_up = sg >> 1;
     uint k_half = sg & 1u;
     device const uchar *wb = is_up ? w_up : w_gate;
     device const ushort *q_all = (device const ushort *)wb;
-    device const half2 *dm_all = (device const half2 *)(wb + ulong(n_ff) * (dim >> 1));
+    device const half2 *dm_all = (device const half2 *)(wb + ulong(n_pad) * (dim >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -1449,20 +1451,19 @@ kernel void mcpo_m4_pf_shexp_gu_q4a(
     ulong o0 = ulong(r0) * dim, o1 = ulong(r1) * dim, o2 = ulong(r2) * dim, o3 = ulong(r3) * dim;
 
     for (uint g = k_half; g < ng; g += 2u) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < n_ff) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h;
-                mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h;
+            mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -1667,9 +1668,10 @@ kernel void mcpo_m4_pf_shexp_dn_q4a(
     if (m0 >= M || n0 >= dim) return;
     bool has_m1 = (m0 + 16u) < M;
     uint ng = n_ff >> 6;
-    uint k4 = n_ff >> 2;
+    uint n_pad = (dim + 31u) & ~31u;
+    uint strip = n0 >> 5;
     device const ushort *q_all = (device const ushort *)w_dn;
-    device const half2 *dm_all = (device const half2 *)(w_dn + ulong(dim) * (n_ff >> 1));
+    device const half2 *dm_all = (device const half2 *)(w_dn + ulong(n_pad) * (n_ff >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -1689,19 +1691,18 @@ kernel void mcpo_m4_pf_shexp_dn_q4a(
     ulong o3 = ok3 ? (ulong(r3) * (topk + 1u) + topk) * n_ff : 0ul;
 
     for (uint g = 0u; g < ng; ++g) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < dim) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -2009,7 +2010,8 @@ kernel void mcpo_m4_moe_gu_dedup_q4a(
 {
     uint n_ff = cfg[0], dim = cfg[1], topk = cfg[2];
     uint ng = dim >> 6;
-    ulong exp_bytes = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * ng * 4u;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
     uint u = tg.y;
     int e = u_exp[u];
     uint mask = u_mask[u];
@@ -2028,25 +2030,27 @@ kernel void mcpo_m4_moe_gu_dedup_q4a(
         device const uchar *wg = (e >= 0) ? (w_gate_exps + ulong(e) * exp_bytes) : w_gate_sh;
         device const uchar *wu = (e >= 0) ? (w_up_exps + ulong(e) * exp_bytes) : w_up_sh;
         device const uint2 *wgq_all = (device const uint2 *)wg;
-        device const half2 *wgd_all = (device const half2 *)(wg + ulong(n_ff) * (dim >> 1));
+        device const half2 *wgd_all = (device const half2 *)(wg + ulong(n_pad) * (dim >> 1));
         device const uint2 *wuq_all = (device const uint2 *)wu;
-        device const half2 *wud_all = (device const half2 *)(wu + ulong(n_ff) * (dim >> 1));
+        device const half2 *wud_all = (device const half2 *)(wu + ulong(n_pad) * (dim >> 1));
         device const float4 *x4 = (device const float4 *)(x + ulong(tok) * dim);
         const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
         ulong out_base = (ulong(tok) * (topk + 1u) + sl) * n_ff;
-        uint r_sg = tg.x * 32u + sg * 8u;
+        uint strip = tg.x;
+        uint r_sg = strip * 32u + sg * 8u;
+        device const uint2 *wgq_s = wgq_all + ulong(strip) * ng * 128u;
+        device const half2 *wgd_s = wgd_all + ulong(strip) * ng * 32u;
+        device const uint2 *wuq_s = wuq_all + ulong(strip) * ng * 128u;
+        device const half2 *wud_s = wud_all + ulong(strip) * ng * 32u;
         for (uint p = 0u; p < 4u; ++p) {
             uint r0 = r_sg + p * 2u;
             if (r0 >= n_ff) break;
             bool ok1 = (r0 + 1u) < n_ff;
-            device const uint2 *qg0 = wgq_all + ulong(r0) * nb16;
-            device const uint2 *qg1 = ok1 ? (qg0 + nb16) : qg0;
-            device const half2 *dg0 = wgd_all + ulong(r0) * ng;
-            device const half2 *dg1 = ok1 ? (dg0 + ng) : dg0;
-            device const uint2 *qu0 = wuq_all + ulong(r0) * nb16;
-            device const uint2 *qu1 = ok1 ? (qu0 + nb16) : qu0;
-            device const half2 *du0 = wud_all + ulong(r0) * ng;
-            device const half2 *du1 = ok1 ? (du0 + ng) : du0;
+            uint lr = r0 & 31u;
+            device const uint2 *qg = wgq_s + lr * 4u;
+            device const half2 *dg = wgd_s + lr;
+            device const uint2 *qu = wuq_s + lr * 4u;
+            device const half2 *du = wud_s + lr;
             float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
             for (uint b = lane; b < nb16; b += 32u) {
                 uint xi4 = b << 2;
@@ -2054,11 +2058,15 @@ kernel void mcpo_m4_moe_gu_dedup_q4a(
                 float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                            + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
                 v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-                uint g = b >> 2;
-                g0 += m4_q4a_dot16_ns(qg0[b], v0, v1, v2, v3, xsum, dg0[g]);
-                g1 += m4_q4a_dot16_ns(qg1[b], v0, v1, v2, v3, xsum, dg1[g]);
-                u0 += m4_q4a_dot16_ns(qu0[b], v0, v1, v2, v3, xsum, du0[g]);
-                u1 += m4_q4a_dot16_ns(qu1[b], v0, v1, v2, v3, xsum, du1[g]);
+                uint g = b >> 2, sub = b & 3u;
+                ulong qo = ulong(g) * 128u + sub;
+                ulong doff = ulong(g) * 32u;
+                half4 gd01 = *(device const half4 *)(dg + doff);
+                half4 ud01 = *(device const half4 *)(du + doff);
+                g0 += m4_q4a_dot16_ns(qg[qo], v0, v1, v2, v3, xsum, gd01.xy);
+                g1 += m4_q4a_dot16_ns(qg[qo + 4u], v0, v1, v2, v3, xsum, gd01.zw);
+                u0 += m4_q4a_dot16_ns(qu[qo], v0, v1, v2, v3, xsum, ud01.xy);
+                u1 += m4_q4a_dot16_ns(qu[qo + 4u], v0, v1, v2, v3, xsum, ud01.zw);
             }
             g0 = simd_sum(g0); g1 = simd_sum(g1); u0 = simd_sum(u0); u1 = simd_sum(u1);
             if (lane == 0u) {
@@ -2071,14 +2079,14 @@ kernel void mcpo_m4_moe_gu_dedup_q4a(
 
     uint n0 = tg.x * 32u;
     if (n0 >= n_ff) return;
-    uint k4 = dim >> 2;
+    uint strip = tg.x;
     uint is_up = sg >> 1;
     uint k_half = sg & 1u;
     device const uchar *wb = is_up
         ? ((e >= 0) ? (w_up_exps + ulong(e) * exp_bytes) : w_up_sh)
         : ((e >= 0) ? (w_gate_exps + ulong(e) * exp_bytes) : w_gate_sh);
     device const ushort *q_all = (device const ushort *)wb;
-    device const half2 *dm_all = (device const half2 *)(wb + ulong(n_ff) * (dim >> 1));
+    device const half2 *dm_all = (device const half2 *)(wb + ulong(n_pad) * (dim >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -2094,20 +2102,19 @@ kernel void mcpo_m4_moe_gu_dedup_q4a(
     L[4] = 0.0h; L[5] = 0.0h; L[6] = 0.0h; L[7] = 0.0h;
 
     for (uint g = k_half; g < ng; g += 2u) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < n_ff) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h;
-                mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h;
+            mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -2157,7 +2164,8 @@ kernel void mcpo_m4_moe_dn_dedup_q4a(
 {
     uint dim = cfg[0], n_ff = cfg[1], topk = cfg[2];
     uint ng = n_ff >> 6;
-    ulong exp_bytes = ulong(dim) * (n_ff >> 1) + ulong(dim) * ng * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * ng * 4u;
     uint u = tg.y;
     int e = u_exp[u];
     uint mask = u_mask[u];
@@ -2181,23 +2189,21 @@ kernel void mcpo_m4_moe_dn_dedup_q4a(
         uint nb16 = n_ff >> 4;
         float wgt = top_w[ulong(tok) * (topk + 1u) + sl];
         device const uint2 *wq_all = (device const uint2 *)wb;
-        device const half2 *wd_all = (device const half2 *)(wb + ulong(dim) * (n_ff >> 1));
+        device const half2 *wd_all = (device const half2 *)(wb + ulong(n_pad) * (n_ff >> 1));
         device const float4 *x4 = (device const float4 *)(moe_act + (ulong(tok) * (topk + 1u) + sl) * n_ff);
         const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
         ulong out_base = (ulong(tok) * (topk + 1u) + sl) * dim;
         uint r_sg = tg.x * 64u + sg * 16u;
+        uint strip = r_sg >> 5;
+        device const uint2 *wq_s = wq_all + ulong(strip) * ng * 128u;
+        device const half2 *wd_s = wd_all + ulong(strip) * ng * 32u;
         for (uint p = 0u; p < 4u; ++p) {
             uint r0 = r_sg + p * 4u;
             if (r0 >= dim) break;
             bool ok1 = (r0 + 1u) < dim, ok2 = (r0 + 2u) < dim, ok3 = (r0 + 3u) < dim;
-            device const uint2 *wq0 = wq_all + ulong(r0) * nb16;
-            device const uint2 *wq1 = ok1 ? (wq0 + nb16) : wq0;
-            device const uint2 *wq2 = ok2 ? (wq0 + 2u * nb16) : wq0;
-            device const uint2 *wq3 = ok3 ? (wq0 + 3u * nb16) : wq0;
-            device const half2 *wd0 = wd_all + ulong(r0) * ng;
-            device const half2 *wd1 = ok1 ? (wd0 + ng) : wd0;
-            device const half2 *wd2 = ok2 ? (wd0 + 2u * ng) : wd0;
-            device const half2 *wd3 = ok3 ? (wd0 + 3u * ng) : wd0;
+            uint lr = r0 & 31u;
+            device const uint2 *wq = wq_s + lr * 4u;
+            device const half2 *wd = wd_s + lr;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             for (uint b = lane; b < nb16; b += 32u) {
                 uint xi4 = b << 2;
@@ -2205,11 +2211,15 @@ kernel void mcpo_m4_moe_dn_dedup_q4a(
                 float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                            + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
                 v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-                uint g = b >> 2;
-                a0 += m4_q4a_dot16_ns(wq0[b], v0, v1, v2, v3, xsum, wd0[g]);
-                a1 += m4_q4a_dot16_ns(wq1[b], v0, v1, v2, v3, xsum, wd1[g]);
-                a2 += m4_q4a_dot16_ns(wq2[b], v0, v1, v2, v3, xsum, wd2[g]);
-                a3 += m4_q4a_dot16_ns(wq3[b], v0, v1, v2, v3, xsum, wd3[g]);
+                uint g = b >> 2, sub = b & 3u;
+                ulong qo = ulong(g) * 128u + sub;
+                ulong doff = ulong(g) * 32u;
+                half4 d01 = *(device const half4 *)(wd + doff);
+                half4 d23 = *(device const half4 *)(wd + doff + 2u);
+                a0 += m4_q4a_dot16_ns(wq[qo], v0, v1, v2, v3, xsum, d01.xy);
+                a1 += m4_q4a_dot16_ns(wq[qo + 4u], v0, v1, v2, v3, xsum, d01.zw);
+                a2 += m4_q4a_dot16_ns(wq[qo + 8u], v0, v1, v2, v3, xsum, d23.xy);
+                a3 += m4_q4a_dot16_ns(wq[qo + 12u], v0, v1, v2, v3, xsum, d23.zw);
             }
             a0 = simd_sum(a0) * wgt; a1 = simd_sum(a1) * wgt;
             a2 = simd_sum(a2) * wgt; a3 = simd_sum(a3) * wgt;
@@ -2224,10 +2234,11 @@ kernel void mcpo_m4_moe_dn_dedup_q4a(
     }
 
     uint n0 = tg.x * 64u + (sg >> 1) * 32u;
+    if (n0 >= dim) return;
+    uint strip = n0 >> 5;
     uint k_half = sg & 1u;
-    uint k4 = n_ff >> 2;
     device const ushort *q_all = (device const ushort *)wb;
-    device const half2 *dm_all = (device const half2 *)(wb + ulong(dim) * (n_ff >> 1));
+    device const half2 *dm_all = (device const half2 *)(wb + ulong(n_pad) * (n_ff >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -2243,19 +2254,18 @@ kernel void mcpo_m4_moe_dn_dedup_q4a(
     L[4] = 0.0h; L[5] = 0.0h; L[6] = 0.0h; L[7] = 0.0h;
 
     for (uint g = k_half; g < ng; g += 2u) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
+        device const half2 *dmg = dm_all + gb * 32u;
         half sv[4], mv[4];
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < dim) {
-                half2 dmv = dm_all[ulong(row) * ng + g];
-                sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-            }
+            uint lr = c.y + 8u * j;
+            half2 dmv = dmg[lr];
+            sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
+            device const ushort *p = qg + lr * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -2302,14 +2312,14 @@ kernel void mcpo_m4_lm_argmax_q4a(
 {
     uint N = cfg[0], K = cfg[1], M = cfg[2];
     uint ng = K >> 6;
-    uint k4 = K >> 2;
+    uint n_pad = (N + 31u) & ~31u;
     uint n_tiles = (N + 127u) >> 7;
     uint t_per = (n_tiles + n_tgs - 1u) / n_tgs;
     uint r_beg = tg_id * t_per * 128u;
     uint r_end = min(N, (tg_id + 1u) * t_per * 128u);
 
     device const ushort *q_all = (device const ushort *)W;
-    device const half2 *dm_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
     ushort2 c = m4_lane_at(lane);
     uint ch = c.x >> 2;
 
@@ -2326,22 +2336,22 @@ kernel void mcpo_m4_lm_argmax_q4a(
     int bi = 0;
 
     for (uint r0 = r_beg + sg * 32u; r0 < r_end; r0 += 128u) {
+        uint strip = r0 >> 5;
         #pragma unroll
         for (ushort e = 0u; e < 16u; ++e) D[e] = 0.0f;
         for (uint g = 0u; g < ng; ++g) {
+            ulong gb = ulong(strip) * ng + g;
+            device const ushort *qg = q_all + gb * 512u + ch;
+            device const half2 *dmg = dm_all + gb * 32u;
             half sv[4], mv[4];
             ushort4 nb_w[4];
             #pragma unroll
             for (ushort j = 0u; j < 4u; ++j) {
-                uint row = r0 + c.y + 8u * j;
-                if (row < r_end) {
-                    half2 dmv = dm_all[ulong(row) * ng + g];
-                    sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
-                    device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                    nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-                } else {
-                    sv[j] = 0.0h; mv[j] = 0.0h; nb_w[j] = ushort4(0u);
-                }
+                uint lr = c.y + 8u * j;
+                half2 dmv = dmg[lr];
+                sv[j] = dmv.x * 16.0h; mv[j] = fma(-16.0h, dmv.x, dmv.y);
+                device const ushort *p = qg + lr * 16u;
+                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
             }
             #pragma unroll
             for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -2860,10 +2870,11 @@ static inline void m4_i8_tile_q4a(
     thread float (&out0)[16], thread float (&out1)[16])
 {
     uint ng = K >> 6;
-    uint k4 = K >> 2;
+    uint n_pad = (N + 31u) & ~31u;
+    uint strip = n0 >> 5;
     uint ch = c.x >> 2;
     device const ushort *q_all = (device const ushort *)W;
-    device const half2 *dm_all = (device const half2 *)(W + ulong(N) * (K >> 1));
+    device const half2 *dm_all = (device const half2 *)(W + ulong(n_pad) * (K >> 1));
 
     matmul2d<MCPO_M4_TILE_I8, execution_simdgroup> op;
     matmul2d<MCPO_M4_TILE_I8_SET, execution_simdgroup> op_set;
@@ -2876,20 +2887,15 @@ static inline void m4_i8_tile_q4a(
     for (ushort e = 0u; e < 16u; ++e) { out0[e] = 0.0f; out1[e] = 0.0f; }
 
     ulong so0 = o0 >> 6, so1 = o1 >> 6, so2 = o2 >> 6, so3 = o3 >> 6;
-    uint c_lo = n0 + c.x;
-    uint c_hi = c_lo + 16u;
 
     for (uint g = g_start; g < ng; g += g_step) {
+        ulong gb = ulong(strip) * ng + g;
+        device const ushort *qg = q_all + gb * 512u + ch;
         ushort4 nb_w[4];
         #pragma unroll
         for (ushort j = 0u; j < 4u; ++j) {
-            uint row = n0 + c.y + 8u * j;
-            if (row < N) {
-                device const ushort *p = q_all + ulong(row) * k4 + g * 16u + ch;
-                nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
-            } else {
-                nb_w[j] = ushort4(0u);
-            }
+            device const ushort *p = qg + (c.y + 8u * j) * 16u;
+            nb_w[j] = ushort4(p[0], p[4], p[8], p[12]);
         }
         #pragma unroll
         for (ushort qk = 0u; qk < 4u; ++qk) {
@@ -2906,18 +2912,15 @@ static inline void m4_i8_tile_q4a(
                 if (qk == 0u) op_set.run(L, R, D1); else op.run(L, R, D1);
             }
         }
-        half2 h00 = (c_lo + 0u < N) ? dm_all[ulong(c_lo + 0u) * ng + g] : half2(0.0h);
-        half2 h01 = (c_lo + 1u < N) ? dm_all[ulong(c_lo + 1u) * ng + g] : half2(0.0h);
-        half2 h02 = (c_lo + 2u < N) ? dm_all[ulong(c_lo + 2u) * ng + g] : half2(0.0h);
-        half2 h03 = (c_lo + 3u < N) ? dm_all[ulong(c_lo + 3u) * ng + g] : half2(0.0h);
-        half2 h10 = (c_hi + 0u < N) ? dm_all[ulong(c_hi + 0u) * ng + g] : half2(0.0h);
-        half2 h11 = (c_hi + 1u < N) ? dm_all[ulong(c_hi + 1u) * ng + g] : half2(0.0h);
-        half2 h12 = (c_hi + 2u < N) ? dm_all[ulong(c_hi + 2u) * ng + g] : half2(0.0h);
-        half2 h13 = (c_hi + 3u < N) ? dm_all[ulong(c_hi + 3u) * ng + g] : half2(0.0h);
-        float4 d0 = float4(h00.x, h01.x, h02.x, h03.x);
-        float4 m0 = float4(h00.y, h01.y, h02.y, h03.y);
-        float4 d1 = float4(h10.x, h11.x, h12.x, h13.x);
-        float4 m1 = float4(h10.y, h11.y, h12.y, h13.y);
+        device const half2 *dmg = dm_all + gb * 32u + c.x;
+        half4 h0a = *(device const half4 *)(dmg);
+        half4 h0b = *(device const half4 *)(dmg + 2u);
+        half4 h1a = *(device const half4 *)(dmg + 16u);
+        half4 h1b = *(device const half4 *)(dmg + 18u);
+        float4 d0 = float4(h0a.x, h0a.z, h0b.x, h0b.z);
+        float4 m0 = float4(h0a.y, h0a.w, h0b.y, h0b.w);
+        float4 d1 = float4(h1a.x, h1a.z, h1b.x, h1b.z);
+        float4 m1 = float4(h1a.y, h1a.w, h1b.y, h1b.w);
         float2 s00 = ok0 ? scales[so0 + g] : float2(0.0f);
         float2 s01 = ok1 ? scales[so1 + g] : float2(0.0f);
         float2 s10 = ok2 ? scales[so2 + g] : float2(0.0f);
@@ -3080,7 +3083,8 @@ kernel void mcpo_m4_i8_pf_moe_gu_q4a(
     uint n0 = tg.x * 32u;
     if (n0 >= n_ff) return;
     bool has_m1 = cnt > 16u;
-    ulong exp_stride = ulong(n_ff) * (dim >> 1) + ulong(n_ff) * (dim >> 6) * 4u;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong exp_stride = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * (dim >> 6) * 4u;
     device const uchar *W = ((sg >= 2u) ? w_up_exps : w_gate_exps) + ulong(exp_id) * exp_stride;
     ushort2 c = m4_lane_at(lane);
     uint r0 = c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
@@ -3115,7 +3119,8 @@ kernel void mcpo_m4_i8_pf_moe_dn_q4a(
     uint n0 = (tg.x * 4u + sg) * 32u;
     if (n0 >= dim) return;
     bool has_m1 = cnt > 16u;
-    ulong exp_stride = ulong(dim) * (n_ff >> 1) + ulong(dim) * (n_ff >> 6) * 4u;
+    uint n_pad = (dim + 31u) & ~31u;
+    ulong exp_stride = ulong(n_pad) * (n_ff >> 1) + ulong(n_pad) * (n_ff >> 6) * 4u;
     device const uchar *wd = w_dn_exps + ulong(exp_id) * exp_stride;
     ushort2 c = m4_lane_at(lane);
     uint r0 = c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
