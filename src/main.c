@@ -123,7 +123,7 @@ static void usage(const char *prog)
         "  --backend <B>   ref | cvec | asm | metal (default: asm)\n"
         "  --threads <N>   CPU threads for asm backend (default: 4)\n"
         "  --draft <path>  DFlash2 Q8_0 draft GGUF (optional; required for Qwen4 --serve)\n"
-        "  --draft-n <N>   Draft tokens per step (1..7, default: 7)\n"
+        "  --draft-n <N>   Draft tokens per step (1..15, default: 7)\n"
         "  --serve         Start HTTP/SSE API + Live SVG Studio & Chat web UI\n"
         "  --host <ip>     Bind address for --serve (default: 0.0.0.0)\n"
         "  --port <port>   Port for --serve (default: 8080)\n"

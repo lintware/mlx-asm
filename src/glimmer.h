@@ -214,6 +214,20 @@ int glimmer_test_mg_attn_prefill(glimmer_test_ctx_t *ctx, int use_m4,
                                  uint32_t M, uint32_t base_pos, uint32_t is_sliding,
                                  const float *q, const uint16_t *k_cache, const uint16_t *v_cache,
                                  const float *gate, uint16_t *out_bf16, float *x_sum_out);
+int glimmer_test_mg_lm_argmax(glimmer_test_ctx_t *ctx, int use_m4,
+                              uint32_t M, uint32_t V, uint32_t K,
+                              float mult, float softcap,
+                              const uint8_t *wp, const uint16_t *wso_f16,
+                              const uint16_t *x_bf16, const float *x_sum, uint32_t *arg_out);
+int glimmer_test_mg_attn_8row(glimmer_test_ctx_t *ctx, int use_8row, uint32_t is_q4,
+                              uint32_t M, uint32_t base_pos, uint32_t is_sliding,
+                              uint32_t use_tree_mask, const uint32_t *pos_buf, const uint32_t *tree_msk,
+                              const float *q, const float *k_in, const float *v_in,
+                              const float *gate, uint16_t *out_bf16, float *x_sum_out);
+int glimmer_test_mg_attn_batch_m1(glimmer_test_ctx_t *ctx, int use_batch, uint32_t is_q4,
+                                  uint32_t nAct, const uint32_t *positions, uint32_t is_sliding,
+                                  const float *q, const float *k_hist, const float *v_hist,
+                                  const float *gate, uint16_t *out_bf16, float *x_sum_out);
 
 #endif /* AI_HAS_METAL */
 #endif

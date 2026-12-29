@@ -1796,6 +1796,191 @@ static void test_mg_metal4_parity(void)
         free(Q); free(Gate); free(Kc); free(Vc); free(O3); free(O4); free(Xs3); free(Xs4);
     }
 
+    {
+        uint32_t N = 160u, K = 2048u, G = K >> 8u;
+        uint8_t *wp = malloc((size_t)(N >> 5u) * G * 4096u);
+        uint16_t *wso = malloc((size_t)(N >> 5u) * G * 32u * 4u);
+        fill_mg_tiled_q4(0, N, K, wp, wso);
+        uint16_t *x = malloc((size_t)8u * K * 2u);
+        for (size_t i = 0u; i < (size_t)8u * K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+        float *xs = malloc((size_t)8u * G * sizeof(float));
+        build_mg_xsum(8u, K, 0u, x, xs);
+        float *yref = calloc((size_t)8u * N, sizeof(float));
+        float *ygot = calloc((size_t)8u * N, sizeof(float));
+        ref_mg_tiled_q4(0, 8u, N, K, 0u, 1.0f, 30.0f, wp, wso, x, yref);
+        double max_n32 = 0.0;
+        uint32_t sks[3] = { 1u, 4u, 8u };
+        for (int si = 0; si < 3; si++) {
+            CHECK(glimmer_test_mg_q4_single(tc, 5, 0, 8u, N, K, 0u, sks[si], 0u, 1.0f, 30.0f, wp, wso, x, xs, ygot) == 0);
+            double d = max_abs_diff_f32(yref, ygot, (size_t)8u * N);
+            if (d > max_n32) max_n32 = d;
+        }
+        uint32_t Ns[4] = { 128u, 64u, 64u, 128u };
+        uint8_t *wps[4]; uint16_t *wsos[4]; float *mref[4]; float *mgot[4];
+        double max_mn32 = 0.0;
+        for (int p = 0; p < 4; p++) {
+            wps[p] = malloc((size_t)(Ns[p] >> 5u) * G * 4096u);
+            wsos[p] = malloc((size_t)(Ns[p] >> 5u) * G * 32u * 4u);
+            fill_mg_tiled_q4(0, Ns[p], K, wps[p], wsos[p]);
+            mref[p] = calloc((size_t)8u * Ns[p], sizeof(float));
+            mgot[p] = calloc((size_t)8u * Ns[p], sizeof(float));
+            ref_mg_tiled_q4(0, 8u, Ns[p], K, 0u, 1.0f, 30.0f, wps[p], wsos[p], x, mref[p]);
+        }
+        CHECK(glimmer_test_mg_q4_multi(tc, 3, 8u, K, 4u, Ns, 4u, (const uint8_t *const *)wps, (const uint16_t *const *)wsos, x, xs, mgot) == 0);
+        for (int p = 0; p < 4; p++) {
+            double d = max_abs_diff_f32(mref[p], mgot[p], (size_t)8u * Ns[p]);
+            if (d > max_mn32) max_mn32 = d;
+            free(wps[p]); free(wsos[p]); free(mref[p]); free(mgot[p]);
+        }
+        uint32_t gN = 128u, gK = 4096u, gG = gK >> 8u;
+        uint8_t *wpg = malloc((size_t)(gN >> 5u) * gG * 4096u);
+        uint16_t *wsog = malloc((size_t)(gN >> 5u) * gG * 32u * 4u);
+        uint8_t *wpu = malloc((size_t)(gN >> 5u) * gG * 4096u);
+        uint16_t *wsou = malloc((size_t)(gN >> 5u) * gG * 32u * 4u);
+        fill_mg_tiled_q4(0, gN, gK, wpg, wsog);
+        fill_mg_tiled_q4(0, gN, gK, wpu, wsou);
+        uint16_t *xg = malloc((size_t)16u * gK * 2u);
+        for (size_t i = 0u; i < (size_t)16u * gK; i++) xg[i] = f32_to_bf16(next_f32(0.5f));
+        float *xsg = malloc((size_t)16u * gG * sizeof(float));
+        build_mg_xsum(16u, gK, 0u, xg, xsg);
+        float *yg = calloc((size_t)16u * gN, sizeof(float));
+        float *yu = calloc((size_t)16u * gN, sizeof(float));
+        ref_mg_tiled_q4(0, 16u, gN, gK, 0u, 1.0f, 30.0f, wpg, wsog, xg, yg);
+        ref_mg_tiled_q4(0, 16u, gN, gK, 0u, 1.0f, 30.0f, wpu, wsou, xg, yu);
+        uint16_t *ob16 = malloc((size_t)16u * gN * 2u);
+        float *xso16 = calloc((size_t)16u * (gN >> 5u), sizeof(float));
+        CHECK(glimmer_test_mg_q4_gu(tc, 5, 16u, gN, gK, wpg, wsog, wpu, wsou, xg, xsg, ob16, xso16) == 0);
+        double max_gu16 = 0.0;
+        for (size_t i = 0u; i < (size_t)16u * gN; i++) {
+            double g = yg[i], u = yu[i];
+            float oref = bf16_to_f32(f32_to_bf16((float)((g / (1.0 + exp(-g))) * u)));
+            double d = fabs((double)oref - (double)bf16_to_f32(ob16[i]));
+            if (d > max_gu16) max_gu16 = d;
+        }
+        printf("  candC_opt_kernels  n32=%.2e multi_n32=%.2e gu_m16_ks4=%.2e\n", max_n32, max_mn32, max_gu16);
+        CHECK(max_n32 < 2e-4 && max_mn32 < 2e-4 && max_gu16 < 2e-2);
+        free(wp); free(wso); free(x); free(xs); free(yref); free(ygot);
+        free(wpg); free(wsog); free(wpu); free(wsou); free(xg); free(xsg); free(yg); free(yu); free(ob16); free(xso16);
+    }
+
+    {
+        uint32_t V = 1024u, K = 1024u, G = K >> 8u;
+        uint8_t *wp = malloc((size_t)(V >> 5u) * G * 4096u);
+        uint16_t *wso = malloc((size_t)(V >> 5u) * G * 32u * 4u);
+        fill_mg_tiled_q4(0, V, K, wp, wso);
+        uint32_t ms[3] = { 1u, 8u, 16u };
+        int mismatches = 0;
+        for (int mi = 0; mi < 3; mi++) {
+            uint32_t M = ms[mi];
+            uint16_t *x = malloc((size_t)M * K * 2u);
+            for (size_t i = 0u; i < (size_t)M * K; i++) x[i] = f32_to_bf16(next_f32(0.5f));
+            float *xs = malloc((size_t)M * G * sizeof(float));
+            build_mg_xsum(M, K, 0u, x, xs);
+            float *yref = calloc((size_t)M * V, sizeof(float));
+            ref_mg_tiled_q4(0, M, V, K, 1u, 0.2f, 20.0f, wp, wso, x, yref);
+            uint32_t ref_arg[16], got3[16], got4[16];
+            for (uint32_t m = 0u; m < M; m++) {
+                float best = -1e30f; uint32_t bi = 0u;
+                for (uint32_t v = 0u; v < V; v++) {
+                    if (yref[(size_t)m * V + v] > best) { best = yref[(size_t)m * V + v]; bi = v; }
+                }
+                ref_arg[m] = bi;
+            }
+            CHECK(glimmer_test_mg_lm_argmax(tc, 0, M, V, K, 0.2f, 20.0f, wp, wso, x, xs, got3) == 0);
+            for (uint32_t m = 0u; m < M; m++) if (got3[m] != ref_arg[m]) mismatches++;
+            uint32_t need = (M == 1u) ? 4u : 2u;
+            if (caps & need) {
+                CHECK(glimmer_test_mg_lm_argmax(tc, 1, M, V, K, 0.2f, 20.0f, wp, wso, x, xs, got4) == 0);
+                for (uint32_t m = 0u; m < M; m++) if (got4[m] != ref_arg[m]) mismatches++;
+            }
+            free(x); free(xs); free(yref);
+        }
+        printf("  mg_fused_argmax    mismatches=%d (M=1/8/16, V=1024, M3+M4)\n", mismatches);
+        CHECK(mismatches == 0);
+        free(wp); free(wso);
+    }
+
+    {
+        uint32_t ms[4] = { 5u, 8u, 12u, 16u };
+        uint32_t bps[2] = { 39u, 127u };
+        double max_bf = 0.0, max_q4_8r = 0.0, max_q4_vs_bf = 0.0;
+        for (int bi = 0; bi < 2; bi++) {
+            uint32_t bp = bps[bi];
+            for (int mi = 0; mi < 4; mi++) {
+                uint32_t M = ms[mi];
+                uint32_t tot_kv = bp + M;
+                float *Q = malloc((size_t)M * 4096u * sizeof(float));
+                float *Gate = malloc((size_t)M * 4096u * sizeof(float));
+                float *Kin = malloc((size_t)tot_kv * 256u * sizeof(float));
+                float *Vin = malloc((size_t)tot_kv * 256u * sizeof(float));
+                uint16_t *Oref = malloc((size_t)M * 4096u * 2u);
+                uint16_t *O8r = malloc((size_t)M * 4096u * 2u);
+                uint16_t *Oq4 = malloc((size_t)M * 4096u * 2u);
+                uint16_t *Oq4_8r = malloc((size_t)M * 4096u * 2u);
+                for (size_t i = 0u; i < (size_t)M * 4096u; i++) { Q[i] = next_f32(0.8f); Gate[i] = next_f32(2.0f); }
+                for (size_t i = 0u; i < (size_t)tot_kv * 256u; i++) { Kin[i] = next_f32(1.0f); Vin[i] = next_f32(0.5f); }
+                uint32_t pos_b[16], msk_b[16];
+                for (uint32_t m = 0u; m < M; m++) {
+                    pos_b[m] = bp + (m < 4u ? m : (m - 3u));
+                    msk_b[m] = (m == 0u) ? 1u : (1u | (1u << m));
+                }
+                for (uint32_t tm = 0u; tm <= 1u; tm++) {
+                    const uint32_t *pb = tm ? pos_b : NULL;
+                    const uint32_t *mb = tm ? msk_b : NULL;
+                    CHECK(glimmer_test_mg_attn_8row(tc, 0, 0u, M, bp, 0u, tm, pb, mb, Q, Kin, Vin, Gate, Oref, NULL) == 0);
+                    CHECK(glimmer_test_mg_attn_8row(tc, 1, 0u, M, bp, 0u, tm, pb, mb, Q, Kin, Vin, Gate, O8r, NULL) == 0);
+                    CHECK(glimmer_test_mg_attn_8row(tc, 0, 1u, M, bp, 0u, tm, pb, mb, Q, Kin, Vin, Gate, Oq4, NULL) == 0);
+                    CHECK(glimmer_test_mg_attn_8row(tc, 1, 1u, M, bp, 0u, tm, pb, mb, Q, Kin, Vin, Gate, Oq4_8r, NULL) == 0);
+                    for (size_t i = 0u; i < (size_t)M * 4096u; i++) {
+                        double d1 = fabs((double)bf16_to_f32(Oref[i]) - (double)bf16_to_f32(O8r[i]));
+                        double d2 = fabs((double)bf16_to_f32(Oq4[i]) - (double)bf16_to_f32(Oq4_8r[i]));
+                        double d3 = fabs((double)bf16_to_f32(Oref[i]) - (double)bf16_to_f32(Oq4[i]));
+                        if (d1 > max_bf) max_bf = d1;
+                        if (d2 > max_q4_8r) max_q4_8r = d2;
+                        if (d3 > max_q4_vs_bf) max_q4_vs_bf = d3;
+                    }
+                }
+                free(Q); free(Gate); free(Kin); free(Vin); free(Oref); free(O8r); free(Oq4); free(Oq4_8r);
+            }
+        }
+        printf("  cand_attn_8row_q4  bf_8r=%.2e q4_8r=%.2e q4_vs_bf=%.2e (M=5/8/12/16, bp=39/127, causal+tree)\n",
+               max_bf, max_q4_8r, max_q4_vs_bf);
+        CHECK(max_bf < 5e-3 && max_q4_8r < 5e-3 && max_q4_vs_bf < 8e-2);
+    }
+
+    {
+        uint32_t nAct = 8u;
+        uint32_t pos[8] = { 17u, 39u, 63u, 85u, 111u, 128u, 155u, 191u };
+        uint32_t maxp = 191u;
+        float *Q = malloc((size_t)nAct * 4096u * sizeof(float));
+        float *Gate = malloc((size_t)nAct * 4096u * sizeof(float));
+        float *Kh = malloc((size_t)(maxp + 1u) * 256u * sizeof(float));
+        float *Vh = malloc((size_t)(maxp + 1u) * 256u * sizeof(float));
+        uint16_t *Oref = malloc((size_t)nAct * 4096u * 2u);
+        uint16_t *Obat = malloc((size_t)nAct * 4096u * 2u);
+        float *Xref = malloc((size_t)nAct * 16u * sizeof(float));
+        float *Xbat = malloc((size_t)nAct * 16u * sizeof(float));
+        for (size_t i = 0u; i < (size_t)nAct * 4096u; i++) { Q[i] = next_f32(0.8f); Gate[i] = next_f32(2.0f); }
+        for (size_t i = 0u; i < (size_t)(maxp + 1u) * 256u; i++) { Kh[i] = next_f32(1.0f); Vh[i] = next_f32(0.5f); }
+        double max_bf = 0.0, max_q4 = 0.0, max_xs = 0.0;
+        for (uint32_t iq = 0u; iq <= 1u; iq++) {
+            CHECK(glimmer_test_mg_attn_batch_m1(tc, 0, iq, nAct, pos, 0u, Q, Kh, Vh, Gate, Oref, Xref) == 0);
+            CHECK(glimmer_test_mg_attn_batch_m1(tc, 1, iq, nAct, pos, 0u, Q, Kh, Vh, Gate, Obat, Xbat) == 0);
+            for (size_t i = 0u; i < (size_t)nAct * 4096u; i++) {
+                double d = fabs((double)bf16_to_f32(Oref[i]) - (double)bf16_to_f32(Obat[i]));
+                if (iq == 0u) { if (d > max_bf) max_bf = d; } else { if (d > max_q4) max_q4 = d; }
+            }
+            for (size_t i = 0u; i < (size_t)nAct * 16u; i++) {
+                double d = fabs((double)Xref[i] - (double)Xbat[i]);
+                if (d > max_xs) max_xs = d;
+            }
+        }
+        printf("  cand_attn_batch8u  bf_err=%.2e q4_err=%.2e xs_err=%.2e (8 slots, pos=17..191)\n",
+               max_bf, max_q4, max_xs);
+        CHECK(max_bf < 2e-3 && max_q4 < 2e-3 && max_xs < 2e-2);
+        free(Q); free(Gate); free(Kh); free(Vh); free(Oref); free(Obat); free(Xref); free(Xbat);
+    }
+
     glimmer_test_ctx_destroy(tc);
 }
 
