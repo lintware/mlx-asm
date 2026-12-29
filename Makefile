@@ -100,7 +100,7 @@ $(BUILD)/glimmer_ane.o: src/metal/glimmer_ane.m src/metal/glimmer_ane.h | $(BUIL
 	$(CC) -O2 -fobjc-arc -Wall -Wextra -Isrc -c $< -o $@
 
 $(BUILD)/glimmer_metal.o: src/metal/glimmer_metal.m src/glimmer.h src/safetensors.h src/hf_tokenizer.h src/ngram_sam.h src/metal/nc_radix_cache.h src/metal/glimmer_ane.h | $(BUILD)
-	$(CC) -O2 -fobjc-arc -DAI_HAS_METAL=1 -Isrc -c $< -o $@
+	$(CC) -O2 -fobjc-arc -Wall -Wextra -DAI_HAS_METAL=1 -Isrc -c $< -o $@
 
 $(BUILD)/hf_tokenizer.o: src/hf_tokenizer.c src/hf_tokenizer.h src/unicode_tables.h | $(BUILD)
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@

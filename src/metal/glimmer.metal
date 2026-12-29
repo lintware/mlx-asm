@@ -1430,7 +1430,6 @@ kernel void glimmer_fq4_regmma_f32(
 
     ushort fr = gl_mma_fm(lane), fc = gl_mma_fn(lane);
     ushort cc = fc >> 1u;
-    ushort row_base_lane = lane & ~9u;
     uint row = tgpig.x * 32u + sg * 8u + fr;
     uint ir = min(row, N - 1u);
     ulong wb = ulong(ir) * packed_cols;
@@ -1601,7 +1600,6 @@ kernel void glimmer_fq4_regmma_t16_f32(
     uint packed_cols = K >> 3u;
     ushort fr = gl_mma_fm(lane), fc = gl_mma_fn(lane);
     ushort cc = fc >> 1u;
-    ushort row_base_lane = lane & ~9u;
     uint row = tgpig.x * 32u + sg * 8u + fr;
     uint ir = min(row, N - 1u);
     ulong wb = ulong(ir) * packed_cols;
