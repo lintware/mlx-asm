@@ -737,7 +737,7 @@ static void encode_gemv_or_gemm(mcpo_metal_engine_t *e, id<MTLComputeCommandEnco
 {
     if (M >= 9u) {
         if (e->metal4_active) {
-            if (W->is_q4a && M <= 32u && e->p_m4_gemm_q4a_sk) {
+            if (W->is_q4a && M <= 16u && e->p_m4_gemm_q4a_sk) {
                 uint32_t cfg[4] = { M, N, K, add_res };
                 [enc setComputePipelineState:e->p_m4_gemm_q4a_sk];
                 [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
@@ -751,8 +751,8 @@ static void encode_gemv_or_gemm(mcpo_metal_engine_t *e, id<MTLComputeCommandEnco
             id<MTLComputePipelineState> pso = nil;
             if (W->is_q4a) pso = e->p_m4_gemm_q4a;
             else if (W->ggml_type == GGUF_TYPE_Q8_0) pso = e->p_m4_gemm_q8_0;
-            else if (M <= 64u && W->ggml_type == GGUF_TYPE_Q4_K) pso = e->p_m4_gemm_q4_k;
-            else if (M <= 64u && W->ggml_type == GGUF_TYPE_Q6_K) pso = e->p_m4_gemm_q6_k;
+            else if (W->ggml_type == GGUF_TYPE_Q4_K) pso = e->p_m4_gemm_q4_k;
+            else if (W->ggml_type == GGUF_TYPE_Q6_K) pso = e->p_m4_gemm_q6_k;
             if (pso) {
                 uint32_t cfg[4] = { M, N, K, add_res };
                 [enc setComputePipelineState:pso];
@@ -760,7 +760,7 @@ static void encode_gemv_or_gemm(mcpo_metal_engine_t *e, id<MTLComputeCommandEnco
                 [enc setBuffer:X offset:x_off atIndex:1];
                 [enc setBuffer:W->buf offset:W->off atIndex:2];
                 [enc setBuffer:Y offset:y_off atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (M + 63u) / 64u, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((N + 127u) / 128u, (M + 31u) / 32u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return;
             }
@@ -784,14 +784,15 @@ static void encode_gemv_or_gemm(mcpo_metal_engine_t *e, id<MTLComputeCommandEnco
         if (W->ggml_type == GGUF_TYPE_F16) {
             uint32_t cfg[5] = { M, N, K, 0u, add_res };
             id<MTLComputePipelineState> pso_f16 = e->metal4_active ? e->p_m4_gemm_f16[0] : e->p_gemm_f16_m3[0];
-            uint32_t n_tile = e->metal4_active ? 32u : 64u;
+            uint32_t n_tile = e->metal4_active ? 128u : 64u;
+            uint32_t m_tile = e->metal4_active ? 32u : 64u;
             [enc setComputePipelineState:pso_f16];
             [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
             [enc setBuffer:X offset:x_off atIndex:1];
             [enc setBuffer:W->buf offset:W->off atIndex:2];
             [enc setBuffer:X offset:0 atIndex:3];
             [enc setBuffer:Y offset:y_off atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((N + n_tile - 1u) / n_tile, (M + 63u) / 64u, 1)
+            [enc dispatchThreadgroups:MTLSizeMake((N + n_tile - 1u) / n_tile, (M + m_tile - 1u) / m_tile, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
@@ -879,14 +880,15 @@ static void encode_f16_linear(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
 {
     uint32_t cfg[5] = { M, N, K, B ? 1u : 0u, add_res };
     id<MTLComputePipelineState> pso = e->metal4_active ? e->p_m4_gemm_f16[epilogue] : e->p_gemm_f16_m3[epilogue];
-    uint32_t n_tile = e->metal4_active ? 32u : 64u;
+    uint32_t n_tile = e->metal4_active ? 128u : 64u;
+    uint32_t m_tile = e->metal4_active ? 32u : 64u;
     [enc setComputePipelineState:pso];
     [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
     [enc setBuffer:A offset:a_off atIndex:1];
     [enc setBuffer:W->buf offset:W->off atIndex:2];
     [enc setBuffer:(B ? B->buf : A) offset:(B ? B->off : 0) atIndex:3];
     [enc setBuffer:C offset:c_off atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((N + n_tile - 1u) / n_tile, (M + 63u) / 64u, 1)
+    [enc dispatchThreadgroups:MTLSizeMake((N + n_tile - 1u) / n_tile, (M + m_tile - 1u) / m_tile, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -1229,7 +1231,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             if (ly->ffn_gate_exps.is_q4a) {
                 pf_gu = e->metal4_active ? e->p_m4_pf_moe_gu_q4a : e->p_pf_moe_gu_q4a;
             } else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) {
-                pf_gu = e->p_pf_moe_gu_q4_k;
+                pf_gu = e->metal4_active ? e->p_m4_pf_moe_gu_q4_k : e->p_pf_moe_gu_q4_k;
             } else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q8_0) {
                 pf_gu = e->metal4_active ? e->p_m4_pf_moe_gu_q8_0 : e->p_pf_moe_gu_q8_0;
             }
@@ -1237,9 +1239,11 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
                 pf_dn = e->metal4_active ? e->p_m4_pf_moe_dn_q4a : e->p_pf_moe_dn_q4a;
                 pf_dn_m4 = e->metal4_active;
             } else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K) {
-                pf_dn = e->p_pf_moe_dn_q6_k;
+                pf_dn = e->metal4_active ? e->p_m4_pf_moe_dn_q6_k : e->p_pf_moe_dn_q6_k;
+                pf_dn_m4 = e->metal4_active;
             } else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q4_K) {
-                pf_dn = e->p_pf_moe_dn_q4_k;
+                pf_dn = e->metal4_active ? e->p_m4_pf_moe_dn_q4_k : e->p_pf_moe_dn_q4_k;
+                pf_dn_m4 = e->metal4_active;
             } else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q8_0) {
                 pf_dn = e->metal4_active ? e->p_m4_pf_moe_dn_q8_0 : e->p_pf_moe_dn_q8_0;
                 pf_dn_m4 = e->metal4_active;
@@ -1247,7 +1251,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
         }
 
         if (pf_gu && pf_dn) {
-            uint32_t dn_tile_n = pf_dn_m4 ? 32u : 64u;
+            uint32_t dn_tile_n = pf_dn_m4 ? 128u : 64u;
             uint32_t b_cfg[6] = { total_tok, cfg->n_experts, topk, n_ff, D, dn_tile_n };
             [enc setComputePipelineState:e->p_moe_bucket_tiles];
             [enc setBytes:b_cfg length:sizeof(b_cfg) atIndex:0];
