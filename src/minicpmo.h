@@ -231,6 +231,7 @@ int mcpo_metal_audio_encode_mel(mcpo_metal_engine_t *eng, const float *mel, uint
 int mcpo_metal_audio_encode_wav(mcpo_metal_engine_t *eng, const char *wav_path,
                                 float **out_embeds, uint32_t *out_tokens, double *out_sec);
 int mcpo_metal_bench_kernels(mcpo_metal_engine_t *eng);
+int mcpo_metal_bench_roofline(mcpo_metal_engine_t *eng);
 
 #endif
 

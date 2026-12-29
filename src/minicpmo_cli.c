@@ -62,6 +62,7 @@ static void usage(const char *prog)
             "  --bench-batch B     Benchmark multi-user batch size B\n"
             "  --bench-omni        Benchmark vision and audio towers\n"
             "  --bench-kernels     Benchmark GEMV/GEMM kernel throughput\n"
+            "  --bench-roofline    Full per-phase hardware roofline audit\n"
             "  --repeats R         Benchmark repetitions (default 5)\n",
             prog);
 }
@@ -115,6 +116,7 @@ int main(int argc, char **argv)
     int bench_batch = 0;
     int bench_omni = 0;
     int bench_kernels = 0;
+    int bench_roofline = 0;
     int repeats = 5;
 
     for (int i = 1; i < argc; i++) {
@@ -147,6 +149,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--bench-batch") == 0 && i + 1 < argc) bench_batch = atoi(argv[++i]);
         else if (strcmp(argv[i], "--bench-omni") == 0) bench_omni = 1;
         else if (strcmp(argv[i], "--bench-kernels") == 0) bench_kernels = 1;
+        else if (strcmp(argv[i], "--bench-roofline") == 0) bench_roofline = 1;
         else if (strcmp(argv[i], "--repeats") == 0 && i + 1 < argc) repeats = atoi(argv[++i]);
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
@@ -175,6 +178,7 @@ int main(int argc, char **argv)
     (void)bench_batch;
     (void)bench_omni;
     (void)bench_kernels;
+    (void)bench_roofline;
     (void)repeats;
 #endif
 
@@ -280,6 +284,10 @@ int main(int argc, char **argv)
 
     if (bench_kernels) {
         mcpo_metal_bench_kernels(eng);
+    }
+
+    if (bench_roofline) {
+        mcpo_metal_bench_roofline(eng);
     }
 
     if (bench_omni) {
@@ -498,7 +506,7 @@ int main(int argc, char **argv)
         free(tps);
     }
 
-    if (!bench_nano && !bench_pp && !bench_tg && !bench_batch && !bench_omni && !bench_kernels) {
+    if (!bench_nano && !bench_pp && !bench_tg && !bench_batch && !bench_omni && !bench_kernels && !bench_roofline) {
         const ai_tokenizer_t *tok = mcpo_metal_tokenizer(eng);
         char formatted[8192];
         const char *text = prompt;
