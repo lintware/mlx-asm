@@ -4204,6 +4204,84 @@ kernel void mcpo_gqa_combine_gate(
     if (has2) dst[lane + 32u] = (o1 * inv_l) * (1.0f / (1.0f + exp(-g4[lane + 32u])));
 }
 
+template <uint NSG>
+kernel void mcpo_gqa_decode_1split_gate_256_t(
+    constant uint *cfg [[buffer(0)]],
+    device const float *q [[buffer(1)]],
+    device const float *qfull [[buffer(2)]],
+    device const half *k_cache [[buffer(3)]],
+    device const half *v_cache [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_heads = cfg[0];
+    uint n_kv_heads = cfg[1];
+    uint n_kv = cfg[3];
+    uint max_ctx = cfg[4];
+
+    uint h = tgpig.x;
+    uint seq_idx = tgpig.y;
+    if (h >= n_heads) return;
+    uint kvh = h / (n_heads / n_kv_heads);
+    const float scale = 0.0625f;
+
+    device const float4 *q4 = (device const float4 *)(q + (ulong(seq_idx) * n_heads + h) * 256ul);
+    float4 q0 = q4[lane];
+    float4 q1 = q4[lane + 32u];
+    float4 a0 = float4(0.0f);
+    float4 a1 = float4(0.0f);
+
+    float m = -1e30f;
+    float l = 0.0f;
+    ulong seq_kv_base = ulong(seq_idx) * max_ctx * n_kv_heads * 256ul;
+
+    for (uint t = sg; t < n_kv; t += NSG) {
+        ulong off = seq_kv_base + (ulong(t) * n_kv_heads + kvh) * 256ul;
+        device const half4 *k4 = (device const half4 *)(k_cache + off);
+        device const half4 *v4 = (device const half4 *)(v_cache + off);
+        float d = dot(q0, float4(k4[lane])) + dot(q1, float4(k4[lane + 32u]));
+        float s = simd_sum(d) * scale;
+        float m_new = max(m, s);
+        float alpha = exp(m - m_new);
+        float p = exp(s - m_new);
+        l = l * alpha + p;
+        a0 = fma(a0, alpha, p * float4(v4[lane]));
+        a1 = fma(a1, alpha, p * float4(v4[lane + 32u]));
+        m = m_new;
+    }
+
+    threadgroup float tm[NSG], tl[NSG];
+    threadgroup float4 ta0[NSG][32], ta1[NSG][32];
+    if (lane == 0u) { tm[sg] = m; tl[sg] = l; }
+    ta0[sg][lane] = a0;
+    ta1[sg][lane] = a1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float mg = tm[0];
+        #pragma unroll
+        for (uint s = 1u; s < NSG; ++s) mg = max(mg, tm[s]);
+        float ltot = 0.0f;
+        float4 o0 = float4(0.0f), o1 = float4(0.0f);
+        #pragma unroll
+        for (uint s = 0u; s < NSG; ++s) {
+            float w = (tl[s] > 0.0f) ? exp(tm[s] - mg) : 0.0f;
+            ltot += tl[s] * w;
+            o0 += ta0[s][lane] * w;
+            o1 += ta1[s][lane] * w;
+        }
+        float inv_l = ltot > 0.0f ? (1.0f / ltot) : 0.0f;
+        device const float4 *g4 = (device const float4 *)(qfull + (ulong(seq_idx) * n_heads + h) * 512ul + 256ul);
+        device float4 *dst = (device float4 *)(out + (ulong(seq_idx) * n_heads + h) * 256ul);
+        dst[lane] = (o0 * inv_l) * (1.0f / (1.0f + exp(-g4[lane])));
+        dst[lane + 32u] = (o1 * inv_l) * (1.0f / (1.0f + exp(-g4[lane + 32u])));
+    }
+}
+template [[host_name("mcpo_gqa_1s_256_8sg")]] kernel void mcpo_gqa_decode_1split_gate_256_t<8u>(constant uint*, device const float*, device const float*, device const half*, device const half*, device float*, uint2, ushort, ushort);
+template [[host_name("mcpo_gqa_1s_256_16sg")]] kernel void mcpo_gqa_decode_1split_gate_256_t<16u>(constant uint*, device const float*, device const float*, device const half*, device const half*, device float*, uint2, ushort, ushort);
+
 kernel void mcpo_gqa_decode_1split_gate(
     constant uint *cfg [[buffer(0)]],
     device const float *q [[buffer(1)]],
@@ -4796,6 +4874,93 @@ kernel void mcpo_router_topk(
     mcpo_router_select_slot(rl, n_exp, topk, 0u, true,
                             top_ids + ulong(tok) * topk,
                             top_w + ulong(tok) * (topk + 1u), lane);
+}
+
+kernel void mcpo_moe_gu_q4a_m1_rt_4r_sk4(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_gate_exps [[buffer(1)]],
+    device const uchar *w_up_exps [[buffer(2)]],
+    device const uchar *w_gate_sh [[buffer(3)]],
+    device const uchar *w_up_sh [[buffer(4)]],
+    device const float *x [[buffer(5)]],
+    device const float *r_logits [[buffer(6)]],
+    device int *top_ids [[buffer(7)]],
+    device float *top_w [[buffer(8)]],
+    device float *moe_act [[buffer(9)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_ff = cfg[0];
+    uint dim = cfg[1];
+    uint topk = cfg[2];
+    uint n_exp = cfg[3];
+    uint slot = tgpig.y;
+    threadgroup int s_exp;
+    if (slot < topk) {
+        if (sg == 0u) {
+            bool write_all = (tgpig.x == 0u && slot == 0u);
+            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            if (lane == 0u) s_exp = eid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    uint r0 = tgpig.x * 4u;
+    if (r0 >= n_ff) return;
+    uint nb16 = dim >> 4;
+    uint ng = dim >> 6;
+    uint n_pad = (n_ff + 31u) & ~31u;
+    ulong exp_bytes = ulong(n_pad) * (dim >> 1) + ulong(n_pad) * ng * 4u;
+    uint s = r0 >> 5, lr = r0 & 31u;
+
+    int eid = (slot < topk) ? s_exp : 0;
+    device const uchar *wg = (slot < topk) ? (w_gate_exps + ulong(eid) * exp_bytes) : w_gate_sh;
+    device const uchar *wu = (slot < topk) ? (w_up_exps + ulong(eid) * exp_bytes) : w_up_sh;
+    device const uint2 *wgq_s = (device const uint2 *)wg + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wgd_s = (device const half2 *)(wg + ulong(n_pad) * (dim >> 1)) + ulong(s) * ng * 32u + lr;
+    device const uint2 *wuq_s = (device const uint2 *)wu + ulong(s) * ng * 128u + lr * 4u;
+    device const half2 *wud_s = (device const half2 *)(wu + ulong(n_pad) * (dim >> 1)) + ulong(s) * ng * 32u + lr;
+    device const float4 *x4 = (device const float4 *)x;
+    const float4 sc = float4(1.0f, 1.0f / 16.0f, 1.0f / 256.0f, 1.0f / 4096.0f);
+
+    uint tid = sg * 32u + lane;
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    for (uint b = tid; b < nb16; b += 128u) {
+        uint xi4 = b << 2;
+        float4 v0 = x4[xi4], v1 = x4[xi4 + 1u], v2 = x4[xi4 + 2u], v3 = x4[xi4 + 3u];
+        float xsum = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
+                   + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
+        v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
+        uint g = b >> 2, sub = b & 3u;
+        ulong qo = ulong(g) * 128u + sub;
+        ulong doff = ulong(g) * 32u;
+        half4 gd01 = *(device const half4 *)(wgd_s + doff);
+        half4 gd23 = *(device const half4 *)(wgd_s + doff + 2u);
+        half4 ud01 = *(device const half4 *)(wud_s + doff);
+        half4 ud23 = *(device const half4 *)(wud_s + doff + 2u);
+        g0 += q4a_dot16_ns(wgq_s[qo], v0, v1, v2, v3, xsum, gd01.xy);
+        u0 += q4a_dot16_ns(wuq_s[qo], v0, v1, v2, v3, xsum, ud01.xy);
+        g1 += q4a_dot16_ns(wgq_s[qo + 4u], v0, v1, v2, v3, xsum, gd01.zw);
+        u1 += q4a_dot16_ns(wuq_s[qo + 4u], v0, v1, v2, v3, xsum, ud01.zw);
+        g2 += q4a_dot16_ns(wgq_s[qo + 8u], v0, v1, v2, v3, xsum, gd23.xy);
+        u2 += q4a_dot16_ns(wuq_s[qo + 8u], v0, v1, v2, v3, xsum, ud23.xy);
+        g3 += q4a_dot16_ns(wgq_s[qo + 12u], v0, v1, v2, v3, xsum, gd23.zw);
+        u3 += q4a_dot16_ns(wuq_s[qo + 12u], v0, v1, v2, v3, xsum, ud23.zw);
+    }
+    threadgroup float rg[4][4], ru[4][4];
+    g0 = simd_sum(g0); g1 = simd_sum(g1); g2 = simd_sum(g2); g3 = simd_sum(g3);
+    u0 = simd_sum(u0); u1 = simd_sum(u1); u2 = simd_sum(u2); u3 = simd_sum(u3);
+    if (lane == 0u) {
+        rg[sg][0] = g0; rg[sg][1] = g1; rg[sg][2] = g2; rg[sg][3] = g3;
+        ru[sg][0] = u0; ru[sg][1] = u1; ru[sg][2] = u2; ru[sg][3] = u3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 4u && (r0 + lane) < n_ff) {
+        float gv = (rg[0][lane] + rg[1][lane]) + (rg[2][lane] + rg[3][lane]);
+        float uv = (ru[0][lane] + ru[1][lane]) + (ru[2][lane] + ru[3][lane]);
+        moe_act[ulong(slot) * n_ff + r0 + lane] = silu_f(gv) * uv;
+    }
 }
 
 kernel void mcpo_moe_gu_q4a_m1_rt(

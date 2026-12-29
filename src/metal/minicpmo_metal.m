@@ -268,6 +268,8 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_gqa_splitk;
     id<MTLComputePipelineState> p_gqa_combine;
     id<MTLComputePipelineState> p_gqa_1split;
+    id<MTLComputePipelineState> p_gqa_1s_256_8sg;
+    id<MTLComputePipelineState> p_gqa_1s_256_16sg;
     id<MTLComputePipelineState> p_gqa_pf;
     id<MTLComputePipelineState> p_pf_gqa_8h;
     id<MTLComputePipelineState> p_router_fused_m1;
@@ -276,6 +278,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_router_gemv_f16;
     id<MTLComputePipelineState> p_router_topk;
     id<MTLComputePipelineState> p_moe_gu_q4a_m1_rt;
+    id<MTLComputePipelineState> p_moe_gu_q4a_m1_rt_4r_sk4;
     id<MTLComputePipelineState> p_moe_gu_q4_k_m1_rt;
     id<MTLComputePipelineState> p_moe_gu_q8_0_m1_rt;
     id<MTLComputePipelineState> p_moe_gu_q4_k;
@@ -1473,7 +1476,18 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                     cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, n_kv, e->max_ctx, n_splits
                 };
                 if (n_splits == 1u) {
-                    [enc setComputePipelineState:e->p_gqa_1split];
+                    id<MTLComputePipelineState> p_g1 = e->p_gqa_1split;
+                    uint32_t g1_thr = 256u;
+                    if (cfg->head_dim == 256u && e->p_gqa_1s_256_16sg && e->p_gqa_1s_256_8sg) {
+                        if (e->metal4_active) {
+                            p_g1 = e->p_gqa_1s_256_8sg;
+                            g1_thr = 256u;
+                        } else {
+                            p_g1 = e->p_gqa_1s_256_16sg;
+                            g1_thr = 512u;
+                        }
+                    }
+                    [enc setComputePipelineState:p_g1];
                     [enc setBytes:gqa_cfg length:sizeof(gqa_cfg) atIndex:0];
                     [enc setBuffer:e->b_qrot offset:0 atIndex:1];
                     [enc setBuffer:e->b_qfull offset:0 atIndex:2];
@@ -1481,7 +1495,7 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                     [enc setBuffer:ly->v_cache offset:0 atIndex:4];
                     [enc setBuffer:e->b_attn_out offset:0 atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(cfg->n_heads, n_seqs, 1)
-                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        threadsPerThreadgroup:MTLSizeMake(g1_thr, 1, 1)];
                     MCPO_BARRIER(enc, is_serial);
                 } else {
                     [enc setComputePipelineState:e->p_gqa_splitk];
@@ -1955,7 +1969,17 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 uint32_t gu_cfg[4] = { n_ff, D, topk, cfg->n_experts };
                 id<MTLComputePipelineState> p_gu = nil;
                 uint32_t gu_tg = 128u;
-                if (ly->ffn_gate_exps.is_q4a) { p_gu = e->p_moe_gu_q4a_m1_rt; gu_tg = 64u; }
+                uint32_t gu_rtg = 8u;
+                if (ly->ffn_gate_exps.is_q4a) {
+                    if (D >= 1024u && e->p_moe_gu_q4a_m1_rt_4r_sk4) {
+                        p_gu = e->p_moe_gu_q4a_m1_rt_4r_sk4;
+                        gu_tg = 128u;
+                        gu_rtg = 4u;
+                    } else {
+                        p_gu = e->p_moe_gu_q4a_m1_rt;
+                        gu_tg = 64u;
+                    }
+                }
                 else if (ly->ffn_gate_exps.ggml_type == GGUF_TYPE_Q4_K) { p_gu = e->p_moe_gu_q4_k_m1_rt; gu_tg = 128u; }
                 else { p_gu = e->p_moe_gu_q8_0_m1_rt; gu_tg = 128u; }
                 [enc setComputePipelineState:p_gu];
@@ -1969,7 +1993,7 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 [enc setBuffer:e->b_top_ids offset:0 atIndex:7];
                 [enc setBuffer:e->b_top_w offset:0 atIndex:8];
                 [enc setBuffer:e->b_moe_act offset:0 atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake((n_ff + 7u) / 8u, topk + 1u, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((n_ff + gu_rtg - 1u) / gu_rtg, topk + 1u, 1)
                     threadsPerThreadgroup:MTLSizeMake(gu_tg, 1, 1)];
                 MCPO_BARRIER(enc, is_serial);
             } else {
@@ -2444,6 +2468,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_gqa_splitk = make_pso(e->dev, e->lib, @"mcpo_gqa_decode_splitk");
     e->p_gqa_combine = make_pso(e->dev, e->lib, @"mcpo_gqa_combine_gate");
     e->p_gqa_1split = make_pso(e->dev, e->lib, @"mcpo_gqa_decode_1split_gate");
+    e->p_gqa_1s_256_8sg = make_pso(e->dev, e->lib, @"mcpo_gqa_1s_256_8sg");
+    e->p_gqa_1s_256_16sg = make_pso(e->dev, e->lib, @"mcpo_gqa_1s_256_16sg");
     e->p_gqa_pf = make_pso(e->dev, e->lib, @"mcpo_gqa_prefill_gate");
     e->p_pf_gqa_8h = make_pso(e->dev, e->lib, @"mcpo_pf_gqa_8h_m3");
     e->p_router_fused_m1 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1");
@@ -2452,6 +2478,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_router_gemv_f16 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16");
     e->p_router_topk = make_pso(e->dev, e->lib, @"mcpo_router_topk");
     e->p_moe_gu_q4a_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a_m1_rt");
+    e->p_moe_gu_q4a_m1_rt_4r_sk4 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a_m1_rt_4r_sk4");
     e->p_moe_gu_q4_k_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k_m1_rt");
     e->p_moe_gu_q8_0_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q8_0_m1_rt");
     e->p_moe_gu_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k");
@@ -4515,17 +4542,21 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
         double fl = (double)n_gqa * 4.0 * (double)cfg->n_heads * (double)cfg->head_dim * (double)n_kv;
         double ms = time_cb_gpu_ms(e, 0, ^(id<MTLComputeCommandEncoder> enc) {
             uint32_t gqa_cfg[6] = { cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, n_kv, e->max_ctx, 1u };
+            id<MTLComputePipelineState> p_g1 = (cfg->head_dim == 256u)
+                ? (e->metal4_active ? e->p_gqa_1s_256_8sg : e->p_gqa_1s_256_16sg)
+                : e->p_gqa_1split;
+            uint32_t g1_thr = (cfg->head_dim == 256u && !e->metal4_active) ? 512u : 256u;
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
                 if (ly->is_gdn) continue;
-                [enc setComputePipelineState:e->p_gqa_1split];
+                [enc setComputePipelineState:p_g1];
                 [enc setBytes:gqa_cfg length:sizeof(gqa_cfg) atIndex:0];
                 [enc setBuffer:e->b_qrot offset:0 atIndex:1];
                 [enc setBuffer:e->b_qfull offset:0 atIndex:2];
                 [enc setBuffer:ly->k_cache offset:0 atIndex:3];
                 [enc setBuffer:ly->v_cache offset:0 atIndex:4];
                 [enc setBuffer:e->b_attn_out offset:0 atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(cfg->n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(cfg->n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(g1_thr, 1, 1)];
             }
         });
         rows[nr++] = (rf_row_t){ "gqa_sdpa_gate(ctx=128)", b, fl, ms, n_gqa };
@@ -4590,9 +4621,12 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
             uint32_t gu_cfg[4] = { n_ff, D, topk, cfg->n_experts };
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
-                id<MTLComputePipelineState> p_gu = ly->ffn_gate_exps.is_q4a ? e->p_moe_gu_q4a_m1_rt : e->p_moe_gu_q4_k_m1_rt;
-                uint32_t tg = ly->ffn_gate_exps.is_q4a ? 64u : 128u;
-                uint32_t rtg = 8u;
+                int use_sk4 = (ly->ffn_gate_exps.is_q4a && D >= 1024u);
+                id<MTLComputePipelineState> p_gu = use_sk4
+                    ? e->p_moe_gu_q4a_m1_rt_4r_sk4
+                    : (ly->ffn_gate_exps.is_q4a ? e->p_moe_gu_q4a_m1_rt : e->p_moe_gu_q4_k_m1_rt);
+                uint32_t tg = (use_sk4 || !ly->ffn_gate_exps.is_q4a) ? 128u : 64u;
+                uint32_t rtg = use_sk4 ? 4u : 8u;
                 [enc setComputePipelineState:p_gu];
                 [enc setBytes:gu_cfg length:sizeof(gu_cfg) atIndex:0];
                 [enc setBuffer:ly->ffn_gate_exps.buf offset:ly->ffn_gate_exps.off atIndex:1];
