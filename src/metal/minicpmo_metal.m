@@ -247,6 +247,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_gqa_pf;
     id<MTLComputePipelineState> p_pf_gqa_8h;
     id<MTLComputePipelineState> p_router_fused_m1;
+    id<MTLComputePipelineState> p_router_fused_m1_rms;
     id<MTLComputePipelineState> p_router_gemv_f16;
     id<MTLComputePipelineState> p_router_topk;
     id<MTLComputePipelineState> p_moe_gu_q4_k;
@@ -1188,18 +1189,19 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
         [enc setBuffer:e->b_xn offset:0 atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(total_tok, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         if (total_tok == 1u) {
-            uint32_t rg_cfg[2] = { cfg->n_experts, D };
-            [enc setComputePipelineState:e->p_router_fused_m1];
+            uint32_t rg_cfg[3] = { cfg->n_experts, D, eps_bits };
+            [enc setComputePipelineState:e->p_router_fused_m1_rms];
             [enc setBytes:rg_cfg length:sizeof(rg_cfg) atIndex:0];
             [enc setBuffer:ly->router_f16.buf offset:ly->router_f16.off atIndex:1];
-            [enc setBuffer:e->b_xn offset:0 atIndex:2];
-            [enc setBuffer:e->b_rlogits offset:0 atIndex:3];
+            [enc setBuffer:e->b_x offset:0 atIndex:2];
+            [enc setBuffer:ly->post_norm.buf offset:ly->post_norm.off atIndex:3];
+            [enc setBuffer:e->b_rlogits offset:0 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(cfg->n_experts + 1u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else if (total_tok <= 8u) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             uint32_t rg_cfg[3] = { cfg->n_experts, D, total_tok };
             [enc setComputePipelineState:e->p_router_gemv_f16];
             [enc setBytes:rg_cfg length:sizeof(rg_cfg) atIndex:0];
@@ -1209,6 +1211,7 @@ static void encode_llm_forward(mcpo_metal_engine_t *e, id<MTLComputeCommandEncod
             [enc dispatchThreadgroups:MTLSizeMake((cfg->n_experts + 1u + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             encode_f16_linear(e, enc, &ly->router_f16, NULL, e->b_xn, 0, e->b_rlogits, 0,
                               total_tok, cfg->n_experts + 1u, D, 0u, 0u);
         }
@@ -1771,6 +1774,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_gqa_pf = make_pso(e->dev, e->lib, @"mcpo_gqa_prefill_gate");
     e->p_pf_gqa_8h = make_pso(e->dev, e->lib, @"mcpo_pf_gqa_8h_m3");
     e->p_router_fused_m1 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1");
+    e->p_router_fused_m1_rms = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1_rms");
     e->p_router_gemv_f16 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16");
     e->p_router_topk = make_pso(e->dev, e->lib, @"mcpo_router_topk");
     e->p_moe_gu_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k");

@@ -3314,6 +3314,45 @@ kernel void mcpo_pf_gqa_8h_m3(
     }
 }
 
+kernel void mcpo_router_gemv_f16_m1_rms(
+    constant uint *cfg [[buffer(0)]],
+    device const half *w_all [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device const float *w_norm [[buffer(3)]],
+    device float *r_logits [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint n_exp = cfg[0];
+    uint dim = cfg[1];
+    float eps = as_type<float>(cfg[2]);
+    uint row = tg_id;
+    if (row > n_exp) return;
+    uint d4 = dim >> 2;
+    device const half4 *wr = (device const half4 *)(w_all + ulong(row) * dim);
+    device const float4 *x4 = (device const float4 *)x;
+    device const float4 *wn4 = (device const float4 *)w_norm;
+    float ss0 = 0.0f, ss1 = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint i = lane;
+    for (; i + 32u < d4; i += 64u) {
+        float4 xv0 = x4[i];
+        float4 xv1 = x4[i + 32u];
+        ss0 += dot(xv0, xv0);
+        ss1 += dot(xv1, xv1);
+        acc0 += dot(float4(wr[i]), xv0 * wn4[i]);
+        acc1 += dot(float4(wr[i + 32u]), xv1 * wn4[i + 32u]);
+    }
+    if (i < d4) {
+        float4 xv0 = x4[i];
+        ss0 += dot(xv0, xv0);
+        acc0 += dot(float4(wr[i]), xv0 * wn4[i]);
+    }
+    float inv = rsqrt(simd_sum(ss0 + ss1) / float(dim) + eps);
+    float s = simd_sum(acc0 + acc1) * inv;
+    if (lane == 0u) r_logits[row] = s;
+}
+
 kernel void mcpo_router_gemv_f16_m1(
     constant uint *cfg [[buffer(0)]],
     device const half *w_all [[buffer(1)]],
