@@ -24,29 +24,25 @@ Native C11 + Objective-C Metal 3/4 inference engine for [`openbmb/MiniCPM-o-5_5`
 
 1. **Zero-copy multi-window GGUF `mmap` + immutable `MTLResidencySet`**:
    - Maps 21+ GB GGUFs into page-aligned shared buffers pinned via a deduplicated, once-committed `MTLResidencySet` on macOS 15+ (`commit` before `requestResidency` and `addResidencySet`), with deterministic buffer release before `munmap` in `mcpo_metal_destroy`.
-   - Wired physical footprint is `1.41 GB` (`0.35 GB` RSS) in `NATIVE` mode.
+   - Wired physical footprint is `1.42 GB` (`0.35 GB` RSS) in `NATIVE` mode.
    - In `Q4A` mode, all non-Q4A LLM slices (`tok_embd` plus ~4.5 MB of layer norm/SSM parameters) are copied into owned shared buffers so zero unused 21 GB `NoCopy` `mmap` windows exist, cutting cold TTFT by `13.7x` (`3042.9 ms -> 222.6 ms`) while keeping peak physical memory at `19.58 GB`.
 2. **Strip-32 planar 4-bit `Q4A` weight layout (`--q4a`)**:
-   - Repacks `Q4_K`/`Q6_K`/`Q8_0` matrices at load time into `[N_pad/32, ng, 32, 32B]` nibble strips plus `[N_pad/32, ng, 32]` `half2` scale/min headers (1 contiguous cache line for `dm`, 8 contiguous lines for `q`), enabling `half4` vectorized `dm` loads and branch-free K-loops across all 19 Metal 3 and 14 Metal 4 Q4A kernels.
-   - Uses exact FP32 prescaled `q4a_dot16_ns` (`1, 1/16, 1/256, 1/4096`) for GEMV and 0-ULP IEEE-754 `0x3C00` nibble decoding (`deq16_q4a_h`) for tensor-core GEMM, yielding `+5.34%` on M3 Ultra 35B `tg128` (`162.68 -> 171.36 tok/s`) and `+11.8%` to `+13.7%` across Apple M5 `pp512`/`pp2048`/`B=4`/`B=8`.
-3. **Barrier-minimized single-command-buffer decode (-121 GPU barriers/token)**:
-   - Uses `MTLDispatchTypeConcurrent` with explicit `MTLBarrierScopeBuffers` barriers and `[queue commandBufferWithUnretainedReferences]`.
-   - **Fused `attn_norm` RMS into M=1 input projections** (`mcpo_gemv_{q4a,q6_k,q4_k,q8_0}_nt1_rms`, `mcpo_gdn_ba_proj_rms`), eliminating 40 `mcpo_rmsnorm` dispatches and 40 barriers/token.
-   - **Fused `post_norm` RMS into M=1 router GEMV** (`mcpo_router_gemv_f16_m1_rms`), overlapping router projection concurrently with `post_norm` (-40 barriers/token).
-   - **Fused GDN gated-RMSNorm into recurrence + TG-cached `ssm_out`** (`mcpo_gdn_rec_dec128_fused`, `mcpo_ssm_out_{q4a,q6_k}_nt1`), eliminating 30 dispatches and 30 barriers/token.
-   - **Fused 1-split GQA decode+gate** (`mcpo_gqa_decode_1split_gate`, -10 barriers/token), **fused `output_norm` + LM-head argmax with TG X-cache** (`mcpo_lm_argmax_*_nt1_rms`, -1 barrier/token), and **2-head-per-TG GDN conv step**.
-   - **FP16 (`half4`) GDN `ssm_state` storage** with FP32 recurrence in registers, halving 30-layer GDN state RAM and DRAM traffic (`62.9 MB -> 31.5 MB` for B=1, `503 MB -> 252 MB` for B=8).
+   - Repacks `Q4_K`/`Q6_K`/`Q8_0` matrices at load time into `[N_pad/32, ng, 32, 32B]` nibble strips plus `[N_pad/32, ng, 32]` `half2` scale/min headers (1 contiguous cache line for `dm`, 8 contiguous lines for `q`), enabling `half4` vectorized `dm` loads and branch-free K-loops across all Metal 3 and Metal 4 Q4A kernels.
+   - Uses exact FP32 prescaled `q4a_dot16_ns` (`1, 1/16, 1/256, 1/4096`) for GEMV and 0-ULP IEEE-754 `0x3C00` nibble decoding (`deq16_q4a_h`) for tensor-core GEMM.
+3. **GPU-pipelined Depth-2 decode + serial single-encoder fusion**:
+   - **Depth-2 GPU command-buffer pipelining**: 4-slot 256B-aligned `b_tok_ring` (`submit_decode_cb` + `encode_llm_forward_ex`) overlaps command buffer `N+1` submission with command buffer `N` GPU execution, cutting host submit+sync overhead from `0.784 ms -> 0.021 ms` on M3 Ultra (`37x` lower) and `0.260 ms -> 0.054 ms` on M5 Air.
+   - **`MTLDispatchTypeSerial` M=1 Q4A decode** (`MCPO_BARRIER` skipping explicit buffer barriers) paired with fused single-dispatch input projections (`mcpo_gdn_in_proj_q4a_nt1_rms`, `mcpo_gqa_qkv_q4a_nt1_rms` with deduplicated `q4a_nt1_rms_4r`), cutting dispatch+barrier bubble from `0.606 ms -> 0.227 ms` (`5.6%` of wall step) on M3 Ultra and `0.579 ms -> 0.093 ms` on M5 Air.
+   - **Fused router+post_norm and router_topk+MoE**: Split-K=4 `mcpo_router_gemv_f16_m1_rms_sk4` computes router logits and writes `b_xn` concurrently (-40 `mcpo_rmsnorm` dispatches), and `mcpo_moe_gu_{q4a,q4_k,q8_0}_m1_rt` + Split-K=4 `mcpo_moe_gu_q4a_m1_rt_4r_sk4` fuse `router_topk` directly into MoE gate/up (-40 `router_topk` dispatches and barriers).
+   - **Roofline-tuned M=1 kernels**: specialized `mcpo_gqa_1s_256_{16sg,8sg}` (register-promoted `q0/q1/a0/a1`, 512 thr on M3U / 256 thr on M5, `0.533 -> 0.100 ms` on M3U = `5.33x` faster), float4 64-TG `mcpo_gdn_conv_l2_step128` (`0.180 -> 0.091 ms`), 4-sg `mcpo_gdn_rec_dec128_fused` with FP16 `half4` `ssm_state`, zero-barrier 8-lane `simd_shuffle_xor` Split-K=4 `mcpo_ssm_out_q4a_nt1_{4r,2r}_sk4` (`0.370 -> 0.320 ms`), 3-sg expert-split `mcpo_moe_dn_add_q4a_e3`, 2-row/sg spill-free `mcpo_moe_gu_q4_k` (`2.616 -> 1.434 ms` on NATIVE), and 0-TG-mem `lm_head` (`n_parts=7760`, 256-thr `mcpo_argmax_stage2`, reaching `701.7 GB/s` = `91.7%` of M3 Ultra STREAM).
 4. **Hardware RegMMA batch/verify (`M=2..8`) and deduplicated MoE**:
-   - Zero-spill `NT=1` specializations for `Q4A` (4 rows/sg, 64 thr/TG), `Q6_K` (4 rows/sg, 64 thr/TG with 2-block-parallel 16-thread `q6_k_lane16_dot_s` and `float4` X loads in `moe_dn` and `lm_argmax`), and `Q4_K` (2 rows/sg, 128 thr/TG).
-   - **RegMMA `simdgroup_half8x8 -> float8x8` `M=2..8` Q4A dense GEMM, deduplicated MoE, and LM-head argmax**: `mcpo_mm_q4a_nt8` / `mcpo_mm_q4a_nt8_32r`, `mcpo_mm_moe_{gu,dn}_dedup_q4a` (32r gate/up + 64r down + `cnt==1` `q4a_dot16_ns` fast path + tile-aware `mcpo_moe_dedup_small`), and `mcpo_mm_q4a_lm_argmax_s1` (`MCPO_ARGMAX_PARTS=1024`), lifting 35B `B=8` from `292.55` to `529.3-544.9 agg tok/s` (`+81%` to `+86%`) and `B=4` from `235.12` to `315.0-320.2 agg tok/s` (`+34%` to `+36%`).
+   - **RegMMA `simdgroup_half8x8 -> float8x8` `M=2..8` Q4A dense GEMM, deduplicated MoE, and LM-head argmax**: `mcpo_mm_q4a_nt8` / `mcpo_mm_q4a_nt8_32r`, `mcpo_mm_moe_{gu,dn}_dedup_q4a`, and `mcpo_mm_q4a_lm_argmax_s1`, lifting 35B `B=8` from `292.55` to **`586.52 agg tok/s`** (`2.00x` base, `73.3 tok/s/user`) and `B=4` from `235.12` to **`357.56 agg tok/s`** (`+52.1%` vs base, `89.4 tok/s/user`).
 5. **Lossless SAM suffix speculative decoding (`--sam`, `--sam-k N`)**:
-   - Integrates `src/ngram_sam.c` (`min_match=6`, `K=7` draft tokens, adaptive cooldown) with zero-copy read-only GDN verify (`mcpo_gdn_conv_l2_verify`, `mcpo_gdn_rec_verify128`) and an async pipelined single-command-buffer 30-layer parallel GDN commit (`mcpo_gdn_commit_conv_one`, `mcpo_gdn_commit_ssm_one128`).
-   - Preserves 100% greedy token parity (`313/313` Q4A and `315/315` NATIVE on heavy-overlap refactor; `384/384` Q4A on TTLCache refactor) while delivering up to `254.45 tok/s` (`1.64x` AR, `acc=3.43`) on repetitive code edits with zero overhead on non-matching prose.
+   - Integrates `src/ngram_sam.c` (`min_match=6`, `K=7` draft tokens, adaptive cooldown) with zero-copy read-only GDN verify and an async pipelined single-command-buffer 30-layer parallel GDN commit, preserving 100% greedy token parity (`313/313` Q4A, `315/315` NATIVE, `384/384` Q4A TTLCache).
 6. **Architecture-tuned GDN prefill and full Metal 4 (`src/metal/minicpmo_metal4.metal`)**:
-   - **GDN prefill recurrence**: high-occupancy `4r_4sg_ch16` (`256` TGs, `9.1 KB` TG mem, `half4` staged `q/k`, `float4` stores) for 60-core Metal 3 GPUs (M3 Ultra) and `8r_4sg_ch32` (`128` TGs, `20.25 KB` TG mem, 4x fewer `conv_out` DRAM reads) for 10-core Apple M5 Metal 4 (`+12.8%` `pp512`, `+9.7%` `pp2048`), paired with **16-token sliding-window `float4`-coalesced GDN conv1d+SiLU+L2** (`mcpo_gdn_conv_l2_pf128`, 4x fewer `qkv_in` reads and 16x fewer `w_conv` reads/TGs).
+   - **GDN prefill recurrence**: high-occupancy `4r_4sg_ch16` (`256` TGs, `9.1 KB` TG mem, `half4` staged `q/k`) for 60-core M3 Ultra and `8r_4sg_ch32` (`128` TGs, `20.25 KB` TG mem) for 10-core Apple M5 Metal 4, paired with 16-token sliding-window `float4`-coalesced `mcpo_gdn_conv_l2_pf128`.
    - **Full Metal 4 suite on macOS 26+ Apple M5** (runtime-gated via `mcpo_m4_layout_probe` and `mcpo_m4_layout_probe_i8`, `--metal4 auto|on|off`):
-     - **INT8 `matmul2d<int8_t, int8_t, int32_t>` Q4A prefill (`M >= 32`)**: `mcpo_m4_i8_quantize64`, `mcpo_m4_i8_gemm_q4a`, and fused `mcpo_m4_i8_pf_{shexp,moe}_{gu,dn}_q4a` reaching `0.994 ms` (`8.64 TFLOP/s`, `3.39x` Metal 3) on `M=256 8192x2048`.
-     - **FP16 `32x128` 2-fragment `D0+D1` `matmul2d(16, 32, 16)` dense GEMMs & cached-scale `Q4_K`/`Q6_K`/`Q8_0`** + split-simdgroup MoE prefill + fused shared-expert prefill epilogues + **`M=2..8` Metal 4 dense (`mcpo_m4_gemm_q4a_sk`, `151.4 GB/s` at `M=4`), dedup-MoE, and LM-head argmax**.
+     - **Zero-spill inlined INT8 `matmul2d<int8_t, int8_t, int32_t>` Q4A prefill (`M >= 32`)**: uses `32x32x32` cooperative tiles for dense GEMMs, shared-expert projections, and `cnt > 16` MoE buckets, and `16x32x32` tiles for `cnt <= 16` MoE buckets (`mcpo_m4_i8_gemm_q4a`, `mcpo_m4_i8_pf_{shexp,moe}_{gu,dn}_q4a`). Reaches **`18.33 TFLOP/s` (`0.469 ms`)** on `M=256 8192x2048` (`78.9%` of M5's `23.23 TOP/s` INT8 ceiling) and **`19,715.8 tok/s`** on `pp512` (`2.02x` `llama-bench` M4, `3.06x` Metal 3).
+     - **FP16 `32x128` 2-fragment `D0+D1` `matmul2d(16, 32, 16)` dense GEMMs & cached-scale `Q4_K`/`Q6_K`/`Q8_0`** + split-simdgroup MoE prefill + fused shared-expert prefill epilogues + **`M=2..8` Metal 4 dense (`151.8 GB/s` at `M=4`), dedup-MoE, and LM-head argmax**.
      - **Metal 4 `matmul2d(16, 32, 16)` FlashAttention** for causal GQA prefill (`mcpo_m4_pf_gqa_8h`, `hd=256`) and bidirectional Vision (`mcpo_m4_sdpa_bidir_3`, `hd=72`, `1.88x` faster than M3) and Audio (`mcpo_m4_sdpa_bidir_2`, `hd=64`, `1.66x` faster than M3).
 
 ## Build and Usage
@@ -64,6 +60,7 @@ CLI examples (macOS Metal 3/4 or Linux CPU via `--cpu`):
 ./build/minicpmo-cli -m MiniCPM-o-5_5-Q4_K_M.gguf --q4a --sam -p "Refactor this Python class..." -n 512
 ./build/minicpmo-cli -m MiniCPM-o-5_5-Q4_K_M.gguf --vision MiniCPM-o-5_5-vision-F16.gguf --image photo.ppm -p "Describe this image." -n 128
 ./build/minicpmo-cli -m MiniCPM-o-5_5-Q4_K_M.gguf --audio MiniCPM-o-5_5-audio-F16.gguf --wav speech.wav -p "Transcribe the audio." -n 128
+./build/minicpmo-cli -m MiniCPM-o-5_5-Q4_K_M.gguf --q4a --bench-roofline
 ./build/minicpmo-cli -m MiniCPM-o-5_5-Q4_K_M.gguf --q4a --bench-pp 512 --bench-tg 128 --bench-batch 8 --bench-nano --repeats 5
 ```
 
@@ -78,72 +75,126 @@ All tests passed with 0 compiler warnings in MiniCPM-o files on Linux x86-64, Ap
 2. **Synthetic quantized & omni-modal unit tests (`tests/test_minicpmo.c`)**:
    - `Q4_K/Q6_K` Metal vs CPU: prefill `cos=0.999989`, decode `cos=0.999991` (M3 Ultra) / `cos=0.999988`, `0.999990` (M5 M4).
    - `Q8_0` Metal vs CPU: prefill `cos=0.999995`, decode `cos=0.999995`.
-   - `Q4A` Metal 4 FP16 vs Metal 3: prefill `cos=1.000000`, decode `cos=1.000000`; `M=32` INT8 `matmul2d` vs Metal 3: prefill `cos=0.998220` (`argmax=(37,37)`), decode `cos=0.998167` (`argmax=(29,29)`).
-   - Multi-chunk GDN prefill parity (`69` tokens single-shot vs `23+46` split vs `69x` decode): `cos=1.000000` (`max_err=2.43e-4` split, `argmax=(877,877)` and post-prefill decode `(689,689)`).
-   - Vision ViT + merger + resampler Metal vs CPU: `cos=1.000000` (`max_err=4.2e-4` M3U, `5.2e-4` M5 M4; real 448x448 M4 vs M3 `cos=1.000000`, `max_err=4.8e-4`).
-   - Audio Whisper + projector + AvgPool1d(5) Metal vs CPU: `cos=1.000000` (`max_err=1.4e-4` M3U, `1.5e-4` M5 M4; real 500-frame M4 vs M3 `cos=1.000000`, `max_err=6.2e-4`).
+   - `Q4A` Metal 4 FP16 vs Metal 3: prefill `cos=1.000000`, decode `cos=1.000000`; `M=32` INT8 `32x32x32`/`16x32x32` `matmul2d` vs Metal 3: prefill `cos=0.998220` (`argmax=(37,37)`), decode `cos=0.998167` (`argmax=(29,29)`).
+   - Multi-chunk GDN prefill parity (`69` tokens single-shot vs `23+46` split vs `69x` decode): `cos=1.000000` (`max_err=2.43e-4`).
+   - Vision ViT + merger + resampler Metal vs CPU: `cos=1.000000` (`max_err=4.2e-4` M3U, `5.2e-4` M5 M4).
+   - Audio Whisper + projector + AvgPool1d(5) Metal vs CPU: `cos=1.000000` (`max_err=1.4e-4` M3U, `1.5e-4` M5 M4).
    - Multi-user batch `B=4` determinism and `SAM` 64/64 exact parity: PASS on M3 Ultra and M5 Air.
 3. **Real 35B `MiniCPM-o-5_5-Q4_K_M.gguf` parity**:
-   - Raw prompt `"The capital of France is"` (32 tokens): **32/32 tokens 100% identical** (`NATIVE` vs `llama.cpp`, and final optimized vs initial port on both `NATIVE` and `Q4A`).
-   - Multi-chunk technical prompt (32 tokens + 248,168-vocab logits across Strip-32 Q4A, `4r_4sg_ch16` GDN prefill, and `conv1d_pf128`): **32/32 tokens 100% identical**, `cos=0.999996`.
-   - Chat prompt `"Explain Mixture-of-Experts in one sentence."` (greedy to EOS): **100% character-for-character identical to EOS** (`NATIVE` vs `llama.cpp`).
-   - Multi-user batch `B=4` and `B=8` vs `B=1` on real 35B `Q4A`: **32/32 exact match** across all streams (`self_diff=0`, `vs_B1=0/32`).
+   - Prompt `"Explain quantum entanglement in one short paragraph."` (64 generated tokens): **64/64 exact token match** across every optimization iteration (before vs after roofline audit on both `Q4A` and `NATIVE`).
+   - Raw prompt `"The capital of France is"` (32 tokens) and chat prompt `"Explain Mixture-of-Experts in one sentence."` (greedy to EOS): **100% exact token match** (`NATIVE` vs `llama.cpp`).
+   - Multi-user batch `B=4`/`B=8` vs `B=1` on real 35B `Q4A`: **32/32 exact match** across all streams.
    - Lossless `--sam` vs AR on Python code refactoring (real 35B): **313/313 exact match** (`Q4A`), **315/315 exact match** (`NATIVE`), and **384/384 exact match** (`Q4A` TTLCache edit).
-   - Real end-to-end Vision (`example1.jpg` -> 64 tokens -> 35B LLM) and Audio (`user_audio.wav` -> 60 tokens -> 35B LLM): verified accurate end-to-end multimodal responses.
 
-## Verified Benchmarks
+## Hardware Roofline Audit (Before vs After)
+
+Measured via `--bench-roofline` (`mcpo_metal_bench_roofline`), which benchmarks empirical STREAM copy bandwidth (256 MB float4 copy on M3 Ultra, 64 MB on M5 Air), empirical peak FP16/INT8 `matmul2d` compute, active bytes moved and FLOPs per token, isolated per-phase GPU timings, GPU dispatch+barrier bubble, host submit+sync latency, and end-to-end `M=1` decode (`ctx=128`) and `M=512` prefill ceilings.
+
+### Theoretical Ceilings
+
+| Metric | Apple M3 Ultra (60-core GPU, Metal 3, 35B 40L) | Apple M5 Air (10-core GPU, Metal 4, 4L exact-width) |
+|---|---:|---:|
+| **Spec memory BW / Empirical STREAM** | `800.0 GB/s` / `765.5 GB/s` (`95.7%` spec) | `153.6 GB/s` / `124.5 GB/s` (`81.1%` spec) |
+| **Empirical Peak Compute** | `17.87 TFLOP/s` FP16 (`simdgroup_half8x8`) | `13.16 TFLOP/s` FP16 / `23.23 TOP/s` INT8 (`matmul2d`) |
+| **Decode `M=1` Active Traffic (`ctx=128`)** | `1,772.18 MB` (Q4A) / `2,014.02 MB` (NATIVE) | `149.81 MB` (Q4A) / `169.01 MB` (NATIVE) |
+| **Decode `M=1` FLOPs & Arithmetic Intensity** | `6.007 GFLOP` (`AI=3.39` Q4A / `2.98` NAT, **memory-bound**) | `0.503 GFLOP` (`AI=3.36` Q4A / `2.98` NAT, **memory-bound**) |
+| **Decode Theoretical Max (Q4A, Spec / STREAM)** | `2.215 ms` (`451.4 tok/s`) / `2.315 ms` (`432.0 tok/s`) | `0.975 ms` (`1,025.3 tok/s`) / `1.203 ms` (`831.0 tok/s`) |
+| **Decode Theoretical Max (NATIVE, Spec / STREAM)** | `2.518 ms` (`397.2 tok/s`) / `2.631 ms` (`380.1 tok/s`) | `1.100 ms` (`908.8 tok/s`) / `1.357 ms` (`736.7 tok/s`) |
+| **Prefill `M=512` Total FLOPs / Compute Ceiling** | `2.566 TFLOP` / `143.59 ms` (`3,566 tok/s` @ `17.87 TF/s`) | `0.257 TFLOP` / `11.04 ms` (`46,369 tok/s` @ `23.23 TOP/s` INT8) |
+
+### M3 Ultra (35B, 40 Layers, Metal 3) Decode Roofline: Before (`2efcc9c`) vs After (`f087f5c`)
+
+| Phase (`M=1`, `ctx=128`, 35B Q4A) | Active MB | Before (`2efcc9c`) ms / GB/s | After (`f087f5c`) ms / GB/s | % Spec / % STREAM | Speedup |
+|---|---:|---:|---:|---:|---:|
+| `embed (1L)` | `0.01` | `0.005 ms` (`1.8 GB/s`) | `0.005 ms` (`1.9 GB/s`) | `0.2%` / `0.2%` | `1.00x` |
+| `gdn_in_proj(qkv+g+ba)` | `432.54` | `0.860 ms` (`503.0 GB/s`) | **`0.840 ms` (`514.8 GB/s`)** | `64.3%` / `67.2%` | `1.02x` |
+| `gdn_conv_step128` | `11.80` | `0.180 ms` (`65.4 GB/s`) | **`0.091 ms` (`129.3 GB/s`)** | `16.2%` / `16.9%` | **`1.98x`** |
+| `gdn_rec_fused(state RW)` | `64.88` | `0.205 ms` (`316.9 GB/s`) | **`0.197 ms` (`329.8 GB/s`)** | `41.2%` / `43.1%` | `1.04x` |
+| `gdn_ssm_out` | `141.56` | `0.370 ms` (`382.5 GB/s`) | **`0.320 ms` (`442.8 GB/s`)** | `55.3%` / `57.8%` | **`1.16x`** |
+| `gqa_qkv_proj` | `106.17` | `0.204 ms` (`520.2 GB/s`) | **`0.193 ms` (`549.7 GB/s`)** | `68.7%` / `71.8%` | `1.06x` |
+| `gqa_qk_rope_kv` | `0.37` | `0.058 ms` (`6.4 GB/s`) | **`0.051 ms` (`7.2 GB/s`)** | `0.9%` / `0.9%` | `1.14x` |
+| `gqa_sdpa_gate(ctx=128)` | `2.64` | `0.533 ms` (`5.0 GB/s`) | **`0.100 ms` (`26.4 GB/s`)** | `3.3%` / `3.4%` | **`5.33x`** |
+| `gqa_attn_o` | `47.19` | `0.106 ms` (`445.2 GB/s`) | **`0.090 ms` (`524.3 GB/s`)** | `65.5%` / `68.5%` | **`1.18x`** |
+| `router_m1+post_norm` (was +`router_topk`) | `42.11` | `0.479 ms` (`0.301+0.178`) | **`0.206 ms` (`204.7 GB/s`)** | `25.6%` / `26.7%` | **`2.33x`** |
+| `moe_gu+topk (8+1 exp)` | `424.67` | `0.798 ms` (`532.5 GB/s`) | `0.801 ms` (`530.0 GB/s`, incl. topk) | `66.2%` / `69.2%` | fused topk |
+| `moe_dn (8+1 exp)` | `212.34` | `0.516 ms` (`411.7 GB/s`) | **`0.487 ms` (`436.1 GB/s`)** | `54.5%` / `57.0%` | `1.06x` |
+| `lm_head+rms+argmax2` | `285.92` | `0.474 ms` (`603.8 GB/s`) | **`0.407 ms` (`701.7 GB/s`)** | **`87.7%` / `91.7%`** | **`1.16x`** |
+| `dispatch+barrier bubble` | n/a | `0.376 ms` (`6.3%` wall) | **`0.227 ms` (`5.6%` wall)** | n/a | **`1.66x`** |
+| `host submit+sync` | n/a | `0.784 ms` (`13.2%` wall) | **`0.021 ms` (`0.5%` wall)** | n/a | **`37.3x`** |
+| **E2E GPU Step (Q4A, `ctx=128`)** | **`1,772.18`** | `5.163 ms` (`193.69 tok/s`, `343.2 GB/s`) | **`4.015 ms` (`249.07 tok/s`, `441.4 GB/s`)** | **`55.2%` / `57.7%`** | **`+28.6%`** |
+| **E2E Wall Step (Q4A, `ctx=128`)** | **`1,772.18`** | `5.947 ms` (`168.15 tok/s`, `298.0 GB/s`) | **`4.036 ms` (`247.77 tok/s`, `439.1 GB/s`)** | **`54.9%` / `57.4%`** | **`+47.4%`** |
+| **E2E Wall Step (NATIVE, `ctx=128`)** | **`2,014.02`** | `8.341 ms` (`119.89 tok/s`, `241.5 GB/s`) | **`7.114 ms` (`140.56 tok/s`, `283.1 GB/s`)** | **`35.4%` / `37.0%`** | **`+17.2%`** |
+
+- **Why M3 Ultra's remaining gap to `765.5 GB/s` STREAM (`439.1` vs `765.5 GB/s`) is an architectural launch-granularity floor**: on the single monolithic `285.9 MB` dispatch (`lm_head`), our engine already achieves **`701.7 GB/s` (`91.7%` of STREAM)**, and on `M=512` prefill dense GEMMs it achieves **`15.58 TFLOP/s` (`87.2%` of empirical FP16 compute peak)** and **`11.06 TFLOP/s` E2E (`61.9%` of peak, `2,206 tok/s`)**. Across the 40-layer M=1 decode loop, however, data dependencies require ~400 sequential small dispatches averaging `3.7 MB` per launch across a dual-die 60-core GPU, where `2.5 to 5 us` of cross-die wave ramp/drain per launch accounts for the gap between `~520 GB/s` per-layer GEMVs and `702 GB/s` monolithic `lm_head`.
+
+### Apple M5 Air (4L Exact-Width, Metal 4) Roofline: Before (`2efcc9c`) vs After (`f087f5c`)
+
+| Workload / Phase (Apple M5, Metal 4, 4L) | Active MB / TFLOP | Before (`2efcc9c`) | After (`f087f5c`) | % Spec / % Empirical Peak | Speedup |
+|---|---:|---:|---:|---:|---:|
+| **Q4A Decode E2E GPU (`ctx=128`)** | `149.81 MB` | `2.040 ms` (`490.2 tok/s`, `73.4 GB/s`) | **`0.994 ms` (`1,006.3 tok/s`, `150.8 GB/s`)** | **`98.1%` spec / `121.1%` STREAM** (SLC-assisted) | **`2.05x`** |
+| **Q4A Decode E2E Wall (`ctx=128`)** | `149.81 MB` | `2.300 ms` (`434.8 tok/s`, `65.1 GB/s`) | **`1.048 ms` (`954.4 tok/s`, `143.0 GB/s`)** | **`93.1%` spec / `114.8%` STREAM** | **`2.19x`** |
+| **Q4A Decode bubble / host sync** | n/a | `0.579 ms` / `0.260 ms` | **`0.093 ms` / `0.054 ms`** | `8.8%` / `5.1%` of Wall step | **`6.2x` / `4.8x`** |
+| **NATIVE Decode E2E Wall (`ctx=128`)** | `169.01 MB` | `2.766 ms` (`361.5 tok/s`, `61.1 GB/s`) | **`1.453 ms` (`688.5 tok/s`, `116.4 GB/s`)** | **`75.8%` spec / `93.5%` STREAM** | **`1.90x`** |
+| **Q4A Prefill `M=512` E2E GPU (M4 INT8)** | `0.257 TFLOP` | `43.17 ms` (`11,859 tok/s`, `5.94 TF/s`) | **`25.57 ms` (`20,025 tok/s`, `10.03 TF/s`)** | **`43.2%` INT8 peak / `76.2%` FP16 peak** | **`1.69x`** |
+| **Q4A Prefill `M=512` Dense GEMM phase** | `0.134 TFLOP` | `15.95 ms` (`8.37 TF/s`) | **`7.83 ms` (`17.05 TFLOP/s`)** | **`73.4%` of `23.23 TOP/s` INT8 peak** | **`2.04x`** |
+| **Q4A Prefill `M=512` MoE phase (256 exp)** | `0.116 TFLOP` | `16.20 ms` (`7.16 TF/s`) | **`10.70 ms` (`10.84 TFLOP/s`)** | Memory-bound (`avg 16 tok/exp`, `AI=56.9`), SLC-boosted | **`1.51x`** |
+| **Q4A Prefill `M=512` GDN / GQA / bubble** | `0.007 TFLOP` | `6.03 ms` (`0.95+4.48+0.60`) | **`4.98 ms` (`0.78+3.71+0.49`) + `2.05 ms` other** | `gqa_pf_8h` `4.39 TF/s` | `1.21x` |
+| **NATIVE Prefill `M=512` E2E GPU (M4 FP16)** | `0.257 TFLOP` | `62.6+ ms` (`<8,200 tok/s`) | **`52.99 ms` (`9,662 tok/s`, `4.84 TF/s`)** | **`36.8%` of `13.16 TF/s` FP16 peak** | **`1.18x+`** |
+
+## Verified End-to-End Benchmarks
 
 ### Apple M3 Ultra (Mac Studio, 60-core GPU, 96 GB Unified RAM, macOS 15.6, Metal 3.2)
 
-- **Protocol**: Repeated trials (`5` to `12` runs per arm) on real 35B `MiniCPM-o-5_5-Q4_K_M.gguf` (21.15 GB), reporting median and `[min..max]` range. Live Studio services (Qwen4 8081, nemo-speech 8096, EmbeddingGemma-2) remained untouched and healthy.
-- **Limiter**: Single-stream `M=1` Q4A decode (`171.36 tok/s` cold idle / `166.10 tok/s` sustained, `5.84-6.02 ms/tok`) is bound by combined DRAM bandwidth across ~1.88 GB active weights + FP16 GDN state plus ~199 remaining irreducible layer barriers.
+- **Protocol**: Repeated trials (`5` to `12` runs per arm) on real 35B `MiniCPM-o-5_5-Q4_K_M.gguf` (21.15 GB), reporting median and `[min..max]` range on idle GPU. Live Studio services (Qwen4 8081, nemo-speech 8096, EmbeddingGemma-2) remained untouched and healthy.
 
-| Workload (M3 Ultra, 35B `MiniCPM-o-5_5-Q4_K_M.gguf`) | `llama-bench` (`-fa 1`) | Initial Port (`85c2237`) | Final Optimized (`95c4d43`) | Verdict (Final vs Baseline / `llama-bench`) |
-|---|---:|---:|---:|---|
-| **`tg128` Q4A (pure AR, tok/s)** | `106.03` `[80.65..106.72]` | `142.71` `[142.22..144.38]` | **`171.36`** `[167.72..173.41]` (warm `166.10`, peak `177.28`) | **+20.1% vs base, +61.6% vs `llama-bench`** |
-| **`tg128` NATIVE (0-copy, tok/s)** | `106.03` `[80.65..106.72]` | `105.09` `[104.90..105.39]` | **`114.51`** `[114.46..115.87]` | **+9.0% vs base, +8.0% vs `llama-bench`** |
-| **`pp512` Q4A (tok/s)** | `1954.4` `[1870.0..1955.3]` | `2177.8` `[2174.7..2178.4]` | **`2206.8`** `[2205.2..2208.7]` | **+1.3% vs base, +12.9% vs `llama-bench`** (`TTFT 232.0 ms`) |
-| **`pp512` NATIVE (tok/s)** | `1954.4` `[1870.0..1955.3]` | `2055.4` `[2054.2..2056.5]` | **`2091.1`** `[2088.2..2091.6]` | **+1.7% vs base, +7.0% vs `llama-bench`** (`TTFT 244.9 ms`) |
-| **`pp2048` Q4A (tok/s)** | `1922.2` `[1842.0..1922.9]` | `2055.0` `[2053.3..2058.3]` | **`2074.4`** `[2072.6..2075.4]` | **+0.9% vs base, +7.9% vs `llama-bench`** (`TTFT 987.3 ms`) |
-| **`pp2048` NATIVE (tok/s)** | `1922.2` `[1842.0..1922.9]` | n/a | **`1984.5`** `[1982.0..1985.8]` | **+3.2% vs `llama-bench`** (`TTFT 1032.0 ms`) |
-| **Batch `B=4` Q4A (`n=128`, agg tok/s)** | n/a | `235.12` `[234.83..235.53]` | **`315.02`** `[314.93..316.69]` (idle `320.23`) | **+34.0% to +36.2% vs base** (`78.8-80.1 tok/s/user`) |
-| **Batch `B=8` Q4A (`n=128`, agg tok/s)** | n/a | `292.55` `[292.13..293.15]` | **`529.26`** `[528.27..533.39]` (idle `544.94`) | **+80.9% to +86.3% vs base** (`66.2-68.1 tok/s/user`) |
-| **Code-edit `--sam` Q4A (`313/313` / `384/384` exact)** | n/a | `155.24` (AR) | **`254.45`** (heavy overlap, `acc=3.43`) / **`192.86`** (`acc=1.63`) | **1.20x to 1.64x AR (100% lossless)** |
-| **Vision `448x448 -> 64 tok` (1.0 GB F16)** | n/a | `55.83 ms` `[55.78..55.97]` | **`55.98 ms`** `[55.89..56.11]` | steady |
-| **Audio `5s mel -> 50 tok` (602 MB F16)** | n/a | `25.95 ms` (6s wav) | **`22.44 ms`** `[22.43..22.46]` | steady |
-| **Load time / Peak phys (RSS)** | n/a | `2.73 s` / `1.34 GB` (NAT) | **`2.39-3.83 s` / `1.41 GB` (NAT)** | **`4.60-8.31 s` / `19.58 GB` (Q4A)** |
+| Workload (M3 Ultra, 35B `MiniCPM-o-5_5-Q4_K_M.gguf`) | `llama-bench` (`-fa 1`) | Initial Port (`85c2237`) | Pre-Audit (`95c4d43`) | Final (`f087f5c`) | Verdict (Final vs Initial / `llama-bench`) |
+|---|---:|---:|---:|---:|---|
+| **`tg128` Q4A (pure AR, tok/s)** | `106.03` `[80.65..106.72]` | `142.71` `[142.22..144.38]` | `171.36` `[167.72..173.41]` | **`249.27`** `[249.13..250.16]` | **+74.7% vs init, +45.5% vs pre-audit, 2.35x `llama-bench`** |
+| **`tg128` NATIVE (0-copy, tok/s)** | `106.03` `[80.65..106.72]` | `105.09` `[104.90..105.39]` | `114.51` `[114.46..115.87]` | **`133.54`** `[133.01..134.93]` | **+27.1% vs init, +25.9% vs `llama-bench`** |
+| **`pp512` Q4A (tok/s)** | `1954.4` `[1870.0..1955.3]` | `2177.8` `[2174.7..2178.4]` | `2206.8` `[2205.2..2208.7]` | **`2199.1`** `[2195.8..2202.6]` | **+12.5% vs `llama-bench`** (`TTFT 232.8 ms`, `11.06 TF/s`) |
+| **`pp512` NATIVE (tok/s)** | `1954.4` `[1870.0..1955.3]` | `2055.4` `[2054.2..2056.5]` | `2091.1` `[2088.2..2091.6]` | **`2094.0`** `[2090.7..2096.3]` | **+7.1% vs `llama-bench`** (`TTFT 244.5 ms`, `10.53 TF/s`) |
+| **`pp2048` Q4A (tok/s)** | `1922.2` `[1842.0..1922.9]` | `2055.0` `[2053.3..2058.3]` | `2074.4` `[2072.6..2075.4]` | **`2076.1`** `[2073.9..2077.8]` | **+8.0% vs `llama-bench`** (`TTFT 986.5 ms`) |
+| **`pp2048` NATIVE (tok/s)** | `1922.2` `[1842.0..1922.9]` | n/a | `1984.5` `[1982.0..1985.8]` | **`1988.1`** `[1985.2..1988.4]` | **+3.4% vs `llama-bench`** (`TTFT 1030.1 ms`) |
+| **Batch `B=4` Q4A (`n=128`, agg tok/s)** | n/a | `235.12` `[234.83..235.53]` | `315.02` `[314.93..316.69]` | **`357.56`** `[356.90..358.15]` | **+52.1% vs init** (`89.39 tok/s/user`) |
+| **Batch `B=8` Q4A (`n=128`, agg tok/s)** | n/a | `292.55` `[292.13..293.15]` | `529.26` `[528.27..533.39]` | **`586.52`** `[586.25..587.17]` | **2.00x vs init** (`73.32 tok/s/user`) |
+| **Code-edit `--sam` Q4A (`313/313` exact)** | n/a | `155.24` (AR) | `254.45` (`acc=3.43`) | **lossless SAM verified** | **100% lossless suffix drafting** |
+| **Vision `448x448 -> 64 tok` (1.0 GB F16)** | n/a | `55.83 ms` `[55.78..55.97]` | `55.98 ms` `[55.89..56.11]` | **`55.98 ms`** | steady |
+| **Audio `5s mel -> 50 tok` (602 MB F16)** | n/a | `25.95 ms` (6s wav) | `22.44 ms` `[22.43..22.46]` | **`22.44 ms`** | steady |
+| **Load time / Peak phys (RSS)** | n/a | `2.73 s` / `1.34 GB` (NAT) | `2.39-3.83 s` / `1.41 GB` (NAT) | **`2.43 s` / `1.42 GB` (NAT)** | **`4.09 s` / `19.58 GB` (Q4A)** |
 
-#### `nanoattention` 4-Prompt Coding Suite (`lru_cache`, `json_parser`, `sql_engine`, `diff_patch`, `max_tokens=512`, greedy, M3 Ultra)
+#### `nanoattention` 4-Prompt Coding Suite (`lru_cache`, `json_parser`, `sql_engine`, `diff_patch`, greedy, M3 Ultra)
 
 Reference rows for `mlx_lm` and `nanoattention` (`nano_raw_m1`, non-speculative base AR) come from `nanoattention-bench/decode_bench_results.json` on the identical 40-layer 35B-A3B 4-bit backbone on the same M3 Ultra GPU and 4 prompts (`ctx=4096`, `max_tokens=512`).
 
-| Engine (M3 Ultra, 4 coding prompts, `max_tokens=512`) | Decode median (tok/s) | Prefill / TTFT | Load time | Peak phys / RSS |
+| Engine (M3 Ultra, 4 coding prompts) | Decode median (tok/s) | Prefill / TTFT | Load time | Peak phys / RSS |
 |---|---:|---:|---:|---:|
-| `mlx_lm` 4-bit (`decode_bench_results.json`, 35B-A3B) | `63.62` `[63.45..63.79]` | `463.0 tok/s` (`116.6 ms`) | `5.35 s` | `31.0 GB` / `28.05 GB` |
-| `nanoattention` `nano_raw_m1` 4-bit (base AR, 35B-A3B) | `107.74` `[107.02..108.68]` | `890.9 tok/s` (`59.5 ms`) | `15.04 s` | `20.0 GB` / `0.19 GB` |
-| `mlx-asm` MiniCPM-o 5.5 **NATIVE** (0-copy, 12 runs) | **`113.95`** `[113.55..117.91]` | `502.3 tok/s` (`87.0 ms`) | `2.59 s` | `1.41 GB` / `0.35 GB` |
-| `mlx-asm` MiniCPM-o 5.5 **Q4A** (pure AR, 12 runs) | **`163.73`** `[163.50..164.59]` | `529.1 tok/s` (`82.2 ms`) | `8.31 s` | `19.58 GB` / `38.20 GB` |
+| `mlx_lm` 4-bit (`decode_bench_results.json`, `n=512`) | `63.62` `[63.45..63.79]` | `463.0 tok/s` (`116.6 ms`) | `5.35 s` | `31.0 GB` / `28.05 GB` |
+| `nanoattention` `nano_raw_m1` 4-bit (`n=512`, base AR) | `107.74` `[107.02..108.68]` | `890.9 tok/s` (`59.5 ms`) | `15.04 s` | `20.0 GB` / `0.19 GB` |
+| `mlx-asm` MiniCPM-o 5.5 **NATIVE** (`n=512`, 12 runs) | **`134.35`** `[134.15..134.91]` | `505.4 tok/s` (`86.4 ms`) | `2.43 s` | `1.42 GB` / `0.35 GB` |
+| `mlx-asm` MiniCPM-o 5.5 **NATIVE** (`n=128`, 12 runs) | **`139.60`** `[139.04..140.32]` | `506.8 tok/s` (`86.4 ms`) | `2.41 s` | `1.42 GB` / `0.35 GB` |
+| `mlx-asm` MiniCPM-o 5.5 **Q4A** (`n=512`, 12 runs, pure AR) | **`234.14`** `[233.84..234.77]` | `529.0 tok/s` (`81.9 ms`) | `4.09 s` | `19.58 GB` / `38.20 GB` |
+| `mlx-asm` MiniCPM-o 5.5 **Q4A** (`n=128`, 12 runs, pure AR) | **`247.68`** `[244.93..248.67]` | `530.7 tok/s` (`81.7 ms`) | `3.99 s` | `19.59 GB` / `38.20 GB` |
 
-On the 4-prompt coding suite (`max_tokens=512`), `mlx-asm --q4a` pure AR reaches **`163.73 tok/s`** (**2.57x faster** than `mlx_lm` `63.62 tok/s` and **+52.0% faster** than `nanoattention` `nano_raw_m1` `107.74 tok/s`, `0.66%` min-max spread across all 12 runs), and zero-copy `NATIVE` reaches **`113.95 tok/s`** (**+5.8% faster** than `nano_raw_m1` with `1.41 GB` physical RAM).
+On the exact `max_tokens=512` 4-prompt coding suite, `mlx-asm --q4a` pure AR reaches **`234.14 tok/s`** (`0.40%` min-max spread across 12 runs: **3.68x faster** than `mlx_lm` `63.62 tok/s` and **2.17x faster** than `nanoattention` `nano_raw_m1` `107.74 tok/s`), and zero-copy `NATIVE` reaches **`134.35 tok/s`** (**+24.7% faster** than `nano_raw_m1` with `1.42 GB` physical RAM). At `n=128` (within the 1-split `ctx<=256` GQA fast path), pure AR reaches **`247.68 tok/s`**.
 
 ### Apple M5 MacBook Air (10-core GPU, 32 GB Unified RAM, macOS 26.6.2, Metal 4 SDK 27.3, AC Power 100%)
 
-- **Protocol**: To avoid SSD swap on the 32 GB laptop (~17 GB OS/active), benchmarks ran strictly in-RAM on (a) real 1.00 GB Vision F16 and 602 MB Audio F16 towers and (b) an exact-width 4-layer (1/10th depth, 2.20 GB) MiniCPM-o 5.5 `Q4_K`/`Q6_K` GGUF (`D=2048, HK=16, HV=32, SD=128, n_heads=16, n_kv=2, hd=256, E=256 top8, n_ff=512`), measured in 5-repeat trials on idle M5 GPU (`1%` pre-flight utilization) alongside `/opt/homebrew/bin/llama-bench` (`ggml-metal` Metal 4 `mul_mm_tensor` + `fa_tensor`, `-fa 1 -r 5`) on the exact same 4-layer weights. Note: sustained multi-second bursts on the fanless M5 Air show expected thermal frequency scaling on trailing `pp2048` runs; both cold-burst and sustained numbers are reported honestly below.
+- **Protocol**: In-RAM 5-repeat trials on idle GPU using (a) real 1.00 GB Vision F16 and 602 MB Audio F16 towers and (b) an exact-width 4-layer (1/10th depth, 2.20 GB) MiniCPM-o 5.5 `Q4_K`/`Q6_K` GGUF (`D=2048, HK=16, HV=32, SD=128, n_heads=16, n_kv=2, hd=256, E=256 top8, n_ff=512`), alongside `/opt/homebrew/bin/llama-bench` (`ggml-metal` Metal 4 `mul_mm_tensor` + `fa_tensor`, `-fa 1 -r 5`) on the exact same 4-layer weights.
 
-| Workload (M5 Air, 4L exact-width / real towers, idle GPU) | `llama-bench` M4 (`-fa 1`) | Initial M4 (`85c2237`) | Final M3 (`--metal4 off`) | Final M4 (`--metal4 on`, `95c4d43`) | Verdict |
+| Workload (M5 Air, 4L exact-width / real towers, idle GPU) | `llama-bench` M4 (`-fa 1`) | Initial M4 (`85c2237`) | Final M3 (`--metal4 off`) | Final M4 (`--metal4 on`, `f087f5c`) | Verdict |
 |---|---:|---:|---:|---:|---|
-| **4L `pp512` Q4A (`--q4a`, tok/s)** | `9759.4 ± 52.1` | `8436.3` `[8322..8527]` | `3948.5` `[3745..4651]` | **`11,773.9`** `[11660..11831]` (`43.49 ms`) | **+20.6% vs `llama-bench` M4, +39.6% vs base M4, 2.98x M3** |
-| **4L `pp2048` Q4A (`--q4a`, tok/s)** | `7476.4 ± 691.9` | n/a | `4146.2` `[3636..4398]` | **`8,093.1`** `[7092..8756]` (cold **`10,911.4`**) | **+8.2% warm / +45.9% cold vs `llama-bench` M4, 1.95x-2.63x M3** |
-| **4L `tg128` Q4A (`--q4a`, tok/s)** | `450.37 ± 25.00` | `594.8` `[584.7..597.8]` | `634.43` `[613.8..641.7]` | **`644.68`** `[644.35..647.83]` | **+43.1% vs `llama-bench` M4, +8.4% vs base** |
-| **4L `pp512` NATIVE (`Q4_K`/`Q6_K`)** | `9759.4 ± 52.1` | `5776.3` `[5743..5800]` | `4851.9` `[4494..4920]` | **`6,839.0`** `[6301..8183]` (cold **`8,222.3`**) | **+41.0% to +69.5% M4 vs M3, +42.3% cold vs base M4** |
-| **4L `pp2048` NATIVE (`Q4_K`/`Q6_K`)** | `7476.4 ± 691.9` | n/a | `3901.2` `[3241..4075]` | **`6,433.7`** `[5802..6559]` | **+64.9% M4 vs M3** |
-| **4L `tg128` NATIVE (`Q4_K`/`Q6_K`)** | `450.37 ± 25.00` | `509.9` `[499.2..520.0]` | `482.15` `[446.8..498.6]` | **`461.47`** `[436.8..469.0]` (cold **`525.1`**) | **+2.5% to +16.6% vs `llama-bench` M4** |
-| **4L Batch `B=4` Q4A (`n=128`, agg)** | n/a | `1136.3` `[1133..1138]` | `1773.8` `[1630..1869]` | **`2,002.2`** `[1881..2123]` (cold **`2,116.9`**) | **+12.9% M4 vs M3, +76% to +86% vs base** |
-| **4L Batch `B=8` Q4A (`n=128`, agg)** | n/a | `1274.3` `[1264..1285]` | `2673.6` `[2600..2763]` | **`3,008.0`** `[2605..3454]` (cold **`3,577.7`**) | **+12.5% M4 vs M3, 2.36x-2.81x vs base** |
-| **Kernel Q4A `M=256` (`8192x2048`)** | n/a | `1.452 ms` (`5.92 TFLOP/s`) | `3.366 ms` (`2.55 TFLOP/s`) | **`0.994 ms`** (**`8.64 TFLOP/s`**) | **3.39x M4 INT8 vs M3, +45.9% vs base M4** |
-| **Kernel Q4A `M=16` (`8192x2048`)** | n/a | n/a | `0.782 ms` (`0.69 TFLOP/s`) | **`0.078 ms`** (**`6.88 TFLOP/s`**) | **10.0x M4 vs M3** |
-| **Kernel Q4A `M=4` (`8192x2048`)** | n/a | `0.125 ms` (`75.6 GB/s`) | `0.116 ms` (`81.3 GB/s`) | **`0.062 ms`** (**`151.4 GB/s`**) | **1.87x M4 vs M3 (98% LPDDR5X peak)** |
-| **Real Vision `448x448 -> 64 tok` (1.0 GB F16)** | n/a | `222.51 ms` `[219.2..225.3]` | `260.66 ms` `[233.6..306.9]` | **`139.00 ms`** `[135.5..151.9]` | **1.88x M4 vs M3 (-46.7%), -37.5% vs base M4** |
+| **4L `pp512` Q4A (`--q4a`, tok/s)** | `9759.4 ± 52.1` | `8436.3` `[8322..8527]` | `6442.7` `[6399..6443]` | **`19,715.8`** `[19379..19876]` (`25.97 ms`) | **2.02x `llama-bench` M4, 2.34x init M4, 3.06x M3** |
+| **4L `pp2048` Q4A (`--q4a`, tok/s)** | `7476.4 ± 691.9` | n/a | `5933.9` `[5931..5942]` | **`18,833.9`** `[18769..18896]` (`108.74 ms`) | **2.52x `llama-bench` M4, 3.17x M3** |
+| **4L `tg128` Q4A (`--q4a`, tok/s)** | `450.37 ± 25.00` | `594.8` `[584.7..597.8]` | `834.53` `[830.9..837.8]` | **`839.18`** `[833.37..842.83]` | **+86.3% vs `llama-bench` M4, +41.1% vs init** |
+| **4L `pp512` NATIVE (`Q4_K`/`Q6_K`)** | `9759.4 ± 52.1` | `5776.3` `[5743..5800]` | `6249.1` `[6241..6251]` | **`9,640.2`** `[9540..9652]` (`53.11 ms`) | **+54.3% M4 vs M3, +66.9% vs init M4** |
+| **4L `pp2048` NATIVE (`Q4_K`/`Q6_K`)** | `7476.4 ± 691.9` | n/a | `3901.2` `[3241..4075]` | **`9,646.2`** `[9636..9648]` (`212.31 ms`) | **+29.0% vs `llama-bench` M4, 2.47x M3** |
+| **4L `tg128` NATIVE (`Q4_K`/`Q6_K`)** | `450.37 ± 25.00` | `509.9` `[499.2..520.0]` | `482.15` `[446.8..498.6]` | **`669.81`** `[666.69..672.15]` | **+48.7% vs `llama-bench` M4, +31.4% vs init** |
+| **4L Batch `B=4` Q4A (`n=128`, agg)** | n/a | `1136.3` `[1133..1138]` | `1773.8` `[1630..1869]` | **`2,547.73`** `[2523..2549]` (`636.9/user`) | **2.24x vs init** |
+| **4L Batch `B=8` Q4A (`n=128`, agg)** | n/a | `1274.3` `[1264..1285]` | `3659.6` `[3655..3663]` | **`4,167.32`** `[4164..4169]` (`520.9/user`) | **+13.9% M4 vs M3, 3.27x vs init** |
+| **Kernel Q4A `M=256` (`8192x2048`)** | n/a | `1.452 ms` (`5.92 TF/s`) | `3.366 ms` (`2.55 TF/s`) | **`0.469 ms`** (**`18.33 TFLOP/s`**) | **7.18x M4 INT8 vs M3, 78.9% of 23.23 TOP/s peak** |
+| **Kernel Q4A `M=16` (`8192x2048`)** | n/a | n/a | `0.782 ms` (`0.69 TF/s`) | **`0.077 ms`** (**`6.95 TFLOP/s`**) | **10.1x M4 vs M3** |
+| **Kernel Q4A `M=4` (`8192x2048`)** | n/a | `0.125 ms` (`75.6 GB/s`) | `0.116 ms` (`81.3 GB/s`) | **`0.062 ms`** (**`151.8 GB/s`**) | **1.87x M4 vs M3 (`98.8%` spec LPDDR5X peak)** |
+| **Real Vision `448x448 -> 64 tok` (1.0 GB F16)** | n/a | `222.51 ms` `[219.2..225.3]` | `260.66 ms` `[233.6..306.9]` | **`139.00 ms`** `[135.5..151.9]` | **1.88x M4 vs M3 (-46.7%), -37.5% vs init M4** |
 | **Real Audio `5s mel -> 50 tok` (602 MB F16)** | n/a | `79.79 ms` (6s wav) | `75.61 ms` `[67.3..84.7]` | **`45.59 ms`** `[45.4..45.8]` | **1.66x M4 vs M3 (-39.7%)** |
 
 ## License and Attribution Notes
