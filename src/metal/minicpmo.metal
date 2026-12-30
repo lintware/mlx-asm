@@ -939,6 +939,189 @@ kernel void mcpo_gqa_qkv_q4a_nt1_rms(
     q4a_nt1_rms_4r(W, N, dim, X, Wn, Y, (lt * 2u + sg) * 4u, eps, lane);
 }
 
+static inline void q4k_nt1_rms_2r(
+    device const block_q4_K *W, uint N, uint K,
+    device const float *X, device const float *Wn, device float *Y,
+    uint r0, float eps, ushort lane)
+{
+    if (r0 >= N) return;
+    bool ok1 = (r0 + 1u) < N;
+    uint nb = K >> 8;
+    device const block_q4_K *w0 = W + ulong(r0) * nb;
+    device const block_q4_K *w1 = ok1 ? (w0 + nb) : w0;
+    uint j = lane >> 3;
+    uint l = (lane & 7u) * 4u;
+    float ss = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = 0u; b < nb; ++b) {
+        uint off = b * 256u + j * 64u + l;
+        device const float *xt = X + off;
+        device const float *wt = Wn + off;
+        float4 x0 = *(device const float4 *)(xt);
+        float4 x1 = *(device const float4 *)(xt + 32u);
+        ss += dot(x0, x0) + dot(x1, x1);
+        x0 *= *(device const float4 *)(wt);
+        x1 *= *(device const float4 *)(wt + 32u);
+        float s0 = (x0.x + x0.y) + (x0.z + x0.w);
+        float s1 = (x1.x + x1.y) + (x1.z + x1.w);
+        a0 += q4_k_lane_dot(w0[b], j, l, x0, x1, s0, s1);
+        if (ok1) a1 += q4_k_lane_dot(w1[b], j, l, x0, x1, s0, s1);
+    }
+    float inv = rsqrt(simd_sum(ss) / float(K) + eps);
+    a0 = simd_sum(a0) * inv;
+    a1 = simd_sum(a1) * inv;
+    if (lane == 0u) {
+        Y[r0] = a0;
+        if (ok1) Y[r0 + 1u] = a1;
+    }
+}
+
+static inline void q6k_nt1_rms_2r(
+    device const block_q6_K *W, uint N, uint K,
+    device const float *X, device const float *Wn, device float *Y,
+    uint r0, float eps, ushort lane)
+{
+    if (r0 >= N) return;
+    bool ok1 = (r0 + 1u) < N;
+    uint nb = K >> 8;
+    device const block_q6_K *w0 = W + ulong(r0) * nb;
+    device const block_q6_K *w1 = ok1 ? (w0 + nb) : w0;
+    uint ib = lane >> 4;
+    uint half_idx = (lane >> 3) & 1u;
+    uint l = (lane & 7u) * 4u;
+    float ss = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = ib; b < nb; b += 2u) {
+        uint off = b * 256u + half_idx * 128u + l;
+        device const float *xt = X + off;
+        device const float *wt = Wn + off;
+        float4 x0 = *(device const float4 *)(xt);
+        float4 x1 = *(device const float4 *)(xt + 32u);
+        float4 x2 = *(device const float4 *)(xt + 64u);
+        float4 x3 = *(device const float4 *)(xt + 96u);
+        ss += (dot(x0, x0) + dot(x1, x1)) + (dot(x2, x2) + dot(x3, x3));
+        x0 *= *(device const float4 *)(wt);
+        x1 *= *(device const float4 *)(wt + 32u);
+        x2 *= *(device const float4 *)(wt + 64u);
+        x3 *= *(device const float4 *)(wt + 96u);
+        float m0 = -32.0f * ((x0.x + x0.y) + (x0.z + x0.w));
+        float m1 = -32.0f * ((x1.x + x1.y) + (x1.z + x1.w));
+        float m2 = -32.0f * ((x2.x + x2.y) + (x2.z + x2.w));
+        float m3 = -32.0f * ((x3.x + x3.y) + (x3.z + x3.w));
+        a0 += q6_k_lane16_dot_s(w0[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+        if (ok1) a1 += q6_k_lane16_dot_s(w1[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+    }
+    float inv = rsqrt(simd_sum(ss) / float(K) + eps);
+    a0 = simd_sum(a0) * inv;
+    a1 = simd_sum(a1) * inv;
+    if (lane == 0u) {
+        Y[r0] = a0;
+        if (ok1) Y[r0 + 1u] = a1;
+    }
+}
+
+kernel void mcpo_gdn_in_proj_qk_nt1_rms(
+    constant uint *cfg [[buffer(0)]],
+    device const uchar *w_qkv [[buffer(1)]],
+    device const block_q4_K *w_gate [[buffer(2)]],
+    device const half *w_ba [[buffer(3)]],
+    device const float *X [[buffer(4)]],
+    device const float *Wn [[buffer(5)]],
+    device const float *ssm_a [[buffer(6)]],
+    device const float *ssm_dt [[buffer(7)]],
+    device float *y_qkv [[buffer(8)]],
+    device float *y_z [[buffer(9)]],
+    device float *bg_out [[buffer(10)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint qkv_dim = cfg[0];
+    uint v_dim = cfg[1];
+    uint hv = cfg[2];
+    uint dim = cfg[3];
+    float eps = as_type<float>(cfg[4]);
+    uint qkv_is_q6k = cfg[5];
+    uint ntg_ba = (hv + 3u) >> 2;
+    uint ntg_qkv = (qkv_dim + 7u) >> 3;
+    if (tg_id < ntg_ba) {
+        uint h = tg_id * 4u + sg;
+        if (h >= hv) return;
+        uint d4 = dim >> 2;
+        device const half4 *wa = (device const half4 *)(w_ba + ulong(h) * dim);
+        device const half4 *wb = (device const half4 *)(w_ba + ulong(hv + h) * dim);
+        device const float4 *x4 = (device const float4 *)X;
+        device const float4 *wn4 = (device const float4 *)Wn;
+        float ss = 0.0f, aa = 0.0f, ab = 0.0f;
+        for (uint i = lane; i < d4; i += 32u) {
+            float4 xv = x4[i];
+            ss += dot(xv, xv);
+            xv *= wn4[i];
+            aa += dot(float4(wa[i]), xv);
+            ab += dot(float4(wb[i]), xv);
+        }
+        float inv = rsqrt(simd_sum(ss) / float(dim) + eps);
+        aa = simd_sum(aa) * inv;
+        ab = simd_sum(ab) * inv;
+        if (lane == 0u) {
+            float b = sigmoid_f(ab);
+            float av = aa + ssm_dt[h];
+            float sp = av > 20.0f ? av : log(1.0f + exp(av));
+            bg_out[h] = b;
+            bg_out[hv + h] = ssm_a[h] * sp;
+        }
+    } else if (tg_id < ntg_ba + ntg_qkv) {
+        uint lt = tg_id - ntg_ba;
+        uint r0 = (lt * 4u + sg) * 2u;
+        if (qkv_is_q6k) {
+            q6k_nt1_rms_2r((device const block_q6_K *)w_qkv, qkv_dim, dim, X, Wn, y_qkv, r0, eps, lane);
+        } else {
+            q4k_nt1_rms_2r((device const block_q4_K *)w_qkv, qkv_dim, dim, X, Wn, y_qkv, r0, eps, lane);
+        }
+    } else {
+        uint lt = tg_id - ntg_ba - ntg_qkv;
+        uint r0 = (lt * 4u + sg) * 2u;
+        q4k_nt1_rms_2r(w_gate, v_dim, dim, X, Wn, y_z, r0, eps, lane);
+    }
+}
+
+kernel void mcpo_gqa_qkv_qk_nt1_rms(
+    constant uint *cfg [[buffer(0)]],
+    device const block_q4_K *w_q [[buffer(1)]],
+    device const block_q4_K *w_k [[buffer(2)]],
+    device const uchar *w_v [[buffer(3)]],
+    device const float *X [[buffer(4)]],
+    device const float *Wn [[buffer(5)]],
+    device float *y_q [[buffer(6)]],
+    device float *y_k [[buffer(7)]],
+    device float *y_v [[buffer(8)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint full_q_dim = cfg[0];
+    uint kv_dim = cfg[1];
+    uint dim = cfg[2];
+    float eps = as_type<float>(cfg[3]);
+    uint v_is_q6k = cfg[4];
+    uint ntg_q = (full_q_dim + 7u) >> 3;
+    uint ntg_k = (kv_dim + 7u) >> 3;
+    if (tg_id < ntg_q) {
+        q4k_nt1_rms_2r(w_q, full_q_dim, dim, X, Wn, y_q, (tg_id * 4u + sg) * 2u, eps, lane);
+    } else if (tg_id < ntg_q + ntg_k) {
+        uint lt = tg_id - ntg_q;
+        q4k_nt1_rms_2r(w_k, kv_dim, dim, X, Wn, y_k, (lt * 4u + sg) * 2u, eps, lane);
+    } else {
+        uint lt = tg_id - ntg_q - ntg_k;
+        uint r0 = (lt * 4u + sg) * 2u;
+        if (v_is_q6k) {
+            q6k_nt1_rms_2r((device const block_q6_K *)w_v, kv_dim, dim, X, Wn, y_v, r0, eps, lane);
+        } else {
+            q4k_nt1_rms_2r((device const block_q4_K *)w_v, kv_dim, dim, X, Wn, y_v, r0, eps, lane);
+        }
+    }
+}
+
 kernel void mcpo_gemv_q4a_nt1_rms(
     constant uint *cfg [[buffer(0)]],
     device const uchar *W [[buffer(1)]],

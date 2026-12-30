@@ -142,6 +142,7 @@ struct mcpo_metal_engine {
     char dev_name[128];
     int metal4_active;
     int metal4_i8_active;
+    int can_serial_m1;
     mcpo_weight_mode_t weight_mode;
     double load_sec;
     uint64_t weight_bytes;
@@ -216,6 +217,8 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_gemv_q4a_nt1_2r_sk4;
     id<MTLComputePipelineState> p_gdn_in_proj_q4a_nt1_rms;
     id<MTLComputePipelineState> p_gqa_qkv_q4a_nt1_rms;
+    id<MTLComputePipelineState> p_gdn_in_proj_qk_nt1_rms;
+    id<MTLComputePipelineState> p_gqa_qkv_qk_nt1_rms;
     id<MTLComputePipelineState> p_mm_q4a_nt8;
     id<MTLComputePipelineState> p_mm_q4a_nt8_32r;
     id<MTLComputePipelineState> p_gemv_q6_k[4];
@@ -1181,6 +1184,26 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                     [enc setBuffer:bg_dst offset:0 atIndex:10];
                     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (!ly->attn_qkv.is_q4a && !ly->attn_gate.is_q4a &&
+                           (ly->attn_qkv.ggml_type == GGUF_TYPE_Q4_K || ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) &&
+                           ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K && e->p_gdn_in_proj_qk_nt1_rms) {
+                    uint32_t qkv_is_q6k = (ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
+                    uint32_t gip_cfg[6] = { qkv_dim, v_dim, HV, D, eps_bits, qkv_is_q6k };
+                    uint32_t ntg = ((HV + 3u) >> 2) + ((qkv_dim + 7u) >> 3) + ((v_dim + 7u) >> 3);
+                    [enc setComputePipelineState:e->p_gdn_in_proj_qk_nt1_rms];
+                    [enc setBytes:gip_cfg length:sizeof(gip_cfg) atIndex:0];
+                    [enc setBuffer:ly->attn_qkv.buf offset:ly->attn_qkv.off atIndex:1];
+                    [enc setBuffer:ly->attn_gate.buf offset:ly->attn_gate.off atIndex:2];
+                    [enc setBuffer:ly->ba_f16.buf offset:ly->ba_f16.off atIndex:3];
+                    [enc setBuffer:e->b_x offset:0 atIndex:4];
+                    [enc setBuffer:ly->attn_norm.buf offset:ly->attn_norm.off atIndex:5];
+                    [enc setBuffer:ly->ssm_a.buf offset:ly->ssm_a.off atIndex:6];
+                    [enc setBuffer:ly->ssm_dt.buf offset:ly->ssm_dt.off atIndex:7];
+                    [enc setBuffer:e->b_qkv offset:0 atIndex:8];
+                    [enc setBuffer:e->b_z offset:0 atIndex:9];
+                    [enc setBuffer:bg_dst offset:0 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     encode_gemv_nt1_rms(e, enc, &ly->attn_qkv, e->b_x, &ly->attn_norm, e->b_qkv, qkv_dim, D, 0u, eps_bits);
                     encode_gemv_nt1_rms(e, enc, &ly->attn_gate, e->b_x, &ly->attn_norm, e->b_z, v_dim, D, 0u, eps_bits);
@@ -1466,6 +1489,25 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                     [enc setBuffer:e->b_vcur offset:0 atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (!ly->attn_q.is_q4a && !ly->attn_k.is_q4a && !ly->attn_v.is_q4a &&
+                           ly->attn_q.ggml_type == GGUF_TYPE_Q4_K && ly->attn_k.ggml_type == GGUF_TYPE_Q4_K &&
+                           (ly->attn_v.ggml_type == GGUF_TYPE_Q4_K || ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) &&
+                           e->p_gqa_qkv_qk_nt1_rms) {
+                    uint32_t v_is_q6k = (ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
+                    uint32_t gq_cfg[5] = { full_q_dim, kv_dim, D, eps_bits, v_is_q6k };
+                    uint32_t ntg = ((full_q_dim + 7u) >> 3) + 2u * ((kv_dim + 7u) >> 3);
+                    [enc setComputePipelineState:e->p_gqa_qkv_qk_nt1_rms];
+                    [enc setBytes:gq_cfg length:sizeof(gq_cfg) atIndex:0];
+                    [enc setBuffer:ly->attn_q.buf offset:ly->attn_q.off atIndex:1];
+                    [enc setBuffer:ly->attn_k.buf offset:ly->attn_k.off atIndex:2];
+                    [enc setBuffer:ly->attn_v.buf offset:ly->attn_v.off atIndex:3];
+                    [enc setBuffer:e->b_x offset:0 atIndex:4];
+                    [enc setBuffer:ly->attn_norm.buf offset:ly->attn_norm.off atIndex:5];
+                    [enc setBuffer:e->b_qfull offset:0 atIndex:6];
+                    [enc setBuffer:e->b_kcur offset:0 atIndex:7];
+                    [enc setBuffer:e->b_vcur offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     encode_gemv_nt1_rms(e, enc, &ly->attn_q, e->b_x, &ly->attn_norm, e->b_qfull, full_q_dim, D, 0u, eps_bits);
                     encode_gemv_nt1_rms(e, enc, &ly->attn_k, e->b_x, &ly->attn_norm, e->b_kcur, kv_dim, D, 0u, eps_bits);
@@ -2266,7 +2308,7 @@ static id<MTLCommandBuffer> submit_decode_cb(mcpo_metal_engine_t *e, uint32_t ba
     @autoreleasepool {
         uint32_t D = e->cfg.n_embd;
         uint32_t rb = (uint32_t)mcpo_ggml_row_bytes(e->tok_embd.ggml_type, D);
-        int use_serial = (batch_size == 1u && e->weight_mode == MCPO_W_Q4A);
+        int use_serial = (batch_size == 1u && e->can_serial_m1);
         cb = [e->queue commandBufferWithUnretainedReferences];
         if (!cb) return nil;
         id<MTLComputeCommandEncoder> enc = use_serial
@@ -2484,6 +2526,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_gemv_q4a_nt1_2r_sk4 = make_pso(e->dev, e->lib, @"mcpo_gemv_q4a_nt1_2r_sk4");
     e->p_gdn_in_proj_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q4a_nt1_rms");
     e->p_gqa_qkv_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4a_nt1_rms");
+    e->p_gdn_in_proj_qk_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_qk_nt1_rms");
+    e->p_gqa_qkv_qk_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_qk_nt1_rms");
     e->p_gemv_q6_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q6_k_nt1_rms");
     e->p_gemv_q4_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q4_k_nt1_rms");
     e->p_gemv_q8_0_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q8_0_nt1_rms");
@@ -2739,6 +2783,26 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
         mcpo_metal_destroy(e);
         return NULL;
     }
+
+    int all_fused = 1;
+    for (uint32_t l = 0; l < nl; l++) {
+        const mcpo_gpu_layer_t *ly = &e->layers[l];
+        if (ly->is_gdn) {
+            int q4a_ok = ly->attn_qkv.is_q4a && ly->attn_gate.is_q4a && e->p_gdn_in_proj_q4a_nt1_rms != nil;
+            int qk_ok = !ly->attn_qkv.is_q4a && !ly->attn_gate.is_q4a &&
+                        (ly->attn_qkv.ggml_type == GGUF_TYPE_Q4_K || ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) &&
+                        ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K && e->p_gdn_in_proj_qk_nt1_rms != nil;
+            if (!q4a_ok && !qk_ok) all_fused = 0;
+        } else {
+            int q4a_ok = ly->attn_q.is_q4a && ly->attn_k.is_q4a && ly->attn_v.is_q4a && e->p_gqa_qkv_q4a_nt1_rms != nil;
+            int qk_ok = !ly->attn_q.is_q4a && !ly->attn_k.is_q4a && !ly->attn_v.is_q4a &&
+                        ly->attn_q.ggml_type == GGUF_TYPE_Q4_K && ly->attn_k.ggml_type == GGUF_TYPE_Q4_K &&
+                        (ly->attn_v.ggml_type == GGUF_TYPE_Q4_K || ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) &&
+                        e->p_gqa_qkv_qk_nt1_rms != nil;
+            if (!q4a_ok && !qk_ok) all_fused = 0;
+        }
+    }
+    e->can_serial_m1 = all_fused;
 
     uint32_t max_t = MCPO_PF_CHUNK > e->max_batch ? MCPO_PF_CHUNK : e->max_batch;
     uint32_t D = e->cfg.n_embd;
@@ -4437,12 +4501,12 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
             b += slice_active_bytes(&ly->attn_qkv, 1u) + slice_active_bytes(&ly->attn_gate, 1u) + slice_active_bytes(&ly->ba_f16, 1u);
         }
         double fl = 2.0 * (double)n_gdn * (double)D * (double)(qkv_dim + v_dim + 2u * HV);
-        int fused_gdn_in = (e->weight_mode == MCPO_W_Q4A && e->p_gdn_in_proj_q4a_nt1_rms != nil);
+        int fused_gdn_in = e->can_serial_m1;
         double ms = time_cb_gpu_ms(e, fused_gdn_in ? 0 : 1, ^(id<MTLComputeCommandEncoder> enc) {
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
                 if (!ly->is_gdn) continue;
-                if (fused_gdn_in) {
+                if (ly->attn_qkv.is_q4a && ly->attn_gate.is_q4a && e->p_gdn_in_proj_q4a_nt1_rms) {
                     uint32_t gip_cfg[5] = { qkv_dim, v_dim, HV, D, eps_bits };
                     uint32_t ntg = ((qkv_dim + 7u) >> 3) + ((v_dim + 7u) >> 3) + ((HV + 1u) >> 1);
                     [enc setComputePipelineState:e->p_gdn_in_proj_q4a_nt1_rms];
@@ -4458,6 +4522,25 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                     [enc setBuffer:e->b_z offset:0 atIndex:9];
                     [enc setBuffer:e->b_bg offset:0 atIndex:10];
                     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (!ly->attn_qkv.is_q4a && !ly->attn_gate.is_q4a &&
+                           (ly->attn_qkv.ggml_type == GGUF_TYPE_Q4_K || ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) &&
+                           ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K && e->p_gdn_in_proj_qk_nt1_rms) {
+                    uint32_t qkv_is_q6k = (ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
+                    uint32_t gip_cfg[6] = { qkv_dim, v_dim, HV, D, eps_bits, qkv_is_q6k };
+                    uint32_t ntg = ((HV + 3u) >> 2) + ((qkv_dim + 7u) >> 3) + ((v_dim + 7u) >> 3);
+                    [enc setComputePipelineState:e->p_gdn_in_proj_qk_nt1_rms];
+                    [enc setBytes:gip_cfg length:sizeof(gip_cfg) atIndex:0];
+                    [enc setBuffer:ly->attn_qkv.buf offset:ly->attn_qkv.off atIndex:1];
+                    [enc setBuffer:ly->attn_gate.buf offset:ly->attn_gate.off atIndex:2];
+                    [enc setBuffer:ly->ba_f16.buf offset:ly->ba_f16.off atIndex:3];
+                    [enc setBuffer:e->b_x offset:0 atIndex:4];
+                    [enc setBuffer:ly->attn_norm.buf offset:ly->attn_norm.off atIndex:5];
+                    [enc setBuffer:ly->ssm_a.buf offset:ly->ssm_a.off atIndex:6];
+                    [enc setBuffer:ly->ssm_dt.buf offset:ly->ssm_dt.off atIndex:7];
+                    [enc setBuffer:e->b_qkv offset:0 atIndex:8];
+                    [enc setBuffer:e->b_z offset:0 atIndex:9];
+                    [enc setBuffer:e->b_bg offset:0 atIndex:10];
+                    [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     encode_gemv_nt1_rms(e, enc, &ly->attn_qkv, e->b_x, &ly->attn_norm, e->b_qkv, qkv_dim, D, 0u, eps_bits);
                     encode_gemv_nt1_rms(e, enc, &ly->attn_gate, e->b_x, &ly->attn_norm, e->b_z, v_dim, D, 0u, eps_bits);
@@ -4547,12 +4630,12 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
             b += slice_active_bytes(&ly->attn_q, 1u) + slice_active_bytes(&ly->attn_k, 1u) + slice_active_bytes(&ly->attn_v, 1u);
         }
         double fl = 2.0 * (double)n_gqa * (double)D * (double)(full_q_dim + 2u * kv_dim);
-        int fused_gqa_qkv = (e->weight_mode == MCPO_W_Q4A && e->p_gqa_qkv_q4a_nt1_rms != nil);
+        int fused_gqa_qkv = e->can_serial_m1;
         double ms = time_cb_gpu_ms(e, fused_gqa_qkv ? 0 : 1, ^(id<MTLComputeCommandEncoder> enc) {
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
                 if (ly->is_gdn) continue;
-                if (fused_gqa_qkv) {
+                if (ly->attn_q.is_q4a && ly->attn_k.is_q4a && ly->attn_v.is_q4a && e->p_gqa_qkv_q4a_nt1_rms) {
                     uint32_t gq_cfg[4] = { full_q_dim, kv_dim, D, eps_bits };
                     uint32_t ntg = ((full_q_dim + 7u) >> 3) + 2u * ((kv_dim + 7u) >> 3);
                     [enc setComputePipelineState:e->p_gqa_qkv_q4a_nt1_rms];
@@ -4566,6 +4649,24 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                     [enc setBuffer:e->b_kcur offset:0 atIndex:7];
                     [enc setBuffer:e->b_vcur offset:0 atIndex:8];
                     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else if (!ly->attn_q.is_q4a && !ly->attn_k.is_q4a && !ly->attn_v.is_q4a &&
+                           ly->attn_q.ggml_type == GGUF_TYPE_Q4_K && ly->attn_k.ggml_type == GGUF_TYPE_Q4_K &&
+                           (ly->attn_v.ggml_type == GGUF_TYPE_Q4_K || ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) &&
+                           e->p_gqa_qkv_qk_nt1_rms) {
+                    uint32_t v_is_q6k = (ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
+                    uint32_t gq_cfg[5] = { full_q_dim, kv_dim, D, eps_bits, v_is_q6k };
+                    uint32_t ntg = ((full_q_dim + 7u) >> 3) + 2u * ((kv_dim + 7u) >> 3);
+                    [enc setComputePipelineState:e->p_gqa_qkv_qk_nt1_rms];
+                    [enc setBytes:gq_cfg length:sizeof(gq_cfg) atIndex:0];
+                    [enc setBuffer:ly->attn_q.buf offset:ly->attn_q.off atIndex:1];
+                    [enc setBuffer:ly->attn_k.buf offset:ly->attn_k.off atIndex:2];
+                    [enc setBuffer:ly->attn_v.buf offset:ly->attn_v.off atIndex:3];
+                    [enc setBuffer:e->b_x offset:0 atIndex:4];
+                    [enc setBuffer:ly->attn_norm.buf offset:ly->attn_norm.off atIndex:5];
+                    [enc setBuffer:e->b_qfull offset:0 atIndex:6];
+                    [enc setBuffer:e->b_kcur offset:0 atIndex:7];
+                    [enc setBuffer:e->b_vcur offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     encode_gemv_nt1_rms(e, enc, &ly->attn_q, e->b_x, &ly->attn_norm, e->b_qfull, full_q_dim, D, 0u, eps_bits);
                     encode_gemv_nt1_rms(e, enc, &ly->attn_k, e->b_x, &ly->attn_norm, e->b_kcur, kv_dim, D, 0u, eps_bits);
