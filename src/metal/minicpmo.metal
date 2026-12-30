@@ -5495,6 +5495,43 @@ static inline int mcpo_router_select_slot(
     return res_id;
 }
 
+static inline int mcpo_router_select_slot_raw(
+    device const float *rl, uint n_exp, uint want_slot, ushort lane)
+{
+    float v0 = (lane +   0u < n_exp) ? rl[lane +   0u] : -INFINITY;
+    float v1 = (lane +  32u < n_exp) ? rl[lane +  32u] : -INFINITY;
+    float v2 = (lane +  64u < n_exp) ? rl[lane +  64u] : -INFINITY;
+    float v3 = (lane +  96u < n_exp) ? rl[lane +  96u] : -INFINITY;
+    float v4 = (lane + 128u < n_exp) ? rl[lane + 128u] : -INFINITY;
+    float v5 = (lane + 160u < n_exp) ? rl[lane + 160u] : -INFINITY;
+    float v6 = (lane + 192u < n_exp) ? rl[lane + 192u] : -INFINITY;
+    float v7 = (lane + 224u < n_exp) ? rl[lane + 224u] : -INFINITY;
+    int res_id = 0;
+    for (uint k = 0u; k <= want_slot; ++k) {
+        float bv = v0; int bi = int(lane + 0u);
+        if (v1 > bv) { bv = v1; bi = int(lane +  32u); }
+        if (v2 > bv) { bv = v2; bi = int(lane +  64u); }
+        if (v3 > bv) { bv = v3; bi = int(lane +  96u); }
+        if (v4 > bv) { bv = v4; bi = int(lane + 128u); }
+        if (v5 > bv) { bv = v5; bi = int(lane + 160u); }
+        if (v6 > bv) { bv = v6; bi = int(lane + 192u); }
+        if (v7 > bv) { bv = v7; bi = int(lane + 224u); }
+        float smx = simd_max(bv);
+        uint wl = ctz(uint((simd_vote::vote_t)simd_ballot(bv == smx)));
+        int wi = simd_broadcast(bi, wl);
+        if (k == want_slot) res_id = wi;
+        if (int(lane +   0u) == wi) v0 = -INFINITY;
+        if (int(lane +  32u) == wi) v1 = -INFINITY;
+        if (int(lane +  64u) == wi) v2 = -INFINITY;
+        if (int(lane +  96u) == wi) v3 = -INFINITY;
+        if (int(lane + 128u) == wi) v4 = -INFINITY;
+        if (int(lane + 160u) == wi) v5 = -INFINITY;
+        if (int(lane + 192u) == wi) v6 = -INFINITY;
+        if (int(lane + 224u) == wi) v7 = -INFINITY;
+    }
+    return res_id;
+}
+
 kernel void mcpo_router_topk(
     constant uint *cfg [[buffer(0)]],
     device const float *r_logits [[buffer(1)]],
@@ -5534,8 +5571,9 @@ kernel void mcpo_moe_gu_q4a_m1_rt_4r_sk4(
     threadgroup int s_exp;
     if (slot < topk) {
         if (sg == 0u) {
-            bool write_all = (tgpig.x == 0u && slot == 0u);
-            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            int eid = (tgpig.x == 0u && slot == 0u)
+                ? mcpo_router_select_slot(r_logits, n_exp, topk, 0u, true, top_ids, top_w, lane)
+                : mcpo_router_select_slot_raw(r_logits, n_exp, slot, lane);
             if (lane == 0u) s_exp = eid;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5621,8 +5659,9 @@ kernel void mcpo_moe_gu_q4a_m1_rt(
     threadgroup int s_exp;
     if (slot < topk) {
         if (sg == 0u) {
-            bool write_all = (tgpig.x == 0u && slot == 0u);
-            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            int eid = (tgpig.x == 0u && slot == 0u)
+                ? mcpo_router_select_slot(r_logits, n_exp, topk, 0u, true, top_ids, top_w, lane)
+                : mcpo_router_select_slot_raw(r_logits, n_exp, slot, lane);
             if (lane == 0u) s_exp = eid;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5704,8 +5743,9 @@ kernel void mcpo_moe_gu_q4_k_m1_rt(
     threadgroup int s_exp;
     if (slot < topk) {
         if (sg == 0u) {
-            bool write_all = (tgpig.x == 0u && slot == 0u);
-            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            int eid = (tgpig.x == 0u && slot == 0u)
+                ? mcpo_router_select_slot(r_logits, n_exp, topk, 0u, true, top_ids, top_w, lane)
+                : mcpo_router_select_slot_raw(r_logits, n_exp, slot, lane);
             if (lane == 0u) s_exp = eid;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -5801,8 +5841,9 @@ kernel void mcpo_moe_gu_q8_0_m1_rt(
     threadgroup int s_exp;
     if (slot < topk) {
         if (sg == 0u) {
-            bool write_all = (tgpig.x == 0u && slot == 0u);
-            int eid = mcpo_router_select_slot(r_logits, n_exp, topk, slot, write_all, top_ids, top_w, lane);
+            int eid = (tgpig.x == 0u && slot == 0u)
+                ? mcpo_router_select_slot(r_logits, n_exp, topk, 0u, true, top_ids, top_w, lane)
+                : mcpo_router_select_slot_raw(r_logits, n_exp, slot, lane);
             if (lane == 0u) s_exp = eid;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
