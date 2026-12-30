@@ -1490,7 +1490,7 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
             uint32_t n_kv_1 = pos0 + 1u;
             uint32_t n_splits_1 = e->metal4_active
                 ? ((n_kv_1 > 512u) ? 4u : ((n_kv_1 > 256u) ? 2u : 1u))
-                : ((n_kv_1 > 512u) ? MCPO_GQA_MAX_SPLITS : ((n_kv_1 > 256u) ? 4u : 1u));
+                : ((n_kv_1 > 1024u) ? MCPO_GQA_MAX_SPLITS : ((n_kv_1 > 768u) ? 4u : 1u));
             int use_fused_qk_gqa = (n_tok == 1u && n_splits_1 == 1u && cfg->head_dim == 256u &&
                                     cfg->rope_dim <= 256u && e->p_gqa_qk_1s_256_16sg != nil &&
                                     e->p_gqa_qk_1s_256_8sg != nil);
