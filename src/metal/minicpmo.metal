@@ -715,6 +715,80 @@ kernel void mcpo_gemv_q4a_nt1_sk4_t(
 template [[host_name("mcpo_gemv_q4a_nt1_4r_sk4")]] kernel void mcpo_gemv_q4a_nt1_sk4_t<4u>(constant uint*, device const uchar*, device const float*, device float*, uint, ushort, ushort);
 template [[host_name("mcpo_gemv_q4a_nt1_2r_sk4")]] kernel void mcpo_gemv_q4a_nt1_sk4_t<2u>(constant uint*, device const uchar*, device const float*, device float*, uint, ushort, ushort);
 
+kernel void mcpo_ssm_out_q4_k_nt1(
+    constant uint *cfg [[buffer(0)]],
+    device const block_q4_K *W [[buffer(1)]],
+    device const float *X [[buffer(2)]],
+    device float *Y [[buffer(3)]],
+    device const float *gdn_rms [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint N = cfg[0];
+    uint K = cfg[1];
+    uint add_res = cfg[2];
+    float eps = as_type<float>(cfg[3]);
+    uint r0 = (tg_id * 2u + sg) * 2u;
+    if (r0 >= N) return;
+    bool ok1 = (r0 + 1u) < N;
+    uint nb = K >> 8;
+    device const block_q4_K *w0 = W + ulong(r0) * nb;
+    device const block_q4_K *w1 = ok1 ? (w0 + nb) : w0;
+    device const float4 *rms4 = (device const float4 *)gdn_rms;
+    uint ib = lane >> 3;
+    uint j = (lane >> 1) & 3u;
+    uint l = (lane & 1u) * 16u;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = ib; b < nb; b += 4u) {
+        uint head = (b << 1) | ((lane >> 2) & 1u);
+        uint ri = head * 8u + (lane & 3u) * 2u;
+        float4 rs = rms4[ri] + rms4[ri + 1u];
+        float ss = (rs.x + rs.y) + (rs.z + rs.w);
+        ss += simd_shuffle_xor(ss, 1u);
+        ss += simd_shuffle_xor(ss, 2u);
+        float inv = rsqrt(ss / 128.0f + eps);
+        device const float *xt = X + b * 256u + j * 64u + l;
+        uint4 qa = *(device const uint4 *)(w0[b].qs + j * 32u + l);
+        uint4 qb = *(device const uint4 *)(w1[b].qs + j * 32u + l);
+        float s0 = 0.0f, s1 = 0.0f;
+        float d0_0 = 0.0f, d1_0 = 0.0f, d0_1 = 0.0f, d1_1 = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            float4 x0 = *(device const float4 *)(xt + c * 4u);
+            float4 x1 = *(device const float4 *)(xt + 32u + c * 4u);
+            s0 += (x0.x + x0.y) + (x0.z + x0.w);
+            s1 += (x1.x + x1.y) + (x1.z + x1.w);
+            uchar4 q0 = as_type<uchar4>(qa[c]);
+            d0_0 += dot(float4(q0 & 0x0Fu), x0);
+            d1_0 += dot(float4(q0 >> 4), x1);
+            if (ok1) {
+                uchar4 q1 = as_type<uchar4>(qb[c]);
+                d0_1 += dot(float4(q1 & 0x0Fu), x0);
+                d1_1 += dot(float4(q1 >> 4), x1);
+            }
+        }
+        float d1, m1, d2, m2;
+        q4_k_scales(w0[b], j, d1, m1, d2, m2);
+        a0 = fma(fma(d1, d0_0, fma(-m1, s0, fma(d2, d1_0, -m2 * s1))), inv, a0);
+        if (ok1) {
+            q4_k_scales(w1[b], j, d1, m1, d2, m2);
+            a1 = fma(fma(d1, d0_1, fma(-m1, s0, fma(d2, d1_1, -m2 * s1))), inv, a1);
+        }
+    }
+    a0 = simd_sum(a0);
+    a1 = simd_sum(a1);
+    if (lane == 0u) {
+        if (add_res) {
+            Y[r0] += a0;
+            if (ok1) Y[r0 + 1u] += a1;
+        } else {
+            Y[r0] = a0;
+            if (ok1) Y[r0 + 1u] = a1;
+        }
+    }
+}
+
 kernel void mcpo_ssm_out_q6_k_nt1(
     constant uint *cfg [[buffer(0)]],
     device const block_q6_K *W [[buffer(1)]],

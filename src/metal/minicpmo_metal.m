@@ -259,6 +259,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_ssm_out_q4a_nt1;
     id<MTLComputePipelineState> p_ssm_out_q4a_nt1_4r_sk4;
     id<MTLComputePipelineState> p_ssm_out_q4a_nt1_2r_sk4;
+    id<MTLComputePipelineState> p_ssm_out_q4_k_nt1;
     id<MTLComputePipelineState> p_ssm_out_q6_k_nt1;
     id<MTLComputePipelineState> p_gdn_rec_pf128;
     id<MTLComputePipelineState> p_gdn_rec_pf128_8r;
@@ -1301,7 +1302,10 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             } else {
             int use_fused_gdn = (SD == 128u && n_tok == 1u && n_seqs == 1u &&
-                                 (ly->ssm_out.is_q4a || ly->ssm_out.ggml_type == GGUF_TYPE_Q6_K));
+                                 (ly->ssm_out.is_q4a ||
+                                  ly->ssm_out.ggml_type == GGUF_TYPE_Q6_K ||
+                                  (ly->ssm_out.ggml_type == GGUF_TYPE_Q4_K && (v_dim & 255u) == 0u &&
+                                   e->p_ssm_out_q4_k_nt1 != nil)));
             int use_fused_conv_rec = use_fused_gdn && cfg->ssm_conv_kernel == 4u &&
                                      e->p_gdn_conv_rec_dec128_fused != nil && ly->conv_state_alt != nil;
             if (!use_fused_conv_rec) {
@@ -1407,6 +1411,16 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                     [enc setBuffer:e->b_gdn_rms offset:0 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((D + rtg - 1u) / rtg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (!ly->ssm_out.is_q4a && ly->ssm_out.ggml_type == GGUF_TYPE_Q4_K &&
+                           (v_dim & 255u) == 0u && e->p_ssm_out_q4_k_nt1) {
+                    [enc setComputePipelineState:e->p_ssm_out_q4_k_nt1];
+                    [enc setBytes:so_cfg length:sizeof(so_cfg) atIndex:0];
+                    [enc setBuffer:ly->ssm_out.buf offset:ly->ssm_out.off atIndex:1];
+                    [enc setBuffer:e->b_gdn_raw offset:0 atIndex:2];
+                    [enc setBuffer:e->b_x offset:0 atIndex:3];
+                    [enc setBuffer:e->b_gdn_rms offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 } else {
                     id<MTLComputePipelineState> p_so = ly->ssm_out.is_q4a ? e->p_ssm_out_q4a_nt1 : e->p_ssm_out_q6_k_nt1;
                     [enc setComputePipelineState:p_so];
@@ -2565,6 +2579,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_ssm_out_q4a_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1");
     e->p_ssm_out_q4a_nt1_4r_sk4 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1_4r_sk4");
     e->p_ssm_out_q4a_nt1_2r_sk4 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1_2r_sk4");
+    e->p_ssm_out_q4_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4_k_nt1");
     e->p_ssm_out_q6_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q6_k_nt1");
     e->p_gdn_rec_pf128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128");
     e->p_gdn_rec_pf128_8r = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128_8r");
@@ -4608,6 +4623,15 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                     [enc setBuffer:e->b_x offset:0 atIndex:3];
                     [enc setBuffer:e->b_gdn_rms offset:0 atIndex:4];
                     [enc dispatchThreadgroups:MTLSizeMake((D + rtg - 1u) / rtg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (!ly->ssm_out.is_q4a && ly->ssm_out.ggml_type == GGUF_TYPE_Q4_K &&
+                           (v_dim & 255u) == 0u && e->p_ssm_out_q4_k_nt1) {
+                    [enc setComputePipelineState:e->p_ssm_out_q4_k_nt1];
+                    [enc setBytes:so_cfg length:sizeof(so_cfg) atIndex:0];
+                    [enc setBuffer:ly->ssm_out.buf offset:ly->ssm_out.off atIndex:1];
+                    [enc setBuffer:e->b_gdn_raw offset:0 atIndex:2];
+                    [enc setBuffer:e->b_x offset:0 atIndex:3];
+                    [enc setBuffer:e->b_gdn_rms offset:0 atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 } else {
                     id<MTLComputePipelineState> p_so = ly->ssm_out.is_q4a ? e->p_ssm_out_q4a_nt1 : e->p_ssm_out_q6_k_nt1;
                     [enc setComputePipelineState:p_so];
