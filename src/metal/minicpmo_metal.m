@@ -297,7 +297,9 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_moe_gu_bf16;
     id<MTLComputePipelineState> p_moe_gu_f32;
     id<MTLComputePipelineState> p_moe_dn_q6_k;
+    id<MTLComputePipelineState> p_moe_dn_q6_k_e3;
     id<MTLComputePipelineState> p_moe_dn_q4_k;
+    id<MTLComputePipelineState> p_moe_dn_q4_k_e3;
     id<MTLComputePipelineState> p_moe_dn_q8_0;
     id<MTLComputePipelineState> p_moe_dn_q4a;
     id<MTLComputePipelineState> p_moe_dn_q4a_e3;
@@ -2151,8 +2153,14 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 if (e->p_moe_dn_q4a_e3) { p_dn = e->p_moe_dn_q4a_e3; dn_tg = 96u; }
                 else { p_dn = e->p_moe_dn_q4a; dn_tg = 64u; }
             }
-            else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K) { p_dn = e->p_moe_dn_q6_k; dn_tg = 64u; }
-            else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q4_K) p_dn = e->p_moe_dn_q4_k;
+            else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K) {
+                if (e->p_moe_dn_q6_k_e3) { p_dn = e->p_moe_dn_q6_k_e3; dn_tg = 96u; }
+                else { p_dn = e->p_moe_dn_q6_k; dn_tg = 64u; }
+            }
+            else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q4_K) {
+                if (e->p_moe_dn_q4_k_e3) { p_dn = e->p_moe_dn_q4_k_e3; dn_tg = 96u; }
+                else { p_dn = e->p_moe_dn_q4_k; }
+            }
             else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q8_0) p_dn = e->p_moe_dn_q8_0;
             else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_F32) p_dn = e->p_moe_dn_f32;
             else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_BF16) p_dn = e->p_moe_dn_bf16;
@@ -2617,7 +2625,9 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_moe_gu_bf16 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_bf16");
     e->p_moe_gu_f32 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_f32");
     e->p_moe_dn_q6_k = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q6_k");
+    e->p_moe_dn_q6_k_e3 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q6_k_e3");
     e->p_moe_dn_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4_k");
+    e->p_moe_dn_q4_k_e3 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4_k_e3");
     e->p_moe_dn_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q8_0");
     e->p_moe_dn_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4a");
     e->p_moe_dn_q4a_e3 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4a_e3");
@@ -4824,8 +4834,10 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
             uint32_t dn_cfg[3] = { D, n_ff, topk };
             for (uint32_t l = 0; l < nl; l++) {
                 mcpo_gpu_layer_t *ly = &e->layers[l];
-                id<MTLComputePipelineState> p_dn = ly->ffn_down_exps.is_q4a ? e->p_moe_dn_q4a_e3 : e->p_moe_dn_q6_k;
-                uint32_t dn_tg = ly->ffn_down_exps.is_q4a ? 96u : 64u;
+                id<MTLComputePipelineState> p_dn = ly->ffn_down_exps.is_q4a
+                    ? e->p_moe_dn_q4a_e3
+                    : (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K ? e->p_moe_dn_q6_k_e3 : e->p_moe_dn_q4_k_e3);
+                uint32_t dn_tg = 96u;
                 [enc setComputePipelineState:p_dn];
                 [enc setBytes:dn_cfg length:sizeof(dn_cfg) atIndex:0];
                 [enc setBuffer:ly->ffn_down_exps.buf offset:ly->ffn_down_exps.off atIndex:1];

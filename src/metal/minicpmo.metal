@@ -6437,6 +6437,183 @@ kernel void mcpo_moe_dn_add_q6_k(
     }
 }
 
+kernel void mcpo_moe_dn_add_q6_k_e3(
+    constant uint *cfg [[buffer(0)]],
+    device const block_q6_K *w_dn_exps [[buffer(1)]],
+    device const block_q6_K *w_dn_sh [[buffer(2)]],
+    device const float *moe_act [[buffer(3)]],
+    device const int *top_ids [[buffer(4)]],
+    device const float *top_w [[buffer(5)]],
+    device float *res [[buffer(6)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint dim = cfg[0];
+    uint n_ff = cfg[1];
+    uint topk = cfg[2];
+    uint n_slots = topk + 1u;
+    uint nb = n_ff >> 8;
+    uint r0 = tgpig.x * 4u;
+    uint tok = tgpig.y;
+    if (r0 >= dim) return;
+    bool ok1 = (r0 + 1u) < dim;
+    bool ok2 = (r0 + 2u) < dim;
+    bool ok3 = (r0 + 3u) < dim;
+
+    uint ib = lane >> 4;
+    uint half_idx = (lane >> 3) & 1u;
+    uint l = (lane & 7u) * 4u;
+    device const int *ids = top_ids + ulong(tok) * topk;
+    device const float *ws = top_w + ulong(tok) * n_slots;
+    float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+
+    for (uint s = sg; s < n_slots; s += 3u) {
+        float wgt = ws[s];
+        device const float *xt = moe_act + (ulong(tok) * n_slots + s) * n_ff;
+        device const block_q6_K *wb = (s < topk) ? (w_dn_exps + ulong(ids[s]) * dim * nb) : w_dn_sh;
+        device const block_q6_K *w0 = wb + ulong(r0) * nb;
+        device const block_q6_K *w1 = ok1 ? (w0 + nb) : w0;
+        device const block_q6_K *w2 = ok2 ? (w0 + 2u * nb) : w0;
+        device const block_q6_K *w3 = ok3 ? (w0 + 3u * nb) : w0;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint b = ib; b < nb; b += 2u) {
+            device const float *xp = xt + b * 256u + half_idx * 128u + l;
+            float4 x0 = *(device const float4 *)(xp);
+            float4 x1 = *(device const float4 *)(xp + 32u);
+            float4 x2 = *(device const float4 *)(xp + 64u);
+            float4 x3 = *(device const float4 *)(xp + 96u);
+            float m0 = -32.0f * ((x0.x + x0.y) + (x0.z + x0.w));
+            float m1 = -32.0f * ((x1.x + x1.y) + (x1.z + x1.w));
+            float m2 = -32.0f * ((x2.x + x2.y) + (x2.z + x2.w));
+            float m3 = -32.0f * ((x3.x + x3.y) + (x3.z + x3.w));
+            a0 += q6_k_lane16_dot_s(w0[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            if (ok1) a1 += q6_k_lane16_dot_s(w1[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            if (ok2) a2 += q6_k_lane16_dot_s(w2[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+            if (ok3) a3 += q6_k_lane16_dot_s(w3[b], half_idx, l, x0, x1, x2, x3, m0, m1, m2, m3);
+        }
+        tot0 = fma(a0, wgt, tot0);
+        tot1 = fma(a1, wgt, tot1);
+        tot2 = fma(a2, wgt, tot2);
+        tot3 = fma(a3, wgt, tot3);
+    }
+    threadgroup float red[3][4];
+    tot0 = simd_sum(tot0); tot1 = simd_sum(tot1); tot2 = simd_sum(tot2); tot3 = simd_sum(tot3);
+    if (lane == 0u) {
+        red[sg][0] = tot0; red[sg][1] = tot1; red[sg][2] = tot2; red[sg][3] = tot3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 4u && (r0 + lane) < dim) {
+        res[ulong(tok) * dim + r0 + lane] += (red[0][lane] + red[1][lane]) + red[2][lane];
+    }
+}
+
+kernel void mcpo_moe_dn_add_q4_k_e3(
+    constant uint *cfg [[buffer(0)]],
+    device const block_q4_K *w_dn_exps [[buffer(1)]],
+    device const block_q4_K *w_dn_sh [[buffer(2)]],
+    device const float *moe_act [[buffer(3)]],
+    device const int *top_ids [[buffer(4)]],
+    device const float *top_w [[buffer(5)]],
+    device float *res [[buffer(6)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint dim = cfg[0];
+    uint n_ff = cfg[1];
+    uint topk = cfg[2];
+    uint n_slots = topk + 1u;
+    uint nb = n_ff >> 8;
+    uint r0 = tgpig.x * 4u;
+    uint tok = tgpig.y;
+    if (r0 >= dim) return;
+    bool ok1 = (r0 + 1u) < dim;
+    bool ok2 = (r0 + 2u) < dim;
+    bool ok3 = (r0 + 3u) < dim;
+
+    uint ib = lane >> 4;
+    uint j = (lane >> 2) & 3u;
+    uint l = (lane & 3u) * 8u;
+    device const int *ids = top_ids + ulong(tok) * topk;
+    device const float *ws = top_w + ulong(tok) * n_slots;
+    float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+
+    for (uint s = sg; s < n_slots; s += 3u) {
+        float wgt = ws[s];
+        device const float *xt = moe_act + (ulong(tok) * n_slots + s) * n_ff;
+        device const block_q4_K *wb = (s < topk) ? (w_dn_exps + ulong(ids[s]) * dim * nb) : w_dn_sh;
+        device const block_q4_K *w0 = wb + ulong(r0) * nb;
+        device const block_q4_K *w1 = ok1 ? (w0 + nb) : w0;
+        device const block_q4_K *w2 = ok2 ? (w0 + 2u * nb) : w0;
+        device const block_q4_K *w3 = ok3 ? (w0 + 3u * nb) : w0;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint b = ib; b < nb; b += 2u) {
+            device const float *xp = xt + b * 256u + j * 64u + l;
+            uint2 q0 = *(device const uint2 *)(w0[b].qs + j * 32u + l);
+            uint2 q1 = *(device const uint2 *)(w1[b].qs + j * 32u + l);
+            uint2 q2 = *(device const uint2 *)(w2[b].qs + j * 32u + l);
+            uint2 q3 = *(device const uint2 *)(w3[b].qs + j * 32u + l);
+            float s0 = 0.0f, s1 = 0.0f;
+            float d0_0 = 0.0f, d1_0 = 0.0f, d0_1 = 0.0f, d1_1 = 0.0f;
+            float d0_2 = 0.0f, d1_2 = 0.0f, d0_3 = 0.0f, d1_3 = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < 2u; ++c) {
+                float4 x0 = *(device const float4 *)(xp + c * 4u);
+                float4 x1 = *(device const float4 *)(xp + 32u + c * 4u);
+                s0 += (x0.x + x0.y) + (x0.z + x0.w);
+                s1 += (x1.x + x1.y) + (x1.z + x1.w);
+                uchar4 b0 = as_type<uchar4>(q0[c]);
+                d0_0 += dot(float4(b0 & 0x0Fu), x0);
+                d1_0 += dot(float4(b0 >> 4), x1);
+                if (ok1) {
+                    uchar4 b1 = as_type<uchar4>(q1[c]);
+                    d0_1 += dot(float4(b1 & 0x0Fu), x0);
+                    d1_1 += dot(float4(b1 >> 4), x1);
+                }
+                if (ok2) {
+                    uchar4 b2 = as_type<uchar4>(q2[c]);
+                    d0_2 += dot(float4(b2 & 0x0Fu), x0);
+                    d1_2 += dot(float4(b2 >> 4), x1);
+                }
+                if (ok3) {
+                    uchar4 b3 = as_type<uchar4>(q3[c]);
+                    d0_3 += dot(float4(b3 & 0x0Fu), x0);
+                    d1_3 += dot(float4(b3 >> 4), x1);
+                }
+            }
+            float d1, m1, d2, m2;
+            q4_k_scales(w0[b], j, d1, m1, d2, m2);
+            a0 += fma(d1, d0_0, fma(-m1, s0, fma(d2, d1_0, -m2 * s1)));
+            if (ok1) {
+                q4_k_scales(w1[b], j, d1, m1, d2, m2);
+                a1 += fma(d1, d0_1, fma(-m1, s0, fma(d2, d1_1, -m2 * s1)));
+            }
+            if (ok2) {
+                q4_k_scales(w2[b], j, d1, m1, d2, m2);
+                a2 += fma(d1, d0_2, fma(-m1, s0, fma(d2, d1_2, -m2 * s1)));
+            }
+            if (ok3) {
+                q4_k_scales(w3[b], j, d1, m1, d2, m2);
+                a3 += fma(d1, d0_3, fma(-m1, s0, fma(d2, d1_3, -m2 * s1)));
+            }
+        }
+        tot0 = fma(a0, wgt, tot0);
+        tot1 = fma(a1, wgt, tot1);
+        tot2 = fma(a2, wgt, tot2);
+        tot3 = fma(a3, wgt, tot3);
+    }
+    threadgroup float red[3][4];
+    tot0 = simd_sum(tot0); tot1 = simd_sum(tot1); tot2 = simd_sum(tot2); tot3 = simd_sum(tot3);
+    if (lane == 0u) {
+        red[sg][0] = tot0; red[sg][1] = tot1; red[sg][2] = tot2; red[sg][3] = tot3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane < 4u && (r0 + lane) < dim) {
+        res[ulong(tok) * dim + r0 + lane] += (red[0][lane] + red[1][lane]) + red[2][lane];
+    }
+}
+
 kernel void mcpo_moe_dn_add_q4_k(
     constant uint *cfg [[buffer(0)]],
     device const block_q4_K *w_dn_exps [[buffer(1)]],
