@@ -400,7 +400,9 @@ static void rset_init_once(mcpo_metal_engine_t *e)
                 [allocs addObject:b];
             }
         }
-        if (e->weight_mode != MCPO_W_Q4A) {
+        const char *eager = getenv("MCPO_EAGER_RESIDENCY");
+        int pin_mmap = (eager && atoi(eager) > 0);
+        if (pin_mmap && e->weight_mode != MCPO_W_Q4A) {
             for (int i = 0; i < e->llm_wins.n_windows; i++) {
                 id<MTLBuffer> b = e->llm_wins.win_buf[i];
                 if (!b) continue;
@@ -411,7 +413,7 @@ static void rset_init_once(mcpo_metal_engine_t *e)
                 }
             }
         }
-        if (e->vision) {
+        if (pin_mmap && e->vision) {
             for (int i = 0; i < e->vision->wins.n_windows; i++) {
                 id<MTLBuffer> b = e->vision->wins.win_buf[i];
                 if (!b) continue;
@@ -422,7 +424,7 @@ static void rset_init_once(mcpo_metal_engine_t *e)
                 }
             }
         }
-        if (e->audio) {
+        if (pin_mmap && e->audio) {
             for (int i = 0; i < e->audio->wins.n_windows; i++) {
                 id<MTLBuffer> b = e->audio->wins.win_buf[i];
                 if (!b) continue;
