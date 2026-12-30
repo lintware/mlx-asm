@@ -3308,6 +3308,114 @@ kernel void mcpo_gdn_conv_l2_prefill(
     }
 }
 
+static inline float4 gdn_conv4_step(
+    uint c0,
+    device const float *qkv_in,
+    device const float *w_conv,
+    device const float *conv_src,
+    device float *conv_dst,
+    bool do_write)
+{
+    device const float4 *wc = (device const float4 *)(w_conv + ulong(c0) * 4ul);
+    float4 wa = wc[0], wb = wc[1], wd = wc[2], we = wc[3];
+    float4 w0 = float4(wa.x, wb.x, wd.x, we.x);
+    float4 w1 = float4(wa.y, wb.y, wd.y, we.y);
+    float4 w2 = float4(wa.z, wb.z, wd.z, we.z);
+    float4 w3 = float4(wa.w, wb.w, wd.w, we.w);
+    device const float4 *cs4 = (device const float4 *)(conv_src + ulong(c0) * 3ul);
+    float4 s0 = cs4[0], s1 = cs4[1], s2 = cs4[2];
+    float4 h0 = float4(s0.x, s0.w, s1.z, s2.y);
+    float4 h1 = float4(s0.y, s1.x, s1.w, s2.z);
+    float4 h2 = float4(s0.z, s1.y, s2.x, s2.w);
+    float4 x = *(device const float4 *)(qkv_in + c0);
+    float4 acc = fma(h0, w0, fma(h1, w1, fma(h2, w2, x * w3)));
+    if (do_write) {
+        device float4 *cd4 = (device float4 *)(conv_dst + ulong(c0) * 3ul);
+        cd4[0] = float4(h1.x, h2.x, x.x, h1.y);
+        cd4[1] = float4(h2.y, x.y, h1.z, h2.z);
+        cd4[2] = float4(x.z, h1.w, h2.w, x.w);
+    }
+    return acc / (1.0f + exp(-acc));
+}
+
+kernel void mcpo_gdn_conv_rec_dec128_fused(
+    constant uint *cfg [[buffer(0)]],
+    device const float *qkv_in [[buffer(1)]],
+    device const float *w_conv [[buffer(2)]],
+    device const float *conv_src [[buffer(3)]],
+    device float *conv_dst [[buffer(4)]],
+    device const float *bg [[buffer(5)]],
+    device half *ssm_state [[buffer(6)]],
+    device const float *w_snorm [[buffer(7)]],
+    device const float *z [[buffer(8)]],
+    device float *gdn_raw [[buffer(9)]],
+    device float *gdn_rms [[buffer(10)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint hk = cfg[0];
+    uint hv = cfg[1];
+    uint tiled = cfg[4];
+    float eps = as_type<float>(cfg[5]);
+    uint row0 = tgpig.x * 4u;
+    uint row = row0 + sg;
+    uint head = tgpig.y;
+    if (head >= hv) return;
+    uint kh = tiled ? (head % hk) : (head / (hv / hk));
+    bool write_qk = (tgpig.x == 0u) && (tiled ? (head < hk) : ((head % (hv / hk)) == 0u));
+
+    ulong st_base = ulong(head) * 16384ul + ulong(row) * 128ul;
+    device half4 *s4 = (device half4 *)(ssm_state + st_base);
+    float4 ls = float4(s4[lane]);
+
+    threadgroup float4 tq[32];
+    threadgroup float4 tk[32];
+    threadgroup float tv[4];
+    if (sg == 0u) {
+        float4 sv = gdn_conv4_step(kh * 128u + lane * 4u, qkv_in, w_conv, conv_src, conv_dst, write_qk);
+        sv *= rsqrt(simd_sum(dot(sv, sv)) + eps);
+        tq[lane] = sv;
+    } else if (sg == 1u) {
+        float4 sv = gdn_conv4_step((hk + kh) * 128u + lane * 4u, qkv_in, w_conv, conv_src, conv_dst, write_qk);
+        sv *= rsqrt(simd_sum(dot(sv, sv)) + eps);
+        tk[lane] = sv;
+    } else if (sg == 2u) {
+        if (tgpig.x == 0u) {
+            float4 sv = gdn_conv4_step((2u * hk + head) * 128u + lane * 4u, qkv_in, w_conv, conv_src, conv_dst, true);
+            if (lane == 0u) {
+                tv[0] = sv.x; tv[1] = sv.y; tv[2] = sv.z; tv[3] = sv.w;
+            }
+        } else if (lane == 0u) {
+            float4 sv = gdn_conv4_step((2u * hk + head) * 128u + row0, qkv_in, w_conv, conv_src, conv_dst, false);
+            tv[0] = sv.x; tv[1] = sv.y; tv[2] = sv.z; tv[3] = sv.w;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float beta = bg[head];
+    float g_exp = exp(bg[hv + head]);
+    float v_r = tv[sg];
+    float4 kv = tk[lane];
+    float4 qv = tq[lane];
+
+    ls *= g_exp;
+    float s_k = simd_sum(dot(ls, kv));
+    ls = fma(kv, (v_r - s_k) * beta, ls);
+    float y = simd_sum(dot(ls, qv)) * rsqrt(128.0f);
+    s4[lane] = half4(ls);
+    if (lane == 0u) {
+        ulong out_idx = ulong(head) * 128ul + row;
+        gdn_raw[out_idx] = y * w_snorm[row] * silu_f(z[out_idx]);
+        tv[sg] = y * y;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        gdn_rms[ulong(head) * 32ul + tgpig.x] = (tv[0] + tv[1]) + (tv[2] + tv[3]);
+    }
+}
+
 kernel void mcpo_gdn_rec_dec128_fused(
     constant uint *cfg [[buffer(0)]],
     device const float *conv_out [[buffer(1)]],
