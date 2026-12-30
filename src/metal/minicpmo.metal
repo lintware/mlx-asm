@@ -8690,6 +8690,41 @@ kernel void mcpo_layernorm_f32(
     device const float4 *b4 = (device const float4 *)b;
     device float4 *o4 = (device float4 *)(out + ulong(row) * dim);
     uint n4 = dim >> 2;
+    threadgroup float pm[4];
+    threadgroup float pv[4];
+
+    if (n4 <= 512u) {
+        float4 vx[4];
+        uint cnt = 0u;
+        float sm = 0.0f;
+        for (uint i = tid; i < n4; i += 128u) {
+            float4 v = x4[i];
+            vx[cnt++] = v;
+            sm += (v.x + v.y) + (v.z + v.w);
+        }
+        sm = simd_sum(sm);
+        if (lane == 0u) pm[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = ((pm[0] + pm[1]) + (pm[2] + pm[3])) / float(dim);
+
+        float sv = 0.0f;
+        for (uint k = 0u; k < cnt; ++k) {
+            float4 d = vx[k] - mean;
+            vx[k] = d;
+            sv += dot(d, d);
+        }
+        sv = simd_sum(sv);
+        if (lane == 0u) pv[sg] = sv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt(((pv[0] + pv[1]) + (pv[2] + pv[3])) / float(dim) + eps);
+
+        uint idx = tid;
+        for (uint k = 0u; k < cnt; ++k) {
+            o4[idx] = vx[k] * inv * w4[idx] + b4[idx];
+            idx += 128u;
+        }
+        return;
+    }
 
     float sm = 0.0f;
     for (uint i = tid; i < n4; i += 128u) {
@@ -8697,8 +8732,6 @@ kernel void mcpo_layernorm_f32(
         sm += (v.x + v.y) + (v.z + v.w);
     }
     sm = simd_sum(sm);
-    threadgroup float pm[4];
-    threadgroup float pv[4];
     if (lane == 0u) pm[sg] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = ((pm[0] + pm[1]) + (pm[2] + pm[3])) / float(dim);
@@ -8749,11 +8782,25 @@ kernel void mcpo_sdpa_bidir_tc(
     threadgroup float row_l[4][8];
     threadgroup float row_a[4][8];
 
-    for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
-        uint r = idx / 80u;
-        uint c = idx % 80u;
-        uint gr = q0 + r;
-        sq[idx] = (gr < seq && c < hd) ? half(q[ulong(gr) * dim + h * hd + c]) : 0.0h;
+    bool vec4 = ((hd & 3u) == 0u) && ((dim & 3u) == 0u);
+    uint rl = tid >> 2;
+    uint q4 = tid & 3u;
+    if (vec4) {
+        uint gr = q0 + rl;
+        #pragma unroll
+        for (uint it = 0u; it < 5u; ++it) {
+            uint c = (q4 + it * 4u) * 4u;
+            *(threadgroup half4 *)(sq + rl * 80u + c) = (gr < seq && c < hd)
+                ? half4(*(device const float4 *)(q + ulong(gr) * dim + h * hd + c))
+                : half4(0.0h);
+        }
+    } else {
+        for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
+            uint r = idx / 80u;
+            uint c = idx % 80u;
+            uint gr = q0 + r;
+            sq[idx] = (gr < seq && c < hd) ? half(q[ulong(gr) * dim + h * hd + c]) : 0.0h;
+        }
     }
     if (lane < 8u) {
         row_m[sg][lane] = -1e30f;
@@ -8767,10 +8814,20 @@ kernel void mcpo_sdpa_bidir_tc(
 
     for (uint t0 = 0u; t0 < seq; t0 += 32u) {
         uint tn = min(32u, seq - t0);
-        for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
-            uint r = idx / 80u;
-            uint c = idx % 80u;
-            skv[idx] = (r < tn && c < hd) ? half(k[ulong(t0 + r) * dim + h * hd + c]) : 0.0h;
+        if (vec4) {
+            #pragma unroll
+            for (uint it = 0u; it < 5u; ++it) {
+                uint c = (q4 + it * 4u) * 4u;
+                *(threadgroup half4 *)(skv + rl * 80u + c) = (rl < tn && c < hd)
+                    ? half4(*(device const float4 *)(k + ulong(t0 + rl) * dim + h * hd + c))
+                    : half4(0.0h);
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
+                uint r = idx / 80u;
+                uint c = idx % 80u;
+                skv[idx] = (r < tn && c < hd) ? half(k[ulong(t0 + r) * dim + h * hd + c]) : 0.0h;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -8824,10 +8881,20 @@ kernel void mcpo_sdpa_bidir_tc(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
-            uint r = idx / 80u;
-            uint c = idx % 80u;
-            skv[idx] = (r < tn && c < hd) ? half(v[ulong(t0 + r) * dim + h * hd + c]) : 0.0h;
+        if (vec4) {
+            #pragma unroll
+            for (uint it = 0u; it < 5u; ++it) {
+                uint c = (q4 + it * 4u) * 4u;
+                *(threadgroup half4 *)(skv + rl * 80u + c) = (rl < tn && c < hd)
+                    ? half4(*(device const float4 *)(v + ulong(t0 + rl) * dim + h * hd + c))
+                    : half4(0.0h);
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
+                uint r = idx / 80u;
+                uint c = idx % 80u;
+                skv[idx] = (r < tn && c < hd) ? half(v[ulong(t0 + r) * dim + h * hd + c]) : 0.0h;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -8856,12 +8923,25 @@ kernel void mcpo_sdpa_bidir_tc(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
-        uint r = idx / 80u;
-        uint c = idx % 80u;
-        uint gr = q0 + r;
-        if (gr < seq && c < hd) {
-            out[ulong(gr) * dim + h * hd + c] = sout[idx];
+    if (vec4) {
+        uint gr = q0 + rl;
+        if (gr < seq) {
+            #pragma unroll
+            for (uint it = 0u; it < 5u; ++it) {
+                uint c = (q4 + it * 4u) * 4u;
+                if (c < hd) {
+                    *(device float4 *)(out + ulong(gr) * dim + h * hd + c) = *(threadgroup const float4 *)(sout + rl * 80u + c);
+                }
+            }
+        }
+    } else {
+        for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
+            uint r = idx / 80u;
+            uint c = idx % 80u;
+            uint gr = q0 + r;
+            if (gr < seq && c < hd) {
+                out[ulong(gr) * dim + h * hd + c] = sout[idx];
+            }
         }
     }
 }
