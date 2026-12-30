@@ -327,6 +327,256 @@ kernel void mcpo_m4_gemm_f16(
     }
 }
 
+static inline void m4_load_sb_64x32(
+    threadgroup half (&sb)[64][32], device const half *W,
+    uint N, uint K, uint n_tg, uint k0, uint w_r0, uint w_col, bool k_vec)
+{
+    if (k_vec && k0 + 32u <= K) {
+        #pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            uint lr = w_r0 + p * 16u;
+            uint gr = n_tg + lr;
+            *(threadgroup half4 *)(&sb[lr][w_col]) = (gr < N)
+                ? *(device const half4 *)(W + ulong(gr) * K + k0 + w_col)
+                : half4(0.0h);
+        }
+    } else {
+        #pragma unroll
+        for (uint p = 0u; p < 4u; ++p) {
+            uint lr = w_r0 + p * 16u;
+            uint gr = n_tg + lr;
+            uint gk = k0 + w_col;
+            half4 wv = half4(0.0h);
+            if (gr < N) {
+                if (k_vec && gk + 4u <= K) {
+                    wv = *(device const half4 *)(W + ulong(gr) * K + gk);
+                } else {
+                    wv = half4(gk + 0u < K ? W[ulong(gr) * K + gk + 0u] : 0.0h,
+                               gk + 1u < K ? W[ulong(gr) * K + gk + 1u] : 0.0h,
+                               gk + 2u < K ? W[ulong(gr) * K + gk + 2u] : 0.0h,
+                               gk + 3u < K ? W[ulong(gr) * K + gk + 3u] : 0.0h);
+                }
+            }
+            *(threadgroup half4 *)(&sb[lr][w_col]) = wv;
+        }
+    }
+}
+
+template <typename DT>
+static inline void m4_store_f16_tile(
+    thread DT &D, device const float *Bias, device float *C,
+    uint M, uint N, uint m_base, uint n_base, uint has_bias, uint add_res, ushort2 c)
+{
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    uint c0 = n_base + c.x;
+    uint c1 = c0 + 16u;
+    if (has_bias) {
+        if (c0 + 0u < N) b0 = Bias[c0 + 0u];
+        if (c0 + 1u < N) b1 = Bias[c0 + 1u];
+        if (c0 + 2u < N) b2 = Bias[c0 + 2u];
+        if (c0 + 3u < N) b3 = Bias[c0 + 3u];
+        if (c1 + 0u < N) b4 = Bias[c1 + 0u];
+        if (c1 + 1u < N) b5 = Bias[c1 + 1u];
+        if (c1 + 2u < N) b6 = Bias[c1 + 2u];
+        if (c1 + 3u < N) b7 = Bias[c1 + 3u];
+    }
+    const float bv[8] = { b0, b1, b2, b3, b4, b5, b6, b7 };
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) {
+        uint r = m_base + c.y + ((e >> 2) & 1u) * 8u;
+        uint col = n_base + c.x + (e >> 3) * 16u + (e & 3u);
+        if (r < M && col < N) {
+            float v = m4_apply_epilogue(D[e], bv[((e >> 3) << 2) | (e & 3u)]);
+            if (add_res) C[ulong(r) * N + col] += v;
+            else C[ulong(r) * N + col] = v;
+        }
+    }
+}
+
+kernel void mcpo_m4_gemm_f16_128x64(
+    constant uint *cfg [[buffer(0)]],
+    device const float *A [[buffer(1)]],
+    device const half *W [[buffer(2)]],
+    device const float *Bias [[buffer(3)]],
+    device float *C [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint M = cfg[0], N = cfg[1], K = cfg[2], has_bias = cfg[3], add_res = cfg[4];
+    uint m_tg = tg.y * 128u;
+    uint n_tg = tg.x * 64u;
+    if (m_tg >= M || n_tg >= N) return;
+    uint m0 = m_tg + sg * 32u;
+    bool has_m0 = m0 < M;
+    bool has_m1 = (m0 + 16u) < M;
+    bool has_n1 = (n_tg + 32u) < N;
+    ushort2 c = m4_lane_at(lane);
+    uint w_col = (tid & 7u) * 4u;
+    uint w_r0 = tid >> 3;
+    bool k_vec = ((K & 3u) == 0u);
+
+    threadgroup half sb[2][64][32];
+    m4_load_sb_64x32(sb[0], W, N, K, n_tg, 0u, w_r0, w_col, k_vec);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    matmul2d<MCPO_M4_TILE, execution_simdgroup> op;
+    auto L0 = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto L1 = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto R = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto D00 = op.get_destination_cooperative_tensor<decltype(L0), decltype(R), float>();
+    auto D01 = op.get_destination_cooperative_tensor<decltype(L0), decltype(R), float>();
+    auto D10 = op.get_destination_cooperative_tensor<decltype(L0), decltype(R), float>();
+    auto D11 = op.get_destination_cooperative_tensor<decltype(L0), decltype(R), float>();
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) {
+        D00[e] = 0.0f; D01[e] = 0.0f; D10[e] = 0.0f; D11[e] = 0.0f;
+    }
+
+    uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
+    ulong o0 = ulong(r0) * K, o1 = ulong(r1) * K, o2 = ulong(r2) * K, o3 = ulong(r3) * K;
+
+    uint buf = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        bool has_next = (k0 + 32u) < K;
+        if (has_next) {
+            m4_load_sb_64x32(sb[buf ^ 1u], W, N, K, n_tg, k0 + 32u, w_r0, w_col, k_vec);
+        }
+        if (has_m0) {
+            bool full_k = k_vec && (k0 + 32u <= K);
+            #pragma unroll
+            for (uint kk = 0u; kk < 32u; kk += 16u) {
+                uint kcol = k0 + kk + c.x;
+                if (full_k) {
+                    m4_load_L_vec4(L0, A, o0, ok0, o1, ok1, kcol);
+                    if (has_m1) m4_load_L_vec4(L1, A, o2, ok2, o3, ok3, kcol);
+                } else {
+                    m4_load_L_gen(L0, A, M, K, r0, kcol, k_vec);
+                    if (has_m1) m4_load_L_gen(L1, A, M, K, r2, kcol, k_vec);
+                }
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    half4 wv = *(threadgroup const half4 *)(&sb[buf][c.y + 8u * j][kk + c.x]);
+                    R[4u * j + 0u] = wv.x; R[4u * j + 1u] = wv.y; R[4u * j + 2u] = wv.z; R[4u * j + 3u] = wv.w;
+                }
+                op.run(L0, R, D00);
+                if (has_m1) op.run(L1, R, D10);
+                if (has_n1) {
+                    #pragma unroll
+                    for (ushort j = 0u; j < 4u; ++j) {
+                        half4 wv = *(threadgroup const half4 *)(&sb[buf][32u + c.y + 8u * j][kk + c.x]);
+                        R[4u * j + 0u] = wv.x; R[4u * j + 1u] = wv.y; R[4u * j + 2u] = wv.z; R[4u * j + 3u] = wv.w;
+                    }
+                    op.run(L0, R, D01);
+                    if (has_m1) op.run(L1, R, D11);
+                }
+            }
+        }
+        if (has_next) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf ^= 1u;
+        }
+    }
+
+    if (has_m0) {
+        m4_store_f16_tile(D00, Bias, C, M, N, m0, n_tg, has_bias, add_res, c);
+        if (has_n1) m4_store_f16_tile(D01, Bias, C, M, N, m0, n_tg + 32u, has_bias, add_res, c);
+    }
+    if (has_m1) {
+        m4_store_f16_tile(D10, Bias, C, M, N, m0 + 16u, n_tg, has_bias, add_res, c);
+        if (has_n1) m4_store_f16_tile(D11, Bias, C, M, N, m0 + 16u, n_tg + 32u, has_bias, add_res, c);
+    }
+}
+
+kernel void mcpo_m4_gemm_f16_64x64(
+    constant uint *cfg [[buffer(0)]],
+    device const float *A [[buffer(1)]],
+    device const half *W [[buffer(2)]],
+    device const float *Bias [[buffer(3)]],
+    device float *C [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    ushort tid [[thread_index_in_threadgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    uint M = cfg[0], N = cfg[1], K = cfg[2], has_bias = cfg[3], add_res = cfg[4];
+    uint m_tg = tg.y * 64u;
+    uint n_tg = tg.x * 64u;
+    if (m_tg >= M || n_tg >= N) return;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+    uint m0 = m_tg + sg_m * 32u;
+    uint n0 = n_tg + sg_n * 32u;
+    bool has_m0 = m0 < M && n0 < N;
+    bool has_m1 = (m0 + 16u) < M && n0 < N;
+    ushort2 c = m4_lane_at(lane);
+    uint w_col = (tid & 7u) * 4u;
+    uint w_r0 = tid >> 3;
+    bool k_vec = ((K & 3u) == 0u);
+
+    threadgroup half sb[2][64][32];
+    m4_load_sb_64x32(sb[0], W, N, K, n_tg, 0u, w_r0, w_col, k_vec);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    matmul2d<MCPO_M4_TILE, execution_simdgroup> op;
+    auto L = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto R = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto D0 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    auto D1 = op.get_destination_cooperative_tensor<decltype(L), decltype(R), float>();
+    #pragma unroll
+    for (ushort e = 0u; e < 16u; ++e) { D0[e] = 0.0f; D1[e] = 0.0f; }
+
+    uint r0 = m0 + c.y, r1 = r0 + 8u, r2 = r0 + 16u, r3 = r0 + 24u;
+    bool ok0 = r0 < M, ok1 = r1 < M, ok2 = r2 < M, ok3 = r3 < M;
+    ulong o0 = ulong(r0) * K, o1 = ulong(r1) * K, o2 = ulong(r2) * K, o3 = ulong(r3) * K;
+    uint sb_row_base = sg_n * 32u;
+
+    uint buf = 0u;
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        bool has_next = (k0 + 32u) < K;
+        if (has_next) {
+            m4_load_sb_64x32(sb[buf ^ 1u], W, N, K, n_tg, k0 + 32u, w_r0, w_col, k_vec);
+        }
+        if (has_m0) {
+            bool full_k = k_vec && (k0 + 32u <= K);
+            #pragma unroll
+            for (uint kk = 0u; kk < 32u; kk += 16u) {
+                uint kcol = k0 + kk + c.x;
+                #pragma unroll
+                for (ushort j = 0u; j < 4u; ++j) {
+                    half4 wv = *(threadgroup const half4 *)(&sb[buf][sb_row_base + c.y + 8u * j][kk + c.x]);
+                    R[4u * j + 0u] = wv.x; R[4u * j + 1u] = wv.y; R[4u * j + 2u] = wv.z; R[4u * j + 3u] = wv.w;
+                }
+                if (full_k) {
+                    m4_load_L_vec4(L, A, o0, ok0, o1, ok1, kcol);
+                    op.run(L, R, D0);
+                    if (has_m1) {
+                        m4_load_L_vec4(L, A, o2, ok2, o3, ok3, kcol);
+                        op.run(L, R, D1);
+                    }
+                } else {
+                    m4_load_L_gen(L, A, M, K, r0, kcol, k_vec);
+                    op.run(L, R, D0);
+                    if (has_m1) {
+                        m4_load_L_gen(L, A, M, K, r2, kcol, k_vec);
+                        op.run(L, R, D1);
+                    }
+                }
+            }
+        }
+        if (has_next) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            buf ^= 1u;
+        }
+    }
+
+    if (has_m0) m4_store_f16_tile(D0, Bias, C, M, N, m0, n0, has_bias, add_res, c);
+    if (has_m1) m4_store_f16_tile(D1, Bias, C, M, N, m0 + 16u, n0, has_bias, add_res, c);
+}
+
 kernel void mcpo_m4_gemm_q4a(
     constant uint *cfg [[buffer(0)]],
     device const float *A [[buffer(1)]],

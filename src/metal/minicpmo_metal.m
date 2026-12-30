@@ -346,6 +346,8 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_aud_avgpool;
 
     id<MTLComputePipelineState> p_m4_gemm_f16[4];
+    id<MTLComputePipelineState> p_m4_gemm_f16_128x64[4];
+    id<MTLComputePipelineState> p_m4_gemm_f16_64x64[4];
     id<MTLComputePipelineState> p_m4_gemm_q4a;
     id<MTLComputePipelineState> p_m4_gemm_q4a_sk;
     id<MTLComputePipelineState> p_m4_gemm_q8_0;
@@ -1083,9 +1085,19 @@ static void encode_f16_linear(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
     uint32_t n_tile = 64u;
     uint32_t m_tile = 64u;
     if (e->metal4_active) {
-        pso = e->p_m4_gemm_f16[epilogue];
-        n_tile = 128u;
-        m_tile = 32u;
+        if (M > 64u && e->p_m4_gemm_f16_128x64[epilogue]) {
+            pso = e->p_m4_gemm_f16_128x64[epilogue];
+            n_tile = 64u;
+            m_tile = 128u;
+        } else if (M > 32u && e->p_m4_gemm_f16_64x64[epilogue]) {
+            pso = e->p_m4_gemm_f16_64x64[epilogue];
+            n_tile = 64u;
+            m_tile = 64u;
+        } else {
+            pso = e->p_m4_gemm_f16[epilogue];
+            n_tile = 128u;
+            m_tile = 32u;
+        }
     } else {
         uint32_t tg64 = ((N + 63u) >> 6) * ((M + 63u) >> 6);
         if (tg64 < 2048u && e->p_gemm_f16_m3_32[epilogue]) {
@@ -2698,6 +2710,8 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     if (e->metal4_active) {
         for (uint32_t i = 0; i < 4; i++) {
             e->p_m4_gemm_f16[i] = make_pso_epilogue(e->dev, e->m4lib, @"mcpo_m4_gemm_f16", i);
+            e->p_m4_gemm_f16_128x64[i] = make_pso_epilogue(e->dev, e->m4lib, @"mcpo_m4_gemm_f16_128x64", i);
+            e->p_m4_gemm_f16_64x64[i] = make_pso_epilogue(e->dev, e->m4lib, @"mcpo_m4_gemm_f16_64x64", i);
         }
         e->p_m4_gemm_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q4a");
         e->p_m4_gemm_q4a_sk = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q4a_sk");
