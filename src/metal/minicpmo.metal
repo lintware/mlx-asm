@@ -200,19 +200,6 @@ static inline void q4_k_scales(device const block_q4_K &blk, uint j,
     }
 }
 
-static inline float q4_k_lane16_dot(device const block_q4_K &blk, uint j, uint l,
-                                    float4 x00, float4 x01, float4 x10, float4 x11,
-                                    float s0, float s1) {
-    float d1, m1, d2, m2;
-    q4_k_scales(blk, j, d1, m1, d2, m2);
-    device const uchar4 *qp = (device const uchar4 *)(blk.qs + j * 32u + l);
-    uchar4 qa = qp[0];
-    uchar4 qb = qp[1];
-    float dot0 = dot(float4(qa & 0x0Fu), x00) + dot(float4(qb & 0x0Fu), x01);
-    float dot1 = dot(float4(qa >> 4), x10) + dot(float4(qb >> 4), x11);
-    return fma(d1, dot0, fma(-m1, s0, fma(d2, dot1, -m2 * s1)));
-}
-
 static inline float q6_k_lane8_dot_s(device const block_q6_K &blk, uint half_idx, uint l,
                                      float2 x0, float2 x1, float2 x2, float2 x3,
                                      float m0, float m1, float m2, float m3) {

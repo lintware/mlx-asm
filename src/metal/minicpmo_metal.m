@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "../minicpmo.h"
 #include "../ngram_sam.h"
@@ -458,7 +459,8 @@ static id<MTLBuffer> alloc_buf(mcpo_metal_engine_t *e, size_t bytes)
     return b;
 }
 
-static NSString *load_shader_src(const char *shader_dir, const char *filename)
+static NSString *find_shader_path(const char *shader_dir, const char *filename,
+                                  time_t *out_mtime, int *out_found)
 {
     NSString *paths[4];
     int np = 0;
@@ -472,53 +474,120 @@ static NSString *load_shader_src(const char *shader_dir, const char *filename)
         paths[np++] = [NSString stringWithFormat:@"%@/../../src/metal/%s", exe_dir, filename];
     }
     for (int i = 0; i < np; i++) {
-        NSError *err = nil;
-        NSString *s = [NSString stringWithContentsOfFile:paths[i] encoding:NSUTF8StringEncoding error:&err];
-        if (s) return s;
+        struct stat st;
+        if (stat([paths[i] UTF8String], &st) == 0 && S_ISREG(st.st_mode)) {
+            if (out_mtime) *out_mtime = st.st_mtime;
+            if (out_found) *out_found = 1;
+            return paths[i];
+        }
+    }
+    if (out_mtime) *out_mtime = 0;
+    if (out_found) *out_found = 0;
+    return nil;
+}
+
+static NSString *find_fresh_metallib(const char *shader_dir, const char *base_name,
+                                     time_t src_mtime, int has_src)
+{
+    const char *no_mlib = getenv("MCPO_NO_METALLIB");
+    if (no_mlib && atoi(no_mlib) > 0) return nil;
+    NSString *paths[6];
+    int np = 0;
+    if (shader_dir && shader_dir[0]) {
+        paths[np++] = [NSString stringWithFormat:@"%s/%s.metallib", shader_dir, base_name];
+    }
+    paths[np++] = [NSString stringWithFormat:@"build/%s.metallib", base_name];
+    paths[np++] = [NSString stringWithFormat:@"src/metal/%s.metallib", base_name];
+    paths[np++] = [NSString stringWithFormat:@"./%s.metallib", base_name];
+    NSString *exe_dir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+    if (exe_dir) {
+        paths[np++] = [NSString stringWithFormat:@"%@/%s.metallib", exe_dir, base_name];
+        paths[np++] = [NSString stringWithFormat:@"%@/../../src/metal/%s.metallib", exe_dir, base_name];
+    }
+    for (int i = 0; i < np; i++) {
+        struct stat st;
+        if (stat([paths[i] UTF8String], &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            if (!has_src || st.st_mtime >= src_mtime) {
+                return paths[i];
+            }
+        }
     }
     return nil;
 }
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name)
+static id<MTLLibrary> load_metal_lib(id<MTLDevice> dev, const char *shader_dir,
+                                     const char *base_name, MTLLanguageVersion lang_ver,
+                                     int is_m4, int log_errors)
+{
+    NSString *metal_file = [NSString stringWithFormat:@"%s.metal", base_name];
+    time_t src_mtime = 0;
+    int has_src = 0;
+    NSString *src_path = find_shader_path(shader_dir, [metal_file UTF8String], &src_mtime, &has_src);
+    NSString *mlib_path = is_m4 ? nil : find_fresh_metallib(shader_dir, base_name, src_mtime, has_src);
+
+    if (mlib_path) {
+        @try {
+            NSError *err = nil;
+            NSURL *url = [NSURL fileURLWithPath:mlib_path];
+            id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+            if (lib) return lib;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+
+    if (!src_path) return nil;
+    NSError *rerr = nil;
+    NSString *src = [NSString stringWithContentsOfFile:src_path encoding:NSUTF8StringEncoding error:&rerr];
+    if (!src) return nil;
+
+    @try {
+        MTLCompileOptions *copts = [MTLCompileOptions new];
+        if (lang_ver != 0) copts.languageVersion = lang_ver;
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:copts error:&err];
+        if (!lib && log_errors) {
+            fprintf(stderr, "minicpmo: %s compile failed: %s\n",
+                    base_name, [[err localizedDescription] UTF8String]);
+        }
+        return lib;
+    } @catch (NSException *ex) {
+        if (is_m4 && log_errors) {
+            fprintf(stderr, "minicpmo: metal4 unavailable: %s\n", [[ex reason] UTF8String]);
+        }
+        return nil;
+    }
+}
+
+static id<MTLComputePipelineState> make_pso_spec(id<MTLDevice> dev, id<MTLLibrary> lib,
+                                                 NSString *name, int has_epi, uint32_t epi)
 {
     if (!lib) return nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:name];
+    NSError *err = nil;
+    id<MTLFunction> fn = nil;
+    if (has_epi) {
+        MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
+        [fc setConstantValue:&epi type:MTLDataTypeUInt atIndex:0];
+        fn = [lib newFunctionWithName:name constantValues:fc error:&err];
+    } else {
+        fn = [lib newFunctionWithName:name];
+    }
     if (!fn) {
         fprintf(stderr, "minicpmo: missing kernel %s\n", [name UTF8String]);
         return nil;
     }
-    NSError *err = nil;
     id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) {
-        fprintf(stderr, "minicpmo: pso %s failed: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+        fprintf(stderr, "minicpmo: pso %s failed: %s\n",
+                [name UTF8String], [[err localizedDescription] UTF8String]);
     }
     return pso;
 }
 
-static id<MTLComputePipelineState> make_pso_epilogue(id<MTLDevice> dev, id<MTLLibrary> lib,
-                                                     NSString *name, uint32_t epi)
+static int probe_metal4_kernel(id<MTLDevice> dev, id<MTLCommandQueue> queue,
+                               id<MTLLibrary> m4lib, NSString *name)
 {
-    if (!lib) return nil;
-    MTLFunctionConstantValues *fc = [MTLFunctionConstantValues new];
-    [fc setConstantValue:&epi type:MTLDataTypeUInt atIndex:0];
-    NSError *err = nil;
-    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fc error:&err];
-    if (!fn) {
-        fprintf(stderr, "minicpmo: missing fc kernel %s(%u): %s\n",
-                [name UTF8String], epi, [[err localizedDescription] UTF8String]);
-        return nil;
-    }
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "minicpmo: pso %s(%u) failed: %s\n",
-                [name UTF8String], epi, [[err localizedDescription] UTF8String]);
-    }
-    return pso;
-}
-
-static int probe_metal4_kernel(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> m4lib, NSString *name)
-{
-    id<MTLComputePipelineState> pso = make_pso(dev, m4lib, name);
+    id<MTLComputePipelineState> pso = make_pso_spec(dev, m4lib, name, 0, 0u);
     if (!pso) return 0;
     id<MTLBuffer> out = [dev newBufferWithLength:32 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
     memset([out contents], 0xFF, 32 * sizeof(uint32_t));
@@ -537,43 +606,13 @@ static int probe_metal4_kernel(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<
     return bad == 0;
 }
 
-static int probe_metal4(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> m4lib)
-{
-    return probe_metal4_kernel(dev, queue, m4lib, @"mcpo_m4_layout_probe");
-}
-
-static id<MTLLibrary> try_load_metal4(id<MTLDevice> dev, id<MTLCommandQueue> queue,
-                                      const char *shader_dir, mcpo_metal4_mode_t mode)
-{
-    if (mode == MCPO_M4_OFF) return nil;
-    NSString *src = load_shader_src(shader_dir, "minicpmo_metal4.metal");
-    if (!src) return nil;
-    const MTLLanguageVersion metal4 = (MTLLanguageVersion)(4u << 16);
-    @try {
-        MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.languageVersion = metal4;
-        NSError *err = nil;
-        id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-        if (!lib) {
-            if (mode == MCPO_M4_ON) {
-                fprintf(stderr, "minicpmo: metal4 compile failed: %s\n", [[err localizedDescription] UTF8String]);
-            }
-            return nil;
-        }
-        if (!probe_metal4(dev, queue, lib)) {
-            if (mode == MCPO_M4_ON) {
-                fprintf(stderr, "minicpmo: metal4 layout probe mismatch\n");
-            }
-            return nil;
-        }
-        return lib;
-    } @catch (NSException *ex) {
-        if (mode == MCPO_M4_ON) {
-            fprintf(stderr, "minicpmo: metal4 unavailable: %s\n", [[ex reason] UTF8String]);
-        }
-        return nil;
-    }
-}
+typedef struct {
+    id<MTLComputePipelineState> __strong *slot;
+    __unsafe_unretained id<MTLLibrary> lib;
+    const char *name;
+    int has_epi;
+    uint32_t epi;
+} mcpo_pso_spec_t;
 
 static size_t tensor_nbytes(const gguf_tensor_t *t)
 {
@@ -2540,215 +2579,306 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->queue = [e->dev newCommandQueue];
     if (!e->queue) { mcpo_metal_destroy(e); return NULL; }
 
-    NSString *src = load_shader_src(sdir, "minicpmo.metal");
-    if (!src) {
-        fprintf(stderr, "minicpmo: cannot find minicpmo.metal\n");
-        mcpo_metal_destroy(e);
-        return NULL;
-    }
-    MTLCompileOptions *copts = [MTLCompileOptions new];
+    MTLLanguageVersion m3_ver = (MTLLanguageVersion)0;
     if (@available(macOS 15.0, *)) {
-        copts.languageVersion = MTLLanguageVersion3_2;
+        m3_ver = MTLLanguageVersion3_2;
     }
-    NSError *err = nil;
-    e->lib = [e->dev newLibraryWithSource:src options:copts error:&err];
+    const MTLLanguageVersion m4_ver = (MTLLanguageVersion)(4u << 16);
+    __block id<MTLLibrary> lib3 = nil;
+    __block id<MTLLibrary> lib4_cand = nil;
+
+    if (m4mode != MCPO_M4_OFF) {
+        dispatch_group_t grp = dispatch_group_create();
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_group_async(grp, q, ^{
+            @autoreleasepool {
+                lib3 = load_metal_lib(e->dev, sdir, "minicpmo", m3_ver, 0, 1);
+            }
+        });
+        dispatch_group_async(grp, q, ^{
+            @autoreleasepool {
+                lib4_cand = load_metal_lib(e->dev, sdir, "minicpmo_metal4", m4_ver, 1,
+                                           m4mode == MCPO_M4_ON);
+            }
+        });
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+    } else {
+        lib3 = load_metal_lib(e->dev, sdir, "minicpmo", m3_ver, 0, 1);
+    }
+
+    e->lib = lib3;
     if (!e->lib) {
-        fprintf(stderr, "minicpmo: metal compile error: %s\n", [[err localizedDescription] UTF8String]);
+        fprintf(stderr, "minicpmo: cannot load minicpmo.metal\n");
         mcpo_metal_destroy(e);
         return NULL;
     }
 
-    e->m4lib = try_load_metal4(e->dev, e->queue, sdir, m4mode);
+    if (lib4_cand) {
+        if (probe_metal4_kernel(e->dev, e->queue, lib4_cand, @"mcpo_m4_layout_probe")) {
+            e->m4lib = lib4_cand;
+        } else if (m4mode == MCPO_M4_ON) {
+            fprintf(stderr, "minicpmo: metal4 layout probe mismatch\n");
+        }
+    }
     e->metal4_active = (e->m4lib != nil);
     if (m4mode == MCPO_M4_ON && !e->metal4_active) {
         mcpo_metal_destroy(e);
         return NULL;
     }
 
-    e->p_embed = make_pso(e->dev, e->lib, @"mcpo_embed_lookup");
-    e->p_rmsnorm = make_pso(e->dev, e->lib, @"mcpo_rmsnorm");
-    e->p_add = make_pso(e->dev, e->lib, @"mcpo_add_f32");
-    NSString *nt_suf[4] = { @"1", @"2", @"4", @"8" };
-    for (int i = 0; i < 4; i++) {
-        e->p_gemv_q4a[i] = make_pso(e->dev, e->lib, [@"mcpo_gemv_q4a_nt" stringByAppendingString:nt_suf[i]]);
-        e->p_gemv_q6_k[i] = make_pso(e->dev, e->lib, [@"mcpo_gemv_q6_k_nt" stringByAppendingString:nt_suf[i]]);
-        e->p_gemv_q4_k[i] = make_pso(e->dev, e->lib, [@"mcpo_gemv_q4_k_nt" stringByAppendingString:nt_suf[i]]);
-        e->p_gemv_q8_0[i] = make_pso(e->dev, e->lib, [@"mcpo_gemv_q8_0_nt" stringByAppendingString:nt_suf[i]]);
+    int need_omni = (opts && ((opts->vision_path && opts->vision_path[0]) ||
+                              (opts->audio_path && opts->audio_path[0])));
+    int need_q4a = (e->weight_mode == MCPO_W_Q4A);
+    int m4 = e->metal4_active;
+    int need_i8 = 0;
+    if (m4 && need_q4a) {
+        need_i8 = probe_metal4_kernel(e->dev, e->queue, e->m4lib, @"mcpo_m4_layout_probe_i8");
     }
-    e->p_gemv_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q4a_nt1_rms");
-    e->p_gemv_q4a_nt1_4r_sk4 = make_pso(e->dev, e->lib, @"mcpo_gemv_q4a_nt1_4r_sk4");
-    e->p_gemv_q4a_nt1_2r_sk4 = make_pso(e->dev, e->lib, @"mcpo_gemv_q4a_nt1_2r_sk4");
-    e->p_gdn_in_proj_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q4a_nt1_rms");
-    e->p_gqa_qkv_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4a_nt1_rms");
-    e->p_gdn_in_proj_q4k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q4k_nt1_rms");
-    e->p_gdn_in_proj_q6k_q4k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q6k_q4k_nt1_rms");
-    e->p_gqa_qkv_q4k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4k_nt1_rms");
-    e->p_gqa_qkv_q4k_q6k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4k_q6k_nt1_rms");
-    e->p_gemv_q6_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q6_k_nt1_rms");
-    e->p_gemv_q4_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q4_k_nt1_rms");
-    e->p_gemv_q8_0_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q8_0_nt1_rms");
-    e->p_mm_q4a_nt8 = make_pso(e->dev, e->lib, @"mcpo_mm_q4a_nt8");
-    e->p_mm_q4a_nt8_32r = make_pso(e->dev, e->lib, @"mcpo_mm_q4a_nt8_32r");
-    e->p_gemv_q4_0 = make_pso(e->dev, e->lib, @"mcpo_gemv_q4_0");
-    e->p_gemv_f16 = make_pso(e->dev, e->lib, @"mcpo_gemv_f16");
-    e->p_gemv_bf16 = make_pso(e->dev, e->lib, @"mcpo_gemv_bf16");
-    e->p_gemv_f32 = make_pso(e->dev, e->lib, @"mcpo_gemv_f32");
-    e->p_lm_arg_q4a_nt1 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4a_nt1");
-    e->p_lm_arg_q6_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q6_k_nt1");
-    e->p_lm_arg_q4_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4_k_nt1");
-    e->p_lm_arg_q8_0_nt1 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q8_0_nt1");
-    e->p_lm_arg_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4a_nt1_rms");
-    e->p_lm_arg_q6_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q6_k_nt1_rms");
-    e->p_lm_arg_q4_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4_k_nt1_rms");
-    e->p_lm_arg_q8_0_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q8_0_nt1_rms");
-    e->p_lm_arg_q4a = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4a_s1");
-    e->p_lm_arg_q4a_mm = make_pso(e->dev, e->lib, @"mcpo_mm_q4a_lm_argmax_s1");
-    e->p_lm_arg_q6_k = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q6_k_s1");
-    e->p_lm_arg_q4_k = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q4_k_s1");
-    e->p_lm_arg_q8_0 = make_pso(e->dev, e->lib, @"mcpo_lm_argmax_q8_0_s1");
-    e->p_gdn_ba_proj = make_pso(e->dev, e->lib, @"mcpo_gdn_ba_proj");
-    e->p_gdn_ba_proj_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_ba_proj_rms");
-    e->p_gdn_ba_act = make_pso(e->dev, e->lib, @"mcpo_gdn_ba_act");
-    e->p_gdn_conv_step = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_step");
-    e->p_gdn_conv_step128 = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_step128");
-    e->p_gdn_conv_pf_par = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_pf_par");
-    e->p_gdn_conv_pf128 = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_pf128");
-    e->p_gdn_conv_commit = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_commit");
-    e->p_gdn_conv_pf = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_prefill");
-    e->p_gdn_rec_dec128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_dec128");
-    e->p_gdn_rec_dec128_fused = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_dec128_fused");
-    e->p_gdn_conv_rec_dec128_fused = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_rec_dec128_fused");
-    e->p_ssm_out_q4a_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1");
-    e->p_ssm_out_q4a_nt1_4r_sk4 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1_4r_sk4");
-    e->p_ssm_out_q4a_nt1_2r_sk4 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4a_nt1_2r_sk4");
-    e->p_ssm_out_q4_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q4_k_nt1");
-    e->p_ssm_out_q6_k_nt1 = make_pso(e->dev, e->lib, @"mcpo_ssm_out_q6_k_nt1");
-    e->p_gdn_rec_pf128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128");
-    e->p_gdn_rec_pf128_8r = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_pf128_8r");
-    e->p_gdn_rec = make_pso(e->dev, e->lib, @"mcpo_gdn_recurrence");
-    e->p_gdn_conv_verify = make_pso(e->dev, e->lib, @"mcpo_gdn_conv_l2_verify");
-    e->p_gdn_rec_verify128 = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_verify128");
-    e->p_gdn_rec_verify = make_pso(e->dev, e->lib, @"mcpo_gdn_rec_verify");
-    e->p_gdn_commit_conv = make_pso(e->dev, e->lib, @"mcpo_gdn_commit_conv_one");
-    e->p_gdn_commit_ssm128 = make_pso(e->dev, e->lib, @"mcpo_gdn_commit_ssm_one128");
-    e->p_gdn_commit_ssm = make_pso(e->dev, e->lib, @"mcpo_gdn_commit_ssm_one");
-    e->p_gdn_norm = make_pso(e->dev, e->lib, @"mcpo_gdn_norm_gated");
-    e->p_qk_rope_kv = make_pso(e->dev, e->lib, @"mcpo_qk_norm_rope_kv");
-    e->p_gqa_splitk = make_pso(e->dev, e->lib, @"mcpo_gqa_decode_splitk");
-    e->p_gqa_combine = make_pso(e->dev, e->lib, @"mcpo_gqa_combine_gate");
-    e->p_gqa_1split = make_pso(e->dev, e->lib, @"mcpo_gqa_decode_1split_gate");
-    e->p_gqa_1s_256_8sg = make_pso(e->dev, e->lib, @"mcpo_gqa_1s_256_8sg");
-    e->p_gqa_1s_256_16sg = make_pso(e->dev, e->lib, @"mcpo_gqa_1s_256_16sg");
-    e->p_gqa_qk_1s_256_8sg = make_pso(e->dev, e->lib, @"mcpo_gqa_qk_1s_256_8sg");
-    e->p_gqa_qk_1s_256_16sg = make_pso(e->dev, e->lib, @"mcpo_gqa_qk_1s_256_16sg");
-    e->p_gqa_pf = make_pso(e->dev, e->lib, @"mcpo_gqa_prefill_gate");
-    e->p_pf_gqa_8h = make_pso(e->dev, e->lib, @"mcpo_pf_gqa_8h_m3");
-    e->p_router_fused_m1 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1");
-    e->p_router_fused_m1_rms = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1_rms");
-    e->p_router_fused_m1_rms_sk4 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16_m1_rms_sk4");
-    e->p_router_gemv_f16 = make_pso(e->dev, e->lib, @"mcpo_router_gemv_f16");
-    e->p_router_topk = make_pso(e->dev, e->lib, @"mcpo_router_topk");
-    e->p_moe_gu_q4a_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a_m1_rt");
-    e->p_moe_gu_q4a_m1_rt_4r_sk4 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a_m1_rt_4r_sk4");
-    e->p_moe_gu_q4_k_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k_m1_rt");
-    e->p_moe_gu_q8_0_m1_rt = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q8_0_m1_rt");
-    e->p_moe_gu_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4_k");
-    e->p_moe_gu_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q8_0");
-    e->p_moe_gu_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_gu_q4a");
-    e->p_moe_gu_f16 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_f16");
-    e->p_moe_gu_bf16 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_bf16");
-    e->p_moe_gu_f32 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_f32");
-    e->p_moe_dn_q6_k = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q6_k");
-    e->p_moe_dn_q6_k_e3 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q6_k_e3");
-    e->p_moe_dn_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4_k");
-    e->p_moe_dn_q4_k_e3 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4_k_e3");
-    e->p_moe_dn_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q8_0");
-    e->p_moe_dn_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4a");
-    e->p_moe_dn_q4a_e3 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_q4a_e3");
-    e->p_moe_dn_f16 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_f16");
-    e->p_moe_dn_bf16 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_bf16");
-    e->p_moe_dn_f32 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_add_f32");
-    e->p_moe_dedup_small = make_pso(e->dev, e->lib, @"mcpo_moe_dedup_small");
-    e->p_moe_gu_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_gu_dedup_q4a");
-    e->p_moe_dn_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_moe_dn_dedup_q4a");
-    e->p_mm_moe_gu_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_mm_moe_gu_dedup_q4a");
-    e->p_mm_moe_dn_dedup_q4a = make_pso(e->dev, e->lib, @"mcpo_mm_moe_dn_dedup_q4a");
-    e->p_moe_gu_dedup_q4_k = make_pso(e->dev, e->lib, @"mcpo_moe_gu_dedup_q4_k");
-    e->p_moe_dn_dedup_q6_k = make_pso(e->dev, e->lib, @"mcpo_moe_dn_dedup_q6_k");
-    e->p_moe_gu_dedup_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_gu_dedup_q8_0");
-    e->p_moe_dn_dedup_q8_0 = make_pso(e->dev, e->lib, @"mcpo_moe_dn_dedup_q8_0");
-    e->p_argmax1 = make_pso(e->dev, e->lib, @"mcpo_argmax_stage1");
-    e->p_argmax2 = make_pso(e->dev, e->lib, @"mcpo_argmax_stage2");
-    for (uint32_t i = 0; i < 4; i++) {
-        e->p_gemm_f16_m3[i] = make_pso_epilogue(e->dev, e->lib, @"mcpo_gemm_f16_m3", i);
-        e->p_gemm_f16_m3_32[i] = make_pso_epilogue(e->dev, e->lib, @"mcpo_gemm_f16_m3_32", i);
-    }
-    e->p_gemm_q4a_m3 = make_pso(e->dev, e->lib, @"mcpo_gemm_q4a_m3");
-    e->p_gemm_q8_0_m3 = make_pso(e->dev, e->lib, @"mcpo_gemm_q8_0_m3");
-    e->p_gemm_q4_k_m3 = make_pso(e->dev, e->lib, @"mcpo_gemm_q4_k_m3");
-    e->p_gemm_q6_k_m3 = make_pso(e->dev, e->lib, @"mcpo_gemm_q6_k_m3");
-    e->p_moe_bucket_tiles = make_pso(e->dev, e->lib, @"mcpo_moe_bucket_tiles");
-    e->p_pf_moe_gu_q4a = make_pso(e->dev, e->lib, @"mcpo_pf_moe_gu_q4a");
-    e->p_pf_moe_gu_q4_k = make_pso(e->dev, e->lib, @"mcpo_pf_moe_gu_q4_k");
-    e->p_pf_moe_gu_q8_0 = make_pso(e->dev, e->lib, @"mcpo_pf_moe_gu_q8_0");
-    e->p_pf_moe_dn_q4a = make_pso(e->dev, e->lib, @"mcpo_pf_moe_dn_q4a");
-    e->p_pf_moe_dn_q6_k = make_pso(e->dev, e->lib, @"mcpo_pf_moe_dn_q6_k");
-    e->p_pf_moe_dn_q4_k = make_pso(e->dev, e->lib, @"mcpo_pf_moe_dn_q4_k");
-    e->p_pf_moe_dn_q8_0 = make_pso(e->dev, e->lib, @"mcpo_pf_moe_dn_q8_0");
-    e->p_swiglu_pair = make_pso(e->dev, e->lib, @"mcpo_swiglu_pair");
-    e->p_moe_reduce_add = make_pso(e->dev, e->lib, @"mcpo_moe_reduce_add");
-    e->p_layernorm = make_pso(e->dev, e->lib, @"mcpo_layernorm_f32");
-    e->p_sdpa_bidir_tc = make_pso(e->dev, e->lib, @"mcpo_sdpa_bidir_tc");
-    e->p_sdpa_bidir = make_pso(e->dev, e->lib, @"mcpo_sdpa_bidir");
-    e->p_vis_win2x2 = make_pso(e->dev, e->lib, @"mcpo_vision_win2x2_attn");
-    e->p_vis_merge2x2 = make_pso(e->dev, e->lib, @"mcpo_vision_merge2x2");
-    e->p_vis_add_pos = make_pso(e->dev, e->lib, @"mcpo_vision_add_pos");
-    e->p_aud_im2col = make_pso(e->dev, e->lib, @"mcpo_audio_im2col");
-    e->p_aud_add_pos = make_pso(e->dev, e->lib, @"mcpo_audio_add_pos");
-    e->p_aud_avgpool = make_pso(e->dev, e->lib, @"mcpo_audio_avgpool");
 
-    if (e->metal4_active) {
-        for (uint32_t i = 0; i < 4; i++) {
-            e->p_m4_gemm_f16[i] = make_pso_epilogue(e->dev, e->m4lib, @"mcpo_m4_gemm_f16", i);
-            e->p_m4_gemm_f16_128x64[i] = make_pso_epilogue(e->dev, e->m4lib, @"mcpo_m4_gemm_f16_128x64", i);
-            e->p_m4_gemm_f16_64x64[i] = make_pso_epilogue(e->dev, e->m4lib, @"mcpo_m4_gemm_f16_64x64", i);
+    mcpo_pso_spec_t specs[220];
+    int n_specs = 0;
+    #define ADD_PSO(SLOT, LIB, NAME) do { \
+        specs[n_specs].slot = &(SLOT); \
+        specs[n_specs].lib = (LIB); \
+        specs[n_specs].name = (NAME); \
+        specs[n_specs].has_epi = 0; \
+        specs[n_specs].epi = 0u; \
+        n_specs++; \
+    } while (0)
+    #define ADD_PSO_EPI(SLOT, LIB, NAME, EPI) do { \
+        specs[n_specs].slot = &(SLOT); \
+        specs[n_specs].lib = (LIB); \
+        specs[n_specs].name = (NAME); \
+        specs[n_specs].has_epi = 1; \
+        specs[n_specs].epi = (EPI); \
+        n_specs++; \
+    } while (0)
+
+    ADD_PSO(e->p_embed, e->lib, "mcpo_embed_lookup");
+    ADD_PSO(e->p_rmsnorm, e->lib, "mcpo_rmsnorm");
+    ADD_PSO(e->p_add, e->lib, "mcpo_add_f32");
+    static const char *const q4a_nt_names[4] = {
+        "mcpo_gemv_q4a_nt1", "mcpo_gemv_q4a_nt2", "mcpo_gemv_q4a_nt4", "mcpo_gemv_q4a_nt8"
+    };
+    static const char *const q6k_nt_names[4] = {
+        "mcpo_gemv_q6_k_nt1", "mcpo_gemv_q6_k_nt2", "mcpo_gemv_q6_k_nt4", "mcpo_gemv_q6_k_nt8"
+    };
+    static const char *const q4k_nt_names[4] = {
+        "mcpo_gemv_q4_k_nt1", "mcpo_gemv_q4_k_nt2", "mcpo_gemv_q4_k_nt4", "mcpo_gemv_q4_k_nt8"
+    };
+    static const char *const q80_nt_names[4] = {
+        "mcpo_gemv_q8_0_nt1", "mcpo_gemv_q8_0_nt2", "mcpo_gemv_q8_0_nt4", "mcpo_gemv_q8_0_nt8"
+    };
+    for (int i = 0; i < 4; i++) {
+        if (need_q4a) ADD_PSO(e->p_gemv_q4a[i], e->lib, q4a_nt_names[i]);
+        ADD_PSO(e->p_gemv_q6_k[i], e->lib, q6k_nt_names[i]);
+        ADD_PSO(e->p_gemv_q4_k[i], e->lib, q4k_nt_names[i]);
+        ADD_PSO(e->p_gemv_q8_0[i], e->lib, q80_nt_names[i]);
+    }
+    if (need_q4a) {
+        ADD_PSO(e->p_gemv_q4a_nt1_rms, e->lib, "mcpo_gemv_q4a_nt1_rms");
+        ADD_PSO(e->p_gemv_q4a_nt1_4r_sk4, e->lib, "mcpo_gemv_q4a_nt1_4r_sk4");
+        ADD_PSO(e->p_gemv_q4a_nt1_2r_sk4, e->lib, "mcpo_gemv_q4a_nt1_2r_sk4");
+        ADD_PSO(e->p_gdn_in_proj_q4a_nt1_rms, e->lib, "mcpo_gdn_in_proj_q4a_nt1_rms");
+        ADD_PSO(e->p_gqa_qkv_q4a_nt1_rms, e->lib, "mcpo_gqa_qkv_q4a_nt1_rms");
+        ADD_PSO(e->p_mm_q4a_nt8, e->lib, "mcpo_mm_q4a_nt8");
+        ADD_PSO(e->p_mm_q4a_nt8_32r, e->lib, "mcpo_mm_q4a_nt8_32r");
+        ADD_PSO(e->p_lm_arg_q4a_nt1, e->lib, "mcpo_lm_argmax_q4a_nt1");
+        ADD_PSO(e->p_lm_arg_q4a_nt1_rms, e->lib, "mcpo_lm_argmax_q4a_nt1_rms");
+        ADD_PSO(e->p_lm_arg_q4a, e->lib, "mcpo_lm_argmax_q4a_s1");
+        ADD_PSO(e->p_lm_arg_q4a_mm, e->lib, "mcpo_mm_q4a_lm_argmax_s1");
+        ADD_PSO(e->p_ssm_out_q4a_nt1, e->lib, "mcpo_ssm_out_q4a_nt1");
+        ADD_PSO(e->p_ssm_out_q4a_nt1_4r_sk4, e->lib, "mcpo_ssm_out_q4a_nt1_4r_sk4");
+        ADD_PSO(e->p_ssm_out_q4a_nt1_2r_sk4, e->lib, "mcpo_ssm_out_q4a_nt1_2r_sk4");
+        ADD_PSO(e->p_moe_gu_q4a_m1_rt, e->lib, "mcpo_moe_gu_q4a_m1_rt");
+        ADD_PSO(e->p_moe_gu_q4a_m1_rt_4r_sk4, e->lib, "mcpo_moe_gu_q4a_m1_rt_4r_sk4");
+        ADD_PSO(e->p_moe_gu_q4a, e->lib, "mcpo_moe_gu_q4a");
+        ADD_PSO(e->p_moe_dn_q4a, e->lib, "mcpo_moe_dn_add_q4a");
+        ADD_PSO(e->p_moe_dn_q4a_e3, e->lib, "mcpo_moe_dn_add_q4a_e3");
+        ADD_PSO(e->p_moe_gu_dedup_q4a, e->lib, "mcpo_moe_gu_dedup_q4a");
+        ADD_PSO(e->p_moe_dn_dedup_q4a, e->lib, "mcpo_moe_dn_dedup_q4a");
+        ADD_PSO(e->p_mm_moe_gu_dedup_q4a, e->lib, "mcpo_mm_moe_gu_dedup_q4a");
+        ADD_PSO(e->p_mm_moe_dn_dedup_q4a, e->lib, "mcpo_mm_moe_dn_dedup_q4a");
+    }
+    ADD_PSO(e->p_gdn_in_proj_q4k_nt1_rms, e->lib, "mcpo_gdn_in_proj_q4k_nt1_rms");
+    ADD_PSO(e->p_gdn_in_proj_q6k_q4k_nt1_rms, e->lib, "mcpo_gdn_in_proj_q6k_q4k_nt1_rms");
+    ADD_PSO(e->p_gqa_qkv_q4k_nt1_rms, e->lib, "mcpo_gqa_qkv_q4k_nt1_rms");
+    ADD_PSO(e->p_gqa_qkv_q4k_q6k_nt1_rms, e->lib, "mcpo_gqa_qkv_q4k_q6k_nt1_rms");
+    ADD_PSO(e->p_gemv_q6_k_nt1_rms, e->lib, "mcpo_gemv_q6_k_nt1_rms");
+    ADD_PSO(e->p_gemv_q4_k_nt1_rms, e->lib, "mcpo_gemv_q4_k_nt1_rms");
+    ADD_PSO(e->p_gemv_q8_0_nt1_rms, e->lib, "mcpo_gemv_q8_0_nt1_rms");
+    ADD_PSO(e->p_gemv_q4_0, e->lib, "mcpo_gemv_q4_0");
+    ADD_PSO(e->p_gemv_f16, e->lib, "mcpo_gemv_f16");
+    ADD_PSO(e->p_gemv_bf16, e->lib, "mcpo_gemv_bf16");
+    ADD_PSO(e->p_gemv_f32, e->lib, "mcpo_gemv_f32");
+    ADD_PSO(e->p_lm_arg_q6_k_nt1, e->lib, "mcpo_lm_argmax_q6_k_nt1");
+    ADD_PSO(e->p_lm_arg_q4_k_nt1, e->lib, "mcpo_lm_argmax_q4_k_nt1");
+    ADD_PSO(e->p_lm_arg_q8_0_nt1, e->lib, "mcpo_lm_argmax_q8_0_nt1");
+    ADD_PSO(e->p_lm_arg_q6_k_nt1_rms, e->lib, "mcpo_lm_argmax_q6_k_nt1_rms");
+    ADD_PSO(e->p_lm_arg_q4_k_nt1_rms, e->lib, "mcpo_lm_argmax_q4_k_nt1_rms");
+    ADD_PSO(e->p_lm_arg_q8_0_nt1_rms, e->lib, "mcpo_lm_argmax_q8_0_nt1_rms");
+    ADD_PSO(e->p_lm_arg_q6_k, e->lib, "mcpo_lm_argmax_q6_k_s1");
+    ADD_PSO(e->p_lm_arg_q4_k, e->lib, "mcpo_lm_argmax_q4_k_s1");
+    ADD_PSO(e->p_lm_arg_q8_0, e->lib, "mcpo_lm_argmax_q8_0_s1");
+    ADD_PSO(e->p_gdn_ba_proj, e->lib, "mcpo_gdn_ba_proj");
+    ADD_PSO(e->p_gdn_ba_proj_rms, e->lib, "mcpo_gdn_ba_proj_rms");
+    ADD_PSO(e->p_gdn_ba_act, e->lib, "mcpo_gdn_ba_act");
+    ADD_PSO(e->p_gdn_conv_step, e->lib, "mcpo_gdn_conv_l2_step");
+    ADD_PSO(e->p_gdn_conv_step128, e->lib, "mcpo_gdn_conv_l2_step128");
+    ADD_PSO(e->p_gdn_conv_pf_par, e->lib, "mcpo_gdn_conv_l2_pf_par");
+    ADD_PSO(e->p_gdn_conv_pf128, e->lib, "mcpo_gdn_conv_l2_pf128");
+    ADD_PSO(e->p_gdn_conv_commit, e->lib, "mcpo_gdn_conv_commit");
+    ADD_PSO(e->p_gdn_conv_pf, e->lib, "mcpo_gdn_conv_l2_prefill");
+    ADD_PSO(e->p_gdn_rec_dec128, e->lib, "mcpo_gdn_rec_dec128");
+    ADD_PSO(e->p_gdn_rec_dec128_fused, e->lib, "mcpo_gdn_rec_dec128_fused");
+    ADD_PSO(e->p_gdn_conv_rec_dec128_fused, e->lib, "mcpo_gdn_conv_rec_dec128_fused");
+    ADD_PSO(e->p_ssm_out_q4_k_nt1, e->lib, "mcpo_ssm_out_q4_k_nt1");
+    ADD_PSO(e->p_ssm_out_q6_k_nt1, e->lib, "mcpo_ssm_out_q6_k_nt1");
+    ADD_PSO(e->p_gdn_rec_pf128, e->lib, "mcpo_gdn_rec_pf128");
+    if (m4) ADD_PSO(e->p_gdn_rec_pf128_8r, e->lib, "mcpo_gdn_rec_pf128_8r");
+    ADD_PSO(e->p_gdn_rec, e->lib, "mcpo_gdn_recurrence");
+    ADD_PSO(e->p_gdn_conv_verify, e->lib, "mcpo_gdn_conv_l2_verify");
+    ADD_PSO(e->p_gdn_rec_verify128, e->lib, "mcpo_gdn_rec_verify128");
+    ADD_PSO(e->p_gdn_rec_verify, e->lib, "mcpo_gdn_rec_verify");
+    ADD_PSO(e->p_gdn_commit_conv, e->lib, "mcpo_gdn_commit_conv_one");
+    ADD_PSO(e->p_gdn_commit_ssm128, e->lib, "mcpo_gdn_commit_ssm_one128");
+    ADD_PSO(e->p_gdn_commit_ssm, e->lib, "mcpo_gdn_commit_ssm_one");
+    ADD_PSO(e->p_gdn_norm, e->lib, "mcpo_gdn_norm_gated");
+    ADD_PSO(e->p_qk_rope_kv, e->lib, "mcpo_qk_norm_rope_kv");
+    ADD_PSO(e->p_gqa_splitk, e->lib, "mcpo_gqa_decode_splitk");
+    ADD_PSO(e->p_gqa_combine, e->lib, "mcpo_gqa_combine_gate");
+    ADD_PSO(e->p_gqa_1split, e->lib, "mcpo_gqa_decode_1split_gate");
+    ADD_PSO(e->p_gqa_1s_256_8sg, e->lib, "mcpo_gqa_1s_256_8sg");
+    ADD_PSO(e->p_gqa_1s_256_16sg, e->lib, "mcpo_gqa_1s_256_16sg");
+    ADD_PSO(e->p_gqa_qk_1s_256_8sg, e->lib, "mcpo_gqa_qk_1s_256_8sg");
+    ADD_PSO(e->p_gqa_qk_1s_256_16sg, e->lib, "mcpo_gqa_qk_1s_256_16sg");
+    ADD_PSO(e->p_gqa_pf, e->lib, "mcpo_gqa_prefill_gate");
+    if (!m4) ADD_PSO(e->p_pf_gqa_8h, e->lib, "mcpo_pf_gqa_8h_m3");
+    ADD_PSO(e->p_router_fused_m1, e->lib, "mcpo_router_gemv_f16_m1");
+    ADD_PSO(e->p_router_fused_m1_rms, e->lib, "mcpo_router_gemv_f16_m1_rms");
+    ADD_PSO(e->p_router_fused_m1_rms_sk4, e->lib, "mcpo_router_gemv_f16_m1_rms_sk4");
+    ADD_PSO(e->p_router_gemv_f16, e->lib, "mcpo_router_gemv_f16");
+    ADD_PSO(e->p_router_topk, e->lib, "mcpo_router_topk");
+    ADD_PSO(e->p_moe_gu_q4_k_m1_rt, e->lib, "mcpo_moe_gu_q4_k_m1_rt");
+    ADD_PSO(e->p_moe_gu_q8_0_m1_rt, e->lib, "mcpo_moe_gu_q8_0_m1_rt");
+    ADD_PSO(e->p_moe_gu_q4_k, e->lib, "mcpo_moe_gu_q4_k");
+    ADD_PSO(e->p_moe_gu_q8_0, e->lib, "mcpo_moe_gu_q8_0");
+    ADD_PSO(e->p_moe_gu_f16, e->lib, "mcpo_moe_gu_f16");
+    ADD_PSO(e->p_moe_gu_bf16, e->lib, "mcpo_moe_gu_bf16");
+    ADD_PSO(e->p_moe_gu_f32, e->lib, "mcpo_moe_gu_f32");
+    ADD_PSO(e->p_moe_dn_q6_k, e->lib, "mcpo_moe_dn_add_q6_k");
+    ADD_PSO(e->p_moe_dn_q6_k_e3, e->lib, "mcpo_moe_dn_add_q6_k_e3");
+    ADD_PSO(e->p_moe_dn_q4_k, e->lib, "mcpo_moe_dn_add_q4_k");
+    ADD_PSO(e->p_moe_dn_q4_k_e3, e->lib, "mcpo_moe_dn_add_q4_k_e3");
+    ADD_PSO(e->p_moe_dn_q8_0, e->lib, "mcpo_moe_dn_add_q8_0");
+    ADD_PSO(e->p_moe_dn_f16, e->lib, "mcpo_moe_dn_add_f16");
+    ADD_PSO(e->p_moe_dn_bf16, e->lib, "mcpo_moe_dn_add_bf16");
+    ADD_PSO(e->p_moe_dn_f32, e->lib, "mcpo_moe_dn_add_f32");
+    ADD_PSO(e->p_moe_dedup_small, e->lib, "mcpo_moe_dedup_small");
+    ADD_PSO(e->p_moe_gu_dedup_q4_k, e->lib, "mcpo_moe_gu_dedup_q4_k");
+    ADD_PSO(e->p_moe_dn_dedup_q6_k, e->lib, "mcpo_moe_dn_dedup_q6_k");
+    ADD_PSO(e->p_moe_gu_dedup_q8_0, e->lib, "mcpo_moe_gu_dedup_q8_0");
+    ADD_PSO(e->p_moe_dn_dedup_q8_0, e->lib, "mcpo_moe_dn_dedup_q8_0");
+    ADD_PSO(e->p_argmax1, e->lib, "mcpo_argmax_stage1");
+    ADD_PSO(e->p_argmax2, e->lib, "mcpo_argmax_stage2");
+    ADD_PSO(e->p_moe_bucket_tiles, e->lib, "mcpo_moe_bucket_tiles");
+    ADD_PSO(e->p_swiglu_pair, e->lib, "mcpo_swiglu_pair");
+    ADD_PSO(e->p_moe_reduce_add, e->lib, "mcpo_moe_reduce_add");
+
+    if (!m4) {
+        uint32_t epi_cnt = need_omni ? 4u : 1u;
+        for (uint32_t i = 0; i < epi_cnt; i++) {
+            ADD_PSO_EPI(e->p_gemm_f16_m3[i], e->lib, "mcpo_gemm_f16_m3", i);
+            ADD_PSO_EPI(e->p_gemm_f16_m3_32[i], e->lib, "mcpo_gemm_f16_m3_32", i);
         }
-        e->p_m4_gemm_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q4a");
-        e->p_m4_gemm_q4a_sk = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q4a_sk");
-        e->p_m4_gemm_q8_0 = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q8_0");
-        e->p_m4_gemm_q4_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q4_k");
-        e->p_m4_gemm_q6_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_gemm_q6_k");
-        e->p_m4_pf_moe_gu_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_gu_q4a");
-        e->p_m4_pf_moe_dn_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_dn_q4a");
-        e->p_m4_pf_moe_gu_q4_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_gu_q4_k");
-        e->p_m4_pf_moe_dn_q6_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_dn_q6_k");
-        e->p_m4_pf_moe_dn_q4_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_dn_q4_k");
-        e->p_m4_pf_moe_gu_q8_0 = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_gu_q8_0");
-        e->p_m4_pf_moe_dn_q8_0 = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_moe_dn_q8_0");
-        e->p_m4_pf_shexp_gu_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_gu_q4a");
-        e->p_m4_pf_shexp_gu_q4_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_gu_q4_k");
-        e->p_m4_pf_shexp_gu_q8_0 = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_gu_q8_0");
-        e->p_m4_pf_shexp_dn_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_dn_q4a");
-        e->p_m4_pf_shexp_dn_q6_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_dn_q6_k");
-        e->p_m4_pf_shexp_dn_q4_k = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_dn_q4_k");
-        e->p_m4_pf_shexp_dn_q8_0 = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_shexp_dn_q8_0");
-        e->p_m4_moe_gu_dedup_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_moe_gu_dedup_q4a");
-        e->p_m4_moe_dn_dedup_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_moe_dn_dedup_q4a");
-        e->p_m4_lm_argmax_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_lm_argmax_q4a");
-        e->p_m4_pf_gqa_8h = make_pso(e->dev, e->m4lib, @"mcpo_m4_pf_gqa_8h");
-        e->p_m4_sdpa_bidir_2 = make_pso(e->dev, e->m4lib, @"mcpo_m4_sdpa_bidir_2");
-        e->p_m4_sdpa_bidir_3 = make_pso(e->dev, e->m4lib, @"mcpo_m4_sdpa_bidir_3");
-        if (probe_metal4_kernel(e->dev, e->queue, e->m4lib, @"mcpo_m4_layout_probe_i8")) {
-            e->p_m4_i8_q64 = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_quantize64");
-            e->p_m4_i8_gemm_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_gemm_q4a");
-            e->p_m4_i8_pf_shexp_gu_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_shexp_gu_q4a");
-            e->p_m4_i8_pf_shexp_dn_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_shexp_dn_q4a");
-            e->p_m4_i8_pf_moe_gu_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_moe_gu_q4a");
-            e->p_m4_i8_pf_moe_dn_q4a = make_pso(e->dev, e->m4lib, @"mcpo_m4_i8_pf_moe_dn_q4a");
-            e->metal4_i8_active = (e->p_m4_i8_q64 != nil && e->p_m4_i8_gemm_q4a != nil &&
-                                   e->p_m4_i8_pf_shexp_gu_q4a != nil && e->p_m4_i8_pf_shexp_dn_q4a != nil &&
-                                   e->p_m4_i8_pf_moe_gu_q4a != nil && e->p_m4_i8_pf_moe_dn_q4a != nil);
+        if (need_q4a) {
+            ADD_PSO(e->p_gemm_q4a_m3, e->lib, "mcpo_gemm_q4a_m3");
+            ADD_PSO(e->p_pf_moe_gu_q4a, e->lib, "mcpo_pf_moe_gu_q4a");
+            ADD_PSO(e->p_pf_moe_dn_q4a, e->lib, "mcpo_pf_moe_dn_q4a");
         }
+        ADD_PSO(e->p_gemm_q8_0_m3, e->lib, "mcpo_gemm_q8_0_m3");
+        ADD_PSO(e->p_gemm_q4_k_m3, e->lib, "mcpo_gemm_q4_k_m3");
+        ADD_PSO(e->p_gemm_q6_k_m3, e->lib, "mcpo_gemm_q6_k_m3");
+        ADD_PSO(e->p_pf_moe_gu_q4_k, e->lib, "mcpo_pf_moe_gu_q4_k");
+        ADD_PSO(e->p_pf_moe_gu_q8_0, e->lib, "mcpo_pf_moe_gu_q8_0");
+        ADD_PSO(e->p_pf_moe_dn_q6_k, e->lib, "mcpo_pf_moe_dn_q6_k");
+        ADD_PSO(e->p_pf_moe_dn_q4_k, e->lib, "mcpo_pf_moe_dn_q4_k");
+        ADD_PSO(e->p_pf_moe_dn_q8_0, e->lib, "mcpo_pf_moe_dn_q8_0");
+    }
+
+    if (need_omni) {
+        ADD_PSO(e->p_layernorm, e->lib, "mcpo_layernorm_f32");
+        if (!m4) ADD_PSO(e->p_sdpa_bidir_tc, e->lib, "mcpo_sdpa_bidir_tc");
+        ADD_PSO(e->p_sdpa_bidir, e->lib, "mcpo_sdpa_bidir");
+        ADD_PSO(e->p_vis_win2x2, e->lib, "mcpo_vision_win2x2_attn");
+        ADD_PSO(e->p_vis_merge2x2, e->lib, "mcpo_vision_merge2x2");
+        ADD_PSO(e->p_vis_add_pos, e->lib, "mcpo_vision_add_pos");
+        ADD_PSO(e->p_aud_im2col, e->lib, "mcpo_audio_im2col");
+        ADD_PSO(e->p_aud_add_pos, e->lib, "mcpo_audio_add_pos");
+        ADD_PSO(e->p_aud_avgpool, e->lib, "mcpo_audio_avgpool");
+    }
+
+    if (m4) {
+        uint32_t epi_cnt = need_omni ? 4u : 1u;
+        for (uint32_t i = 0; i < epi_cnt; i++) {
+            ADD_PSO_EPI(e->p_m4_gemm_f16[i], e->m4lib, "mcpo_m4_gemm_f16", i);
+            ADD_PSO_EPI(e->p_m4_gemm_f16_128x64[i], e->m4lib, "mcpo_m4_gemm_f16_128x64", i);
+            ADD_PSO_EPI(e->p_m4_gemm_f16_64x64[i], e->m4lib, "mcpo_m4_gemm_f16_64x64", i);
+        }
+        if (need_q4a) {
+            ADD_PSO(e->p_m4_gemm_q4a, e->m4lib, "mcpo_m4_gemm_q4a");
+            ADD_PSO(e->p_m4_gemm_q4a_sk, e->m4lib, "mcpo_m4_gemm_q4a_sk");
+            ADD_PSO(e->p_m4_pf_moe_gu_q4a, e->m4lib, "mcpo_m4_pf_moe_gu_q4a");
+            ADD_PSO(e->p_m4_pf_moe_dn_q4a, e->m4lib, "mcpo_m4_pf_moe_dn_q4a");
+            ADD_PSO(e->p_m4_pf_shexp_gu_q4a, e->m4lib, "mcpo_m4_pf_shexp_gu_q4a");
+            ADD_PSO(e->p_m4_pf_shexp_dn_q4a, e->m4lib, "mcpo_m4_pf_shexp_dn_q4a");
+            ADD_PSO(e->p_m4_moe_gu_dedup_q4a, e->m4lib, "mcpo_m4_moe_gu_dedup_q4a");
+            ADD_PSO(e->p_m4_moe_dn_dedup_q4a, e->m4lib, "mcpo_m4_moe_dn_dedup_q4a");
+            ADD_PSO(e->p_m4_lm_argmax_q4a, e->m4lib, "mcpo_m4_lm_argmax_q4a");
+        }
+        ADD_PSO(e->p_m4_gemm_q8_0, e->m4lib, "mcpo_m4_gemm_q8_0");
+        ADD_PSO(e->p_m4_gemm_q4_k, e->m4lib, "mcpo_m4_gemm_q4_k");
+        ADD_PSO(e->p_m4_gemm_q6_k, e->m4lib, "mcpo_m4_gemm_q6_k");
+        ADD_PSO(e->p_m4_pf_moe_gu_q4_k, e->m4lib, "mcpo_m4_pf_moe_gu_q4_k");
+        ADD_PSO(e->p_m4_pf_moe_dn_q6_k, e->m4lib, "mcpo_m4_pf_moe_dn_q6_k");
+        ADD_PSO(e->p_m4_pf_moe_dn_q4_k, e->m4lib, "mcpo_m4_pf_moe_dn_q4_k");
+        ADD_PSO(e->p_m4_pf_moe_gu_q8_0, e->m4lib, "mcpo_m4_pf_moe_gu_q8_0");
+        ADD_PSO(e->p_m4_pf_moe_dn_q8_0, e->m4lib, "mcpo_m4_pf_moe_dn_q8_0");
+        ADD_PSO(e->p_m4_pf_shexp_gu_q4_k, e->m4lib, "mcpo_m4_pf_shexp_gu_q4_k");
+        ADD_PSO(e->p_m4_pf_shexp_gu_q8_0, e->m4lib, "mcpo_m4_pf_shexp_gu_q8_0");
+        ADD_PSO(e->p_m4_pf_shexp_dn_q6_k, e->m4lib, "mcpo_m4_pf_shexp_dn_q6_k");
+        ADD_PSO(e->p_m4_pf_shexp_dn_q4_k, e->m4lib, "mcpo_m4_pf_shexp_dn_q4_k");
+        ADD_PSO(e->p_m4_pf_shexp_dn_q8_0, e->m4lib, "mcpo_m4_pf_shexp_dn_q8_0");
+        ADD_PSO(e->p_m4_pf_gqa_8h, e->m4lib, "mcpo_m4_pf_gqa_8h");
+        if (need_omni) {
+            ADD_PSO(e->p_m4_sdpa_bidir_2, e->m4lib, "mcpo_m4_sdpa_bidir_2");
+            ADD_PSO(e->p_m4_sdpa_bidir_3, e->m4lib, "mcpo_m4_sdpa_bidir_3");
+        }
+        if (need_i8) {
+            ADD_PSO(e->p_m4_i8_q64, e->m4lib, "mcpo_m4_i8_quantize64");
+            ADD_PSO(e->p_m4_i8_gemm_q4a, e->m4lib, "mcpo_m4_i8_gemm_q4a");
+            ADD_PSO(e->p_m4_i8_pf_shexp_gu_q4a, e->m4lib, "mcpo_m4_i8_pf_shexp_gu_q4a");
+            ADD_PSO(e->p_m4_i8_pf_shexp_dn_q4a, e->m4lib, "mcpo_m4_i8_pf_shexp_dn_q4a");
+            ADD_PSO(e->p_m4_i8_pf_moe_gu_q4a, e->m4lib, "mcpo_m4_i8_pf_moe_gu_q4a");
+            ADD_PSO(e->p_m4_i8_pf_moe_dn_q4a, e->m4lib, "mcpo_m4_i8_pf_moe_dn_q4a");
+        }
+    }
+    #undef ADD_PSO
+    #undef ADD_PSO_EPI
+
+    const mcpo_pso_spec_t *sp_arr = specs;
+    dispatch_apply((size_t)n_specs, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t idx) {
+        @autoreleasepool {
+            const mcpo_pso_spec_t *sp = &sp_arr[idx];
+            *(sp->slot) = make_pso_spec(
+                e->dev, sp->lib, [NSString stringWithUTF8String:sp->name],
+                sp->has_epi, sp->epi);
+        }
+    });
+    if (need_i8) {
+        e->metal4_i8_active = (e->p_m4_i8_q64 != nil && e->p_m4_i8_gemm_q4a != nil &&
+                               e->p_m4_i8_pf_shexp_gu_q4a != nil && e->p_m4_i8_pf_shexp_dn_q4a != nil &&
+                               e->p_m4_i8_pf_moe_gu_q4a != nil && e->p_m4_i8_pf_moe_dn_q4a != nil);
     }
 
     if (gguf_open(&e->gguf, gguf_path) != 0 || mcpo_parse_llm_cfg(&e->gguf, &e->cfg) != 0) {
