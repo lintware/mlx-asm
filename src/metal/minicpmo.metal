@@ -177,12 +177,10 @@ static inline float q4_k_lane_dot(device const block_q4_K &blk, uint j, uint l, 
     return fma(d1, dot(float4(q & 0x0Fu), x0), fma(-m1, s0, fma(d2, dot(float4(q >> 4), x1), -m2 * s1)));
 }
 
-static inline float q4_k_lane16_dot(device const block_q4_K &blk, uint j, uint l,
-                                    float4 x00, float4 x01, float4 x10, float4 x11,
-                                    float s0, float s1) {
+static inline void q4_k_scales(device const block_q4_K &blk, uint j,
+                               thread float &d1, thread float &m1, thread float &d2, thread float &m2) {
     float gd = float(blk.d);
     float gm = float(blk.dmin);
-    float d1, m1, d2, m2;
     if (j < 2u) {
         ushort sd = *(device const ushort *)(blk.scales + j * 2u);
         ushort sm = *(device const ushort *)(blk.scales + 4u + j * 2u);
@@ -200,6 +198,13 @@ static inline float q4_k_lane16_dot(device const block_q4_K &blk, uint j, uint l
         d2 = gd * float(((slo >> 8) & 0x0Fu) | ((shd >> 10) & 0x30u));
         m2 = gm * float(((slo >> 12) & 0x0Fu) | ((shm >> 10) & 0x30u));
     }
+}
+
+static inline float q4_k_lane16_dot(device const block_q4_K &blk, uint j, uint l,
+                                    float4 x00, float4 x01, float4 x10, float4 x11,
+                                    float s0, float s1) {
+    float d1, m1, d2, m2;
+    q4_k_scales(blk, j, d1, m1, d2, m2);
     device const uchar4 *qp = (device const uchar4 *)(blk.qs + j * 32u + l);
     uchar4 qa = qp[0];
     uchar4 qb = qp[1];
@@ -980,28 +985,44 @@ static inline void q4k_nt1_rms_2r(
     uint nb = K >> 8;
     device const block_q4_K *w0 = W + ulong(r0) * nb;
     device const block_q4_K *w1 = ok1 ? (w0 + nb) : w0;
-    uint ib = lane >> 4;
-    uint j = (lane >> 2) & 3u;
-    uint l = (lane & 3u) * 8u;
+    uint ib = lane >> 3;
+    uint j = (lane >> 1) & 3u;
+    uint l = (lane & 1u) * 16u;
     float ss = 0.0f;
     float a0 = 0.0f, a1 = 0.0f;
-    for (uint b = ib; b < nb; b += 2u) {
+    for (uint b = ib; b < nb; b += 4u) {
         uint off = b * 256u + j * 64u + l;
         device const float *xt = X + off;
         device const float *wt = Wn + off;
-        float4 x00 = *(device const float4 *)(xt);
-        float4 x01 = *(device const float4 *)(xt + 4u);
-        float4 x10 = *(device const float4 *)(xt + 32u);
-        float4 x11 = *(device const float4 *)(xt + 36u);
-        ss += (dot(x00, x00) + dot(x01, x01)) + (dot(x10, x10) + dot(x11, x11));
-        x00 *= *(device const float4 *)(wt);
-        x01 *= *(device const float4 *)(wt + 4u);
-        x10 *= *(device const float4 *)(wt + 32u);
-        x11 *= *(device const float4 *)(wt + 36u);
-        float s0 = ((x00.x + x00.y) + (x00.z + x00.w)) + ((x01.x + x01.y) + (x01.z + x01.w));
-        float s1 = ((x10.x + x10.y) + (x10.z + x10.w)) + ((x11.x + x11.y) + (x11.z + x11.w));
-        a0 += q4_k_lane16_dot(w0[b], j, l, x00, x01, x10, x11, s0, s1);
-        if (ok1) a1 += q4_k_lane16_dot(w1[b], j, l, x00, x01, x10, x11, s0, s1);
+        uint4 qa = *(device const uint4 *)(w0[b].qs + j * 32u + l);
+        uint4 qb = *(device const uint4 *)(w1[b].qs + j * 32u + l);
+        float s0 = 0.0f, s1 = 0.0f;
+        float d0_0 = 0.0f, d1_0 = 0.0f, d0_1 = 0.0f, d1_1 = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            float4 x0 = *(device const float4 *)(xt + c * 4u);
+            float4 x1 = *(device const float4 *)(xt + 32u + c * 4u);
+            ss += dot(x0, x0) + dot(x1, x1);
+            x0 *= *(device const float4 *)(wt + c * 4u);
+            x1 *= *(device const float4 *)(wt + 32u + c * 4u);
+            s0 += (x0.x + x0.y) + (x0.z + x0.w);
+            s1 += (x1.x + x1.y) + (x1.z + x1.w);
+            uchar4 q0 = as_type<uchar4>(qa[c]);
+            d0_0 += dot(float4(q0 & 0x0Fu), x0);
+            d1_0 += dot(float4(q0 >> 4), x1);
+            if (ok1) {
+                uchar4 q1 = as_type<uchar4>(qb[c]);
+                d0_1 += dot(float4(q1 & 0x0Fu), x0);
+                d1_1 += dot(float4(q1 >> 4), x1);
+            }
+        }
+        float d1, m1, d2, m2;
+        q4_k_scales(w0[b], j, d1, m1, d2, m2);
+        a0 += fma(d1, d0_0, fma(-m1, s0, fma(d2, d1_0, -m2 * s1)));
+        if (ok1) {
+            q4_k_scales(w1[b], j, d1, m1, d2, m2);
+            a1 += fma(d1, d0_1, fma(-m1, s0, fma(d2, d1_1, -m2 * s1)));
+        }
     }
     float inv = rsqrt(simd_sum(ss) / float(K) + eps);
     a0 = simd_sum(a0) * inv;
@@ -1779,20 +1800,38 @@ kernel void mcpo_gemv_q4_k_nt1(
     bool ok1 = (r0 + 1u) < N;
     device const block_q4_K *w0 = W + ulong(r0) * nb;
     device const block_q4_K *w1 = ok1 ? (w0 + nb) : w0;
-    uint ib = lane >> 4;
-    uint j = (lane >> 2) & 3u;
-    uint l = (lane & 3u) * 8u;
+    uint ib = lane >> 3;
+    uint j = (lane >> 1) & 3u;
+    uint l = (lane & 1u) * 16u;
     float a0 = 0.0f, a1 = 0.0f;
-    for (uint b = ib; b < nb; b += 2u) {
+    for (uint b = ib; b < nb; b += 4u) {
         device const float *xt = X + b * 256u + j * 64u + l;
-        float4 x00 = *(device const float4 *)(xt);
-        float4 x01 = *(device const float4 *)(xt + 4u);
-        float4 x10 = *(device const float4 *)(xt + 32u);
-        float4 x11 = *(device const float4 *)(xt + 36u);
-        float s0 = ((x00.x + x00.y) + (x00.z + x00.w)) + ((x01.x + x01.y) + (x01.z + x01.w));
-        float s1 = ((x10.x + x10.y) + (x10.z + x10.w)) + ((x11.x + x11.y) + (x11.z + x11.w));
-        a0 += q4_k_lane16_dot(w0[b], j, l, x00, x01, x10, x11, s0, s1);
-        if (ok1) a1 += q4_k_lane16_dot(w1[b], j, l, x00, x01, x10, x11, s0, s1);
+        uint4 qa = *(device const uint4 *)(w0[b].qs + j * 32u + l);
+        uint4 qb = *(device const uint4 *)(w1[b].qs + j * 32u + l);
+        float s0 = 0.0f, s1 = 0.0f;
+        float d0_0 = 0.0f, d1_0 = 0.0f, d0_1 = 0.0f, d1_1 = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            float4 x0 = *(device const float4 *)(xt + c * 4u);
+            float4 x1 = *(device const float4 *)(xt + 32u + c * 4u);
+            s0 += (x0.x + x0.y) + (x0.z + x0.w);
+            s1 += (x1.x + x1.y) + (x1.z + x1.w);
+            uchar4 q0 = as_type<uchar4>(qa[c]);
+            d0_0 += dot(float4(q0 & 0x0Fu), x0);
+            d1_0 += dot(float4(q0 >> 4), x1);
+            if (ok1) {
+                uchar4 q1 = as_type<uchar4>(qb[c]);
+                d0_1 += dot(float4(q1 & 0x0Fu), x0);
+                d1_1 += dot(float4(q1 >> 4), x1);
+            }
+        }
+        float d1, m1, d2, m2;
+        q4_k_scales(w0[b], j, d1, m1, d2, m2);
+        a0 += fma(d1, d0_0, fma(-m1, s0, fma(d2, d1_0, -m2 * s1)));
+        if (ok1) {
+            q4_k_scales(w1[b], j, d1, m1, d2, m2);
+            a1 += fma(d1, d0_1, fma(-m1, s0, fma(d2, d1_1, -m2 * s1)));
+        }
     }
     a0 = simd_sum(a0);
     a1 = simd_sum(a1);
@@ -5619,23 +5658,50 @@ kernel void mcpo_moe_gu_q4_k_m1_rt(
     device const block_q4_K *wu0 = wu_base + ulong(r0) * nb;
     device const block_q4_K *wu1 = ok1 ? (wu0 + nb) : wu0;
 
-    uint ib = lane >> 4;
-    uint j = (lane >> 2) & 3u;
-    uint l = (lane & 3u) * 8u;
+    uint ib = lane >> 3;
+    uint j = (lane >> 1) & 3u;
+    uint l = (lane & 1u) * 16u;
     float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
-    for (uint b = ib; b < nb; b += 2u) {
-        uint xb = b * 256u + j * 64u + l;
-        float4 x00 = *(device const float4 *)(x + xb);
-        float4 x01 = *(device const float4 *)(x + xb + 4u);
-        float4 x10 = *(device const float4 *)(x + xb + 32u);
-        float4 x11 = *(device const float4 *)(x + xb + 36u);
-        float s0 = ((x00.x + x00.y) + (x00.z + x00.w)) + ((x01.x + x01.y) + (x01.z + x01.w));
-        float s1 = ((x10.x + x10.y) + (x10.z + x10.w)) + ((x11.x + x11.y) + (x11.z + x11.w));
-        g0 += q4_k_lane16_dot(wg0[b], j, l, x00, x01, x10, x11, s0, s1);
-        u0 += q4_k_lane16_dot(wu0[b], j, l, x00, x01, x10, x11, s0, s1);
+    for (uint b = ib; b < nb; b += 4u) {
+        device const float *xt = x + b * 256u + j * 64u + l;
+        uint4 qg0 = *(device const uint4 *)(wg0[b].qs + j * 32u + l);
+        uint4 qu0 = *(device const uint4 *)(wu0[b].qs + j * 32u + l);
+        uint4 qg1 = *(device const uint4 *)(wg1[b].qs + j * 32u + l);
+        uint4 qu1 = *(device const uint4 *)(wu1[b].qs + j * 32u + l);
+        float s0 = 0.0f, s1 = 0.0f;
+        float dg0_0 = 0.0f, dg1_0 = 0.0f, du0_0 = 0.0f, du1_0 = 0.0f;
+        float dg0_1 = 0.0f, dg1_1 = 0.0f, du0_1 = 0.0f, du1_1 = 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < 4u; ++c) {
+            float4 x0 = *(device const float4 *)(xt + c * 4u);
+            float4 x1 = *(device const float4 *)(xt + 32u + c * 4u);
+            s0 += (x0.x + x0.y) + (x0.z + x0.w);
+            s1 += (x1.x + x1.y) + (x1.z + x1.w);
+            uchar4 a0 = as_type<uchar4>(qg0[c]);
+            dg0_0 += dot(float4(a0 & 0x0Fu), x0);
+            dg1_0 += dot(float4(a0 >> 4), x1);
+            uchar4 b0 = as_type<uchar4>(qu0[c]);
+            du0_0 += dot(float4(b0 & 0x0Fu), x0);
+            du1_0 += dot(float4(b0 >> 4), x1);
+            if (ok1) {
+                uchar4 a1 = as_type<uchar4>(qg1[c]);
+                dg0_1 += dot(float4(a1 & 0x0Fu), x0);
+                dg1_1 += dot(float4(a1 >> 4), x1);
+                uchar4 b1 = as_type<uchar4>(qu1[c]);
+                du0_1 += dot(float4(b1 & 0x0Fu), x0);
+                du1_1 += dot(float4(b1 >> 4), x1);
+            }
+        }
+        float d1, m1, d2, m2;
+        q4_k_scales(wg0[b], j, d1, m1, d2, m2);
+        g0 += fma(d1, dg0_0, fma(-m1, s0, fma(d2, dg1_0, -m2 * s1)));
+        q4_k_scales(wu0[b], j, d1, m1, d2, m2);
+        u0 += fma(d1, du0_0, fma(-m1, s0, fma(d2, du1_0, -m2 * s1)));
         if (ok1) {
-            g1 += q4_k_lane16_dot(wg1[b], j, l, x00, x01, x10, x11, s0, s1);
-            u1 += q4_k_lane16_dot(wu1[b], j, l, x00, x01, x10, x11, s0, s1);
+            q4_k_scales(wg1[b], j, d1, m1, d2, m2);
+            g1 += fma(d1, dg0_1, fma(-m1, s0, fma(d2, dg1_1, -m2 * s1)));
+            q4_k_scales(wu1[b], j, d1, m1, d2, m2);
+            u1 += fma(d1, du0_1, fma(-m1, s0, fma(d2, du1_1, -m2 * s1)));
         }
     }
     g0 = simd_sum(g0); g1 = simd_sum(g1);
