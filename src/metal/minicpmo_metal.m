@@ -320,6 +320,7 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_argmax1;
     id<MTLComputePipelineState> p_argmax2;
     id<MTLComputePipelineState> p_gemm_f16_m3[4];
+    id<MTLComputePipelineState> p_gemm_f16_m3_32[4];
     id<MTLComputePipelineState> p_gemm_q4a_m3;
     id<MTLComputePipelineState> p_gemm_q8_0_m3;
     id<MTLComputePipelineState> p_gemm_q4_k_m3;
@@ -1078,9 +1079,23 @@ static void encode_f16_linear(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
                               uint32_t epilogue, uint32_t add_res)
 {
     uint32_t cfg[5] = { M, N, K, B ? 1u : 0u, add_res };
-    id<MTLComputePipelineState> pso = e->metal4_active ? e->p_m4_gemm_f16[epilogue] : e->p_gemm_f16_m3[epilogue];
-    uint32_t n_tile = e->metal4_active ? 128u : 64u;
-    uint32_t m_tile = e->metal4_active ? 32u : 64u;
+    id<MTLComputePipelineState> pso = nil;
+    uint32_t n_tile = 64u;
+    uint32_t m_tile = 64u;
+    if (e->metal4_active) {
+        pso = e->p_m4_gemm_f16[epilogue];
+        n_tile = 128u;
+        m_tile = 32u;
+    } else {
+        uint32_t tg64 = ((N + 63u) >> 6) * ((M + 63u) >> 6);
+        if (tg64 < 180u && e->p_gemm_f16_m3_32[epilogue]) {
+            pso = e->p_gemm_f16_m3_32[epilogue];
+            n_tile = 32u;
+            m_tile = 32u;
+        } else {
+            pso = e->p_gemm_f16_m3[epilogue];
+        }
+    }
     [enc setComputePipelineState:pso];
     [enc setBytes:cfg length:sizeof(cfg) atIndex:0];
     [enc setBuffer:A offset:a_off atIndex:1];
@@ -2654,6 +2669,7 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_argmax2 = make_pso(e->dev, e->lib, @"mcpo_argmax_stage2");
     for (uint32_t i = 0; i < 4; i++) {
         e->p_gemm_f16_m3[i] = make_pso_epilogue(e->dev, e->lib, @"mcpo_gemm_f16_m3", i);
+        e->p_gemm_f16_m3_32[i] = make_pso_epilogue(e->dev, e->lib, @"mcpo_gemm_f16_m3_32", i);
     }
     e->p_gemm_q4a_m3 = make_pso(e->dev, e->lib, @"mcpo_gemm_q4a_m3");
     e->p_gemm_q8_0_m3 = make_pso(e->dev, e->lib, @"mcpo_gemm_q8_0_m3");
