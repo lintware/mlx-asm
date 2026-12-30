@@ -2909,11 +2909,30 @@ kernel void mcpo_m4_sdpa_bidir_t(
     threadgroup float row_l[4][16];
     threadgroup float row_a[4][16];
 
-    for (uint idx = tid; idx < 64u * 80u; idx += 128u) {
-        uint r = idx / 80u;
-        uint col = idx % 80u;
-        uint gr = q0 + r;
-        sq[r][col] = (gr < seq && col < hd) ? half(q[ulong(gr) * dim + h * hd + col]) : 0.0h;
+    bool vec4 = ((hd & 3u) == 0u) && ((dim & 3u) == 0u);
+    uint rl = tid >> 2;
+    uint q4 = tid & 3u;
+
+    if (vec4) {
+        uint gr0 = q0 + rl;
+        uint gr1 = gr0 + 32u;
+        #pragma unroll
+        for (uint it = 0u; it < 5u; ++it) {
+            uint col = (q4 + it * 4u) * 4u;
+            *(threadgroup half4 *)(sq[rl] + col) = (gr0 < seq && col < hd)
+                ? half4(*(device const float4 *)(q + ulong(gr0) * dim + h * hd + col))
+                : half4(0.0h);
+            *(threadgroup half4 *)(sq[rl + 32u] + col) = (gr1 < seq && col < hd)
+                ? half4(*(device const float4 *)(q + ulong(gr1) * dim + h * hd + col))
+                : half4(0.0h);
+        }
+    } else {
+        for (uint idx = tid; idx < 64u * 80u; idx += 128u) {
+            uint r = idx / 80u;
+            uint col = idx % 80u;
+            uint gr = q0 + r;
+            sq[r][col] = (gr < seq && col < hd) ? half(q[ulong(gr) * dim + h * hd + col]) : 0.0h;
+        }
     }
     if (lane < 16u) {
         row_m[sg][lane] = -1e30f;
@@ -2934,10 +2953,20 @@ kernel void mcpo_m4_sdpa_bidir_t(
 
     for (uint t0 = 0u; t0 < seq; t0 += 32u) {
         uint tn = min(32u, seq - t0);
-        for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
-            uint r = idx / 80u;
-            uint col = idx % 80u;
-            skv_mem[idx] = (r < tn && col < hd) ? half(k[ulong(t0 + r) * dim + h * hd + col]) : 0.0h;
+        if (vec4) {
+            #pragma unroll
+            for (uint it = 0u; it < 5u; ++it) {
+                uint col = (q4 + it * 4u) * 4u;
+                *(threadgroup half4 *)(skv_mem + rl * 80u + col) = (rl < tn && col < hd)
+                    ? half4(*(device const float4 *)(k + ulong(t0 + rl) * dim + h * hd + col))
+                    : half4(0.0h);
+            }
+        } else {
+            for (uint idx = tid; idx < 32u * 80u; idx += 128u) {
+                uint r = idx / 80u;
+                uint col = idx % 80u;
+                skv_mem[idx] = (r < tn && col < hd) ? half(k[ulong(t0 + r) * dim + h * hd + col]) : 0.0h;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2981,11 +3010,25 @@ kernel void mcpo_m4_sdpa_bidir_t(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint v_cols = NO * 32u;
-        for (uint idx = tid; idx < 32u * v_cols; idx += 128u) {
-            uint kt = idx / v_cols;
-            uint d = idx % v_cols;
-            skv_mem[d * 32u + kt] = (kt < tn && d < hd) ? half(v[ulong(t0 + kt) * dim + h * hd + d]) : 0.0h;
+        if (vec4) {
+            #pragma unroll
+            for (uint it = 0u; it < NO * 2u; ++it) {
+                uint d = (q4 + it * 4u) * 4u;
+                half4 vv = (rl < tn && d < hd)
+                    ? half4(*(device const float4 *)(v + ulong(t0 + rl) * dim + h * hd + d))
+                    : half4(0.0h);
+                skv_mem[(d + 0u) * 32u + rl] = vv.x;
+                skv_mem[(d + 1u) * 32u + rl] = vv.y;
+                skv_mem[(d + 2u) * 32u + rl] = vv.z;
+                skv_mem[(d + 3u) * 32u + rl] = vv.w;
+            }
+        } else {
+            uint v_cols = NO * 32u;
+            for (uint idx = tid; idx < 32u * v_cols; idx += 128u) {
+                uint kt = idx / v_cols;
+                uint d = idx % v_cols;
+                skv_mem[d * 32u + kt] = (kt < tn && d < hd) ? half(v[ulong(t0 + kt) * dim + h * hd + d]) : 0.0h;
+            }
         }
         if (t0 > 0u) {
             float a0 = row_a[sg][c.y];
@@ -3042,17 +3085,44 @@ kernel void mcpo_m4_sdpa_bidir_t(
     uint gr0 = q0 + sg * 16u + c.y;
     uint gr1 = gr0 + 8u;
 
-    #pragma unroll
-    for (ushort e = 0u; e < 16u; ++e) {
-        uint is_hi_r = (e >> 2) & 1u;
-        uint gr = is_hi_r ? gr1 : gr0;
-        float inv = is_hi_r ? inv1 : inv0;
-        uint col0 = c.x + (e >> 3) * 16u + (e & 3u);
-        if (gr < seq) {
-            ulong base = ulong(gr) * dim + h * hd;
-            if (col0 < hd) out[base + col0] = O0[e] * inv;
-            if (col0 + 32u < hd) out[base + col0 + 32u] = O1[e] * inv;
-            if (NO > 2u && col0 + 64u < hd) out[base + col0 + 64u] = O2[e] * inv;
+    if (vec4) {
+        uint col0 = c.x;
+        uint col1 = c.x + 16u;
+        if (gr0 < seq) {
+            ulong b0 = ulong(gr0) * dim + h * hd;
+            if (col0 < hd) *(device float4 *)(out + b0 + col0) = float4(O0[0], O0[1], O0[2], O0[3]) * inv0;
+            if (col1 < hd) *(device float4 *)(out + b0 + col1) = float4(O0[8], O0[9], O0[10], O0[11]) * inv0;
+            if (col0 + 32u < hd) *(device float4 *)(out + b0 + col0 + 32u) = float4(O1[0], O1[1], O1[2], O1[3]) * inv0;
+            if (col1 + 32u < hd) *(device float4 *)(out + b0 + col1 + 32u) = float4(O1[8], O1[9], O1[10], O1[11]) * inv0;
+            if (NO > 2u) {
+                if (col0 + 64u < hd) *(device float4 *)(out + b0 + col0 + 64u) = float4(O2[0], O2[1], O2[2], O2[3]) * inv0;
+                if (col1 + 64u < hd) *(device float4 *)(out + b0 + col1 + 64u) = float4(O2[8], O2[9], O2[10], O2[11]) * inv0;
+            }
+        }
+        if (gr1 < seq) {
+            ulong b1 = ulong(gr1) * dim + h * hd;
+            if (col0 < hd) *(device float4 *)(out + b1 + col0) = float4(O0[4], O0[5], O0[6], O0[7]) * inv1;
+            if (col1 < hd) *(device float4 *)(out + b1 + col1) = float4(O0[12], O0[13], O0[14], O0[15]) * inv1;
+            if (col0 + 32u < hd) *(device float4 *)(out + b1 + col0 + 32u) = float4(O1[4], O1[5], O1[6], O1[7]) * inv1;
+            if (col1 + 32u < hd) *(device float4 *)(out + b1 + col1 + 32u) = float4(O1[12], O1[13], O1[14], O1[15]) * inv1;
+            if (NO > 2u) {
+                if (col0 + 64u < hd) *(device float4 *)(out + b1 + col0 + 64u) = float4(O2[4], O2[5], O2[6], O2[7]) * inv1;
+                if (col1 + 64u < hd) *(device float4 *)(out + b1 + col1 + 64u) = float4(O2[12], O2[13], O2[14], O2[15]) * inv1;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (ushort e = 0u; e < 16u; ++e) {
+            uint is_hi_r = (e >> 2) & 1u;
+            uint gr = is_hi_r ? gr1 : gr0;
+            float inv = is_hi_r ? inv1 : inv0;
+            uint col0 = c.x + (e >> 3) * 16u + (e & 3u);
+            if (gr < seq) {
+                ulong base = ulong(gr) * dim + h * hd;
+                if (col0 < hd) out[base + col0] = O0[e] * inv;
+                if (col0 + 32u < hd) out[base + col0 + 32u] = O1[e] * inv;
+                if (NO > 2u && col0 + 64u < hd) out[base + col0 + 64u] = O2[e] * inv;
+            }
         }
     }
 }
