@@ -1088,7 +1088,7 @@ static void encode_f16_linear(mcpo_metal_engine_t *e, id<MTLComputeCommandEncode
         m_tile = 32u;
     } else {
         uint32_t tg64 = ((N + 63u) >> 6) * ((M + 63u) >> 6);
-        if (tg64 < 180u && e->p_gemm_f16_m3_32[epilogue]) {
+        if (tg64 < 2048u && e->p_gemm_f16_m3_32[epilogue]) {
             pso = e->p_gemm_f16_m3_32[epilogue];
             n_tile = 32u;
             m_tile = 32u;
