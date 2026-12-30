@@ -1151,7 +1151,8 @@ static inline void q6k_nt1_rms_2r(
     }
 }
 
-kernel void mcpo_gdn_in_proj_qk_nt1_rms(
+template <bool QKV_Q6K>
+kernel void mcpo_gdn_in_proj_qk_nt1_rms_t(
     constant uint *cfg [[buffer(0)]],
     device const uchar *w_qkv [[buffer(1)]],
     device const block_q4_K *w_gate [[buffer(2)]],
@@ -1172,7 +1173,6 @@ kernel void mcpo_gdn_in_proj_qk_nt1_rms(
     uint hv = cfg[2];
     uint dim = cfg[3];
     float eps = as_type<float>(cfg[4]);
-    uint qkv_is_q6k = cfg[5];
     uint ntg_ba = (hv + 3u) >> 2;
     uint ntg_qkv = (qkv_dim + 7u) >> 3;
     if (tg_id < ntg_ba) {
@@ -1204,7 +1204,7 @@ kernel void mcpo_gdn_in_proj_qk_nt1_rms(
     } else if (tg_id < ntg_ba + ntg_qkv) {
         uint lt = tg_id - ntg_ba;
         uint r0 = (lt * 4u + sg) * 2u;
-        if (qkv_is_q6k) {
+        if (QKV_Q6K) {
             q6k_nt1_rms_2r((device const block_q6_K *)w_qkv, qkv_dim, dim, X, Wn, y_qkv, r0, eps, lane);
         } else {
             q4k_nt1_rms_2r((device const block_q4_K *)w_qkv, qkv_dim, dim, X, Wn, y_qkv, r0, eps, lane);
@@ -1215,8 +1215,11 @@ kernel void mcpo_gdn_in_proj_qk_nt1_rms(
         q4k_nt1_rms_2r(w_gate, v_dim, dim, X, Wn, y_z, r0, eps, lane);
     }
 }
+template [[host_name("mcpo_gdn_in_proj_q4k_nt1_rms")]] kernel void mcpo_gdn_in_proj_qk_nt1_rms_t<false>(constant uint*, device const uchar*, device const block_q4_K*, device const half*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device float*, uint, ushort, ushort);
+template [[host_name("mcpo_gdn_in_proj_q6k_q4k_nt1_rms")]] kernel void mcpo_gdn_in_proj_qk_nt1_rms_t<true>(constant uint*, device const uchar*, device const block_q4_K*, device const half*, device const float*, device const float*, device const float*, device const float*, device float*, device float*, device float*, uint, ushort, ushort);
 
-kernel void mcpo_gqa_qkv_qk_nt1_rms(
+template <bool V_Q6K>
+kernel void mcpo_gqa_qkv_qk_nt1_rms_t(
     constant uint *cfg [[buffer(0)]],
     device const block_q4_K *w_q [[buffer(1)]],
     device const block_q4_K *w_k [[buffer(2)]],
@@ -1234,7 +1237,6 @@ kernel void mcpo_gqa_qkv_qk_nt1_rms(
     uint kv_dim = cfg[1];
     uint dim = cfg[2];
     float eps = as_type<float>(cfg[3]);
-    uint v_is_q6k = cfg[4];
     uint ntg_q = (full_q_dim + 7u) >> 3;
     uint ntg_k = (kv_dim + 7u) >> 3;
     if (tg_id < ntg_q) {
@@ -1245,13 +1247,15 @@ kernel void mcpo_gqa_qkv_qk_nt1_rms(
     } else {
         uint lt = tg_id - ntg_q - ntg_k;
         uint r0 = (lt * 4u + sg) * 2u;
-        if (v_is_q6k) {
+        if (V_Q6K) {
             q6k_nt1_rms_2r((device const block_q6_K *)w_v, kv_dim, dim, X, Wn, y_v, r0, eps, lane);
         } else {
             q4k_nt1_rms_2r((device const block_q4_K *)w_v, kv_dim, dim, X, Wn, y_v, r0, eps, lane);
         }
     }
 }
+template [[host_name("mcpo_gqa_qkv_q4k_nt1_rms")]] kernel void mcpo_gqa_qkv_qk_nt1_rms_t<false>(constant uint*, device const block_q4_K*, device const block_q4_K*, device const uchar*, device const float*, device const float*, device float*, device float*, device float*, uint, ushort, ushort);
+template [[host_name("mcpo_gqa_qkv_q4k_q6k_nt1_rms")]] kernel void mcpo_gqa_qkv_qk_nt1_rms_t<true>(constant uint*, device const block_q4_K*, device const block_q4_K*, device const uchar*, device const float*, device const float*, device float*, device float*, device float*, uint, ushort, ushort);
 
 kernel void mcpo_gemv_q4a_nt1_rms(
     constant uint *cfg [[buffer(0)]],

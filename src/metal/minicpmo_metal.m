@@ -217,8 +217,10 @@ struct mcpo_metal_engine {
     id<MTLComputePipelineState> p_gemv_q4a_nt1_2r_sk4;
     id<MTLComputePipelineState> p_gdn_in_proj_q4a_nt1_rms;
     id<MTLComputePipelineState> p_gqa_qkv_q4a_nt1_rms;
-    id<MTLComputePipelineState> p_gdn_in_proj_qk_nt1_rms;
-    id<MTLComputePipelineState> p_gqa_qkv_qk_nt1_rms;
+    id<MTLComputePipelineState> p_gdn_in_proj_q4k_nt1_rms;
+    id<MTLComputePipelineState> p_gdn_in_proj_q6k_q4k_nt1_rms;
+    id<MTLComputePipelineState> p_gqa_qkv_q4k_nt1_rms;
+    id<MTLComputePipelineState> p_gqa_qkv_q4k_q6k_nt1_rms;
     id<MTLComputePipelineState> p_mm_q4a_nt8;
     id<MTLComputePipelineState> p_mm_q4a_nt8_32r;
     id<MTLComputePipelineState> p_gemv_q6_k[4];
@@ -1189,11 +1191,13 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 } else if (!ly->attn_qkv.is_q4a && !ly->attn_gate.is_q4a &&
                            (ly->attn_qkv.ggml_type == GGUF_TYPE_Q4_K || ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) &&
-                           ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K && e->p_gdn_in_proj_qk_nt1_rms) {
-                    uint32_t qkv_is_q6k = (ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
-                    uint32_t gip_cfg[6] = { qkv_dim, v_dim, HV, D, eps_bits, qkv_is_q6k };
+                           ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K &&
+                           e->p_gdn_in_proj_q4k_nt1_rms && e->p_gdn_in_proj_q6k_q4k_nt1_rms) {
+                    id<MTLComputePipelineState> p_gip = (ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K)
+                        ? e->p_gdn_in_proj_q6k_q4k_nt1_rms : e->p_gdn_in_proj_q4k_nt1_rms;
+                    uint32_t gip_cfg[5] = { qkv_dim, v_dim, HV, D, eps_bits };
                     uint32_t ntg = ((HV + 3u) >> 2) + ((qkv_dim + 7u) >> 3) + ((v_dim + 7u) >> 3);
-                    [enc setComputePipelineState:e->p_gdn_in_proj_qk_nt1_rms];
+                    [enc setComputePipelineState:p_gip];
                     [enc setBytes:gip_cfg length:sizeof(gip_cfg) atIndex:0];
                     [enc setBuffer:ly->attn_qkv.buf offset:ly->attn_qkv.off atIndex:1];
                     [enc setBuffer:ly->attn_gate.buf offset:ly->attn_gate.off atIndex:2];
@@ -1508,11 +1512,12 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 } else if (!ly->attn_q.is_q4a && !ly->attn_k.is_q4a && !ly->attn_v.is_q4a &&
                            ly->attn_q.ggml_type == GGUF_TYPE_Q4_K && ly->attn_k.ggml_type == GGUF_TYPE_Q4_K &&
                            (ly->attn_v.ggml_type == GGUF_TYPE_Q4_K || ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) &&
-                           e->p_gqa_qkv_qk_nt1_rms) {
-                    uint32_t v_is_q6k = (ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
-                    uint32_t gq_cfg[5] = { full_q_dim, kv_dim, D, eps_bits, v_is_q6k };
+                           e->p_gqa_qkv_q4k_nt1_rms && e->p_gqa_qkv_q4k_q6k_nt1_rms) {
+                    id<MTLComputePipelineState> p_gq = (ly->attn_v.ggml_type == GGUF_TYPE_Q6_K)
+                        ? e->p_gqa_qkv_q4k_q6k_nt1_rms : e->p_gqa_qkv_q4k_nt1_rms;
+                    uint32_t gq_cfg[4] = { full_q_dim, kv_dim, D, eps_bits };
                     uint32_t ntg = ((full_q_dim + 7u) >> 3) + 2u * ((kv_dim + 7u) >> 3);
-                    [enc setComputePipelineState:e->p_gqa_qkv_qk_nt1_rms];
+                    [enc setComputePipelineState:p_gq];
                     [enc setBytes:gq_cfg length:sizeof(gq_cfg) atIndex:0];
                     [enc setBuffer:ly->attn_q.buf offset:ly->attn_q.off atIndex:1];
                     [enc setBuffer:ly->attn_k.buf offset:ly->attn_k.off atIndex:2];
@@ -2548,8 +2553,10 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
     e->p_gemv_q4a_nt1_2r_sk4 = make_pso(e->dev, e->lib, @"mcpo_gemv_q4a_nt1_2r_sk4");
     e->p_gdn_in_proj_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q4a_nt1_rms");
     e->p_gqa_qkv_q4a_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4a_nt1_rms");
-    e->p_gdn_in_proj_qk_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_qk_nt1_rms");
-    e->p_gqa_qkv_qk_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_qk_nt1_rms");
+    e->p_gdn_in_proj_q4k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q4k_nt1_rms");
+    e->p_gdn_in_proj_q6k_q4k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gdn_in_proj_q6k_q4k_nt1_rms");
+    e->p_gqa_qkv_q4k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4k_nt1_rms");
+    e->p_gqa_qkv_q4k_q6k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gqa_qkv_q4k_q6k_nt1_rms");
     e->p_gemv_q6_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q6_k_nt1_rms");
     e->p_gemv_q4_k_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q4_k_nt1_rms");
     e->p_gemv_q8_0_nt1_rms = make_pso(e->dev, e->lib, @"mcpo_gemv_q8_0_nt1_rms");
@@ -2816,14 +2823,15 @@ mcpo_metal_engine_t *mcpo_metal_create(const char *gguf_path, const mcpo_opts_t 
             int q4a_ok = ly->attn_qkv.is_q4a && ly->attn_gate.is_q4a && e->p_gdn_in_proj_q4a_nt1_rms != nil;
             int qk_ok = !ly->attn_qkv.is_q4a && !ly->attn_gate.is_q4a &&
                         (ly->attn_qkv.ggml_type == GGUF_TYPE_Q4_K || ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) &&
-                        ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K && e->p_gdn_in_proj_qk_nt1_rms != nil;
+                        ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K &&
+                        e->p_gdn_in_proj_q4k_nt1_rms != nil && e->p_gdn_in_proj_q6k_q4k_nt1_rms != nil;
             if (!q4a_ok && !qk_ok) all_fused = 0;
         } else {
             int q4a_ok = ly->attn_q.is_q4a && ly->attn_k.is_q4a && ly->attn_v.is_q4a && e->p_gqa_qkv_q4a_nt1_rms != nil;
             int qk_ok = !ly->attn_q.is_q4a && !ly->attn_k.is_q4a && !ly->attn_v.is_q4a &&
                         ly->attn_q.ggml_type == GGUF_TYPE_Q4_K && ly->attn_k.ggml_type == GGUF_TYPE_Q4_K &&
                         (ly->attn_v.ggml_type == GGUF_TYPE_Q4_K || ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) &&
-                        e->p_gqa_qkv_qk_nt1_rms != nil;
+                        e->p_gqa_qkv_q4k_nt1_rms != nil && e->p_gqa_qkv_q4k_q6k_nt1_rms != nil;
             if (!q4a_ok && !qk_ok) all_fused = 0;
         }
     }
@@ -4549,11 +4557,13 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                     [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 } else if (!ly->attn_qkv.is_q4a && !ly->attn_gate.is_q4a &&
                            (ly->attn_qkv.ggml_type == GGUF_TYPE_Q4_K || ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) &&
-                           ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K && e->p_gdn_in_proj_qk_nt1_rms) {
-                    uint32_t qkv_is_q6k = (ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
-                    uint32_t gip_cfg[6] = { qkv_dim, v_dim, HV, D, eps_bits, qkv_is_q6k };
+                           ly->attn_gate.ggml_type == GGUF_TYPE_Q4_K &&
+                           e->p_gdn_in_proj_q4k_nt1_rms && e->p_gdn_in_proj_q6k_q4k_nt1_rms) {
+                    id<MTLComputePipelineState> p_gip = (ly->attn_qkv.ggml_type == GGUF_TYPE_Q6_K)
+                        ? e->p_gdn_in_proj_q6k_q4k_nt1_rms : e->p_gdn_in_proj_q4k_nt1_rms;
+                    uint32_t gip_cfg[5] = { qkv_dim, v_dim, HV, D, eps_bits };
                     uint32_t ntg = ((HV + 3u) >> 2) + ((qkv_dim + 7u) >> 3) + ((v_dim + 7u) >> 3);
-                    [enc setComputePipelineState:e->p_gdn_in_proj_qk_nt1_rms];
+                    [enc setComputePipelineState:p_gip];
                     [enc setBytes:gip_cfg length:sizeof(gip_cfg) atIndex:0];
                     [enc setBuffer:ly->attn_qkv.buf offset:ly->attn_qkv.off atIndex:1];
                     [enc setBuffer:ly->attn_gate.buf offset:ly->attn_gate.off atIndex:2];
@@ -4686,11 +4696,12 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                 } else if (!ly->attn_q.is_q4a && !ly->attn_k.is_q4a && !ly->attn_v.is_q4a &&
                            ly->attn_q.ggml_type == GGUF_TYPE_Q4_K && ly->attn_k.ggml_type == GGUF_TYPE_Q4_K &&
                            (ly->attn_v.ggml_type == GGUF_TYPE_Q4_K || ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) &&
-                           e->p_gqa_qkv_qk_nt1_rms) {
-                    uint32_t v_is_q6k = (ly->attn_v.ggml_type == GGUF_TYPE_Q6_K) ? 1u : 0u;
-                    uint32_t gq_cfg[5] = { full_q_dim, kv_dim, D, eps_bits, v_is_q6k };
+                           e->p_gqa_qkv_q4k_nt1_rms && e->p_gqa_qkv_q4k_q6k_nt1_rms) {
+                    id<MTLComputePipelineState> p_gq = (ly->attn_v.ggml_type == GGUF_TYPE_Q6_K)
+                        ? e->p_gqa_qkv_q4k_q6k_nt1_rms : e->p_gqa_qkv_q4k_nt1_rms;
+                    uint32_t gq_cfg[4] = { full_q_dim, kv_dim, D, eps_bits };
                     uint32_t ntg = ((full_q_dim + 7u) >> 3) + 2u * ((kv_dim + 7u) >> 3);
-                    [enc setComputePipelineState:e->p_gqa_qkv_qk_nt1_rms];
+                    [enc setComputePipelineState:p_gq];
                     [enc setBytes:gq_cfg length:sizeof(gq_cfg) atIndex:0];
                     [enc setBuffer:ly->attn_q.buf offset:ly->attn_q.off atIndex:1];
                     [enc setBuffer:ly->attn_k.buf offset:ly->attn_k.off atIndex:2];
