@@ -16,7 +16,9 @@ typedef enum {
     ST_F8_E4M3 = 6,
     ST_U32 = 7,
     ST_I8 = 8,
-    ST_I64 = 9
+    ST_I64 = 9,
+    ST_U16 = 10,
+    ST_BOOL = 11
 } st_dtype_t;
 
 typedef struct {

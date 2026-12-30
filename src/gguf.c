@@ -88,6 +88,8 @@ static size_t tensor_bytes(const gguf_tensor_t *t)
     switch (t->ggml_type) {
         case GGUF_TYPE_Q8_0: return t->dims[0] % AI_QK8_0 ? 0 : (size_t)(ne / AI_QK8_0) * sizeof(ai_block_q8_0);
         case GGUF_TYPE_Q4_0: return t->dims[0] % AI_QK4_0 ? 0 : (size_t)(ne / AI_QK4_0) * sizeof(ai_block_q4_0);
+        case GGUF_TYPE_Q4_K: return t->dims[0] % 256 ? 0 : (size_t)(ne / 256) * 144;
+        case GGUF_TYPE_Q6_K: return t->dims[0] % 256 ? 0 : (size_t)(ne / 256) * 210;
         case GGUF_TYPE_F16:
         case GGUF_TYPE_BF16: return (size_t)ne * 2;
         case GGUF_TYPE_F32:  return (size_t)ne * 4;
@@ -97,8 +99,9 @@ static size_t tensor_bytes(const gguf_tensor_t *t)
 
 static int is_sized_type(uint32_t t)
 {
-    return t == GGUF_TYPE_Q8_0 || t == GGUF_TYPE_Q4_0 || t == GGUF_TYPE_F16 ||
-           t == GGUF_TYPE_BF16 || t == GGUF_TYPE_F32;
+    return t == GGUF_TYPE_Q8_0 || t == GGUF_TYPE_Q4_0 || t == GGUF_TYPE_Q4_K ||
+           t == GGUF_TYPE_Q6_K || t == GGUF_TYPE_F16 || t == GGUF_TYPE_BF16 ||
+           t == GGUF_TYPE_F32;
 }
 
 int gguf_open(gguf_file_t *g, const char *path)

@@ -6,6 +6,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include "gguf.h"
+#include "glimmer.h"
 #include "model.h"
 #include "nemochonk.h"
 #include "qwen4.h"
@@ -122,7 +123,7 @@ static void usage(const char *prog)
         "  --backend <B>   ref | cvec | asm | metal (default: asm)\n"
         "  --threads <N>   CPU threads for asm backend (default: 4)\n"
         "  --draft <path>  DFlash2 Q8_0 draft GGUF (optional; required for Qwen4 --serve)\n"
-        "  --draft-n <N>   Draft tokens per step (1..7, default: 7)\n"
+        "  --draft-n <N>   Draft tokens per step (1..15, default: 7)\n"
         "  --serve         Start HTTP/SSE API + Live SVG Studio & Chat web UI\n"
         "  --host <ip>     Bind address for --serve (default: 0.0.0.0)\n"
         "  --port <port>   Port for --serve (default: 8080)\n"
@@ -209,6 +210,14 @@ int main(int argc, char **argv)
             }
             return mlxasm_run_nemochonk(model_path, "src/metal/nemochonk.metal",
                                         prompt, max_new, raw, n_draft, nc_ctx) == 0 ? 0 : 1;
+        }
+        if (glimmer_is_model_dir(model_path)) {
+            if (serve) {
+                return mlxasm_serve_glimmer(model_path, "src/metal/glimmer.metal",
+                                            draft_path, host, port, max_ctx, n_draft) == 0 ? 0 : 1;
+            }
+            return mlxasm_run_glimmer(model_path, "src/metal/glimmer.metal",
+                                      draft_path, prompt, max_new, raw, n_draft, max_ctx) == 0 ? 0 : 1;
         }
     }
 #endif

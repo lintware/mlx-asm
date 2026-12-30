@@ -56,3 +56,81 @@ Reference measurements captured on `hcserver` (Apple M3 Ultra 60-core GPU):
 2. **Fused Multi-Matrix `b4` Prefill Barrier (`ai_matmul_q8_0_b4_multi_mt`)**: Fuse Q+K+V and gate+up prefill projections into single thread-pool barriers (cutting prefill syncs by 60% at 16–20 threads on M3 Ultra).
 3. **ARM64 I8MM `smmla` 2-Row `Q8_0` MatVec & Qwen4 Metal `1r/sg` Occupancy Audit**: Apply the same M3 Ultra 60-core occupancy analysis (`1r/sg` on narrow projections, fused SwiGLU+Wdown staging) to `src/metal/qwen4_spec.metal` to push Qwen4-35B-A3B plain decode past 150+ tok/s and Tokyo SVG / JSON speculative decode past 500+ tok/s.
 4. **Live AVX-512 VNNI Silicon Verification**: Run `make test && make bench-0_8b` on an AMD Zen 4/5 or Intel Sapphire Rapids host to validate `ai_matvec_q8_0_avx512` and `ai_matmul_q8_0_b4_avx512` empirically.
+
+---
+
+## Glimmer 1.5 (Meta INT4 g256 + DFlash2) Metal 4 & Roofline Optimization (`feat/glimmer-metal4-m5`)
+
+Branched from `0f35531` (`feat/glimmer-meta-int4-batch8`). Targets full parity-verified Metal 4 (`mpp::tensor_ops::matmul2d`) on Apple M5 MacBook Air (10-core GPU + Neural Accelerators, 32 GB, macOS 26.6.2) and Metal 3.2 roofline optimization on Apple M3 Ultra Mac Studio (60-core GPU, 96 GB, macOS 15.6).
+
+### Hardware Ceilings & Active Model Footprint
+
+- **Model active footprint:** Target 52L (`H=6656`, `FF=19968`, `Q=32`, `KV=2`, `V=202048`, Meta INT4 g256) = `13.668 GB` (`53.02 GFLOP` at `M=1`). Draft 5L = `2.109 GB`. Combined DFlash2 step = `15.78 GB` (`482.8 GFLOP` at `M=8`, `968.5 GFLOP` at `M=16`).
+- **Empirical hardware peaks (measured non-DCE):**
+  - **Apple M3 Ultra (60c, Metal 3.2):** `787.8 GB/s` (96.2% of 819.2 GB/s spec), `19.49 TFLOP/s` (`bfloat8x8 -> f32`), ridge point `M_ridge = 6.38`. Theoretical step floors: `M=1 AR` `17.35 ms` (`57.6 tok/s`), `8u AR` `21.79 ms`, `1u K=8` `24.77 ms`, `1u K=16` `49.69 ms`.
+  - **Apple M5 Air (10c, Metal 4):** `134.9 GB/s` (87.8% of 153.6 GB/s spec), `16.00 TFLOP/s` (`matmul2d`), ridge point `M_ridge = 30.6`. Theoretical step floors: `M=1 AR` `101.3 ms` (`9.87 tok/s`), `1u K=8` `117.0 ms`, `1u K=16` `117.0 ms`, `PF M=512` `1624 ms`.
+
+### Roofline Audit (Before `76d60f6` vs After `926d4b2`, `MLXASM_ROOFLINE=1`)
+
+| Host | Workload | Limiter | Base ms/step | Opt ms/step | Base Achieved (% Peak) | Opt Achieved (% Peak) | Delta |
+|---|---|---|---:|---:|---:|---:|---:|
+| M3 Ultra | `1u AR (M=1)` | BW | `23.611 ms` | `21.690 ms` | `579.2 GB/s (73.5%)` | `630.3 GB/s (80.0%)` | `-1.921 ms (+6.5 pp)` |
+| M3 Ultra | `8u AR (M=8)` | Compute | `31.330 ms` | `30.940 ms` | `13.60 TF/s (69.6%)` | `13.73 TF/s (70.4%)` | `-0.390 ms (+0.8 pp)` |
+| M3 Ultra | `1u DFlash2 K=8` | Compute | `37.693 ms` | `35.195 ms` | `12.81 TF/s (65.7%)` | `13.72 TF/s (70.4%)` | `-2.498 ms (+4.7 pp)` |
+| M3 Ultra | `1u DFlash2 K=16` | Compute | `65.136 ms` | `61.946 ms` | `14.87 TF/s (76.3%)` | `15.63 TF/s (80.2%)` | `-3.190 ms (+3.9 pp)` |
+| M3 Ultra | `Prefill M=1024` | Compute | `2892.0 ms` | `2895.8 ms` | `18.10 TF/s (93.0%)` | `18.10 TF/s (93.0%)` | saturated (`93%`) |
+| M5 Air | `1u AR (M=1)` | BW | `102.2 ms` | `102.2 ms` | `133.9 GB/s (99.3%)` | `133.9 GB/s (99.3%)` | saturated (`99.3%`) |
+| M5 Air | `1u DFlash2 K=8` | BW | `135.5 ms` | `134.8 ms` | `116.5 GB/s (86.4%)` | `117.1 GB/s (86.8%)` | kept on M3 `candC` |
+| M5 Air | `1u DFlash2 K=16` | BW | `158.2 ms` | `143.2 ms` | `99.8 GB/s (74.0%)` | `110.2 GB/s (81.7%)` | `-15.06 ms (+7.7 pp)` |
+| M5 Air | `Prefill M=512` | Compute | `2549.0 ms` | `2155.7 ms` | `10.20 TF/s (63.8%)` | `12.06 TF/s (75.4%)` | `-393.3 ms (+11.6 pp)` |
+
+Per-phase highlights (`OPT 926d4b2`):
+- **M3 Ultra `M=16` (`62.69 ms` unsplit, bubble `-1.32 ms`, host `+0.61 ms`):** `T:FFN_GU` `24.94 ms` (`17.73-17.95 TF/s`, `91.0-92.1%` peak), `T:FFN_Down` `13.20 ms` (`16.76 TF/s`, `86.0%`), `T:QKV+Gate` `6.32 ms` (`15.27 TF/s`), `T:O_proj` `3.52 ms` (`12.90 TF/s`), `T:lm_head+argm` `2.29 ms` (`18.82 TF/s`, `96.6%`), `T:Attn_SWA+Glb` `2.06 ms` (`1.46-1.61x` faster via 2-head zero-SAL `cand_attn_dec_nosal`).
+- **M5 Air `M=16` (`143.17 ms` unsplit, host `+0.54 ms`):** `T:FFN_GU` `55.81 ms` (`127.7 GB/s`, `94.7%` peak, `-7.84 ms`), `T:FFN_Down` `32.94 ms` (`108.2 GB/s`, `-3.81 ms`), `T:QKV+Gate` `14.37 ms` (`108.1 GB/s`, `-1.49 ms`), `T:O_proj` `6.31 ms` (`115.9 GB/s`, `-1.79 ms`), `T:lm_head+argm` `5.99 ms` (`115.7 GB/s`), `D:FFN` `8.51 ms` (`120.7 GB/s`, `-1.12 ms`).
+- **M5 Air `PF M=512` (`2155.7 ms` unsplit, bubble `-51.7 ms`, host `+1.28 ms`):** `T:FFN_GU` `1127.2 ms` (`12.56 TF/s`, `78.5%`), `T:FFN_Down` `579.0 ms` (`12.22 TF/s`, `76.4%`), `T:QKV+Gate` `252.2 ms` (`12.23 TF/s`), `T:O_proj` `120.3 ms` (`12.07 TF/s`), `T:Attn_SWA+Glb` `87.9 ms` (`4.0%` share, down from `~167 ms`).
+
+### Glimmer 1.5 Iteration Summary
+
+| Wave | Commit | Target | Change | Result | Verdict |
+|---|---|---|---|---|---|
+| M4 Base | `21b5a72` | M5 Air Metal 4 | Full parity-verified Metal 4 `matmul2d` decode (`M=1/8/16`), staged `M64/M128` prefill, FA2 prefill | Prefill `127.9 -> 159.4 tok/s` (`2.58x` vs M3.2); `M=16` `+19%` | **KEPT** |
+| Batch+Q4KV | `76d60f6` | M3U + M5 | Fused greedy `lm_head` argmax PSOs, `candC` `NF=1`, hoisted `M=16` SwiGLU, batched `M=1` attn, adaptive `K=8/16`, opt-in Q4 global KV | M3U `8u` `245.7-246.5 tok/s`; M5 `1u` math `69.9 tok/s` | **KEPT** |
+| R1 | `57e2992` | M3 Ultra `M=1` | Zero-SAL 256t 4-row `M=1` GEMV, 32-TG short-ctx `M=1` attn, `MLXASM_ROOFLINE=1` | `23.61 -> 21.69 ms` (`73.5% -> 80.0%` BW); `1u AR` `+7.1% to +7.4%` | **KEPT** |
+| R2 | `d17ae4e` | M3 Ultra `M=8/16` | Zero-SAL `c16_ks4` (`QKV/O/GU`), `mg_reduce_xsum16_to_256` + interleaved `SK=13` `FFN_Down`, 2-head `cand_attn_dec_nosal` | `K=8` `-2.50 ms`, `K=16` `-3.19 ms`; `8u` `250.9-251.8 tok/s`; CLI `1u` `+4.8% to +7.4%` | **KEPT** |
+| R3 | `926d4b2` | M5 Air Metal 4 | Zero-SAL intra-TG K-split `matmul2d` decode, wide `32x64` staged prefill, 4sg non-transposed 32 KB FA2, M5 `K=16` adaptive start | `K=16` `-15.06 ms` (`74.0% -> 81.7%` BW); `PF512` `-393 ms` (`63.8% -> 75.4%` TF/s); warm `1u` math `+57.6%` vs `candC` | **KEPT** |
+| Reverted | n/a | M3U + M5 | `c16_ks4` on `FFN_Down` (`K=19968`), `MLXASM_ATTN_8ROW=1` default on M3U, `peel` split, `BK=128` staged, `deq32_tg_fast`, `hasMgMetal4Dec8` default ON on M5 | Regressed latency or accuracy; `hasMgMetal4Dec8` (`139.9 ms`) stayed slower than M3 `candC` (`134.8 ms`) | **REVERTED / OPT-IN** |
+
+### Alternating 5-Trial A/B Benchmarks (`BASE 76d60f6` vs `OPT 926d4b2`)
+
+**Apple M3 Ultra (Mac Studio, `--serve`, `ctx=4096`):**
+
+| Case | `BASE (76d60f6)` med `[min..max]` | `OPT (926d4b2)` med `[min..max]` | Delta | Parity |
+|---|---|---|---:|---|
+| `1u_ar_math` | `40.62 [40.55..40.67]` | `43.50 [43.47..43.52]` | `+7.09%` | EXACT |
+| `1u_ar_code` | `40.69 [40.65..40.77]` | `43.62 [43.61..43.66]` | `+7.21%` | 1 FP tie-break @char 412 |
+| `1u_code` (DF2) | `143.00 [142.92..143.24]` | `148.26 [148.12..148.26]` | `+3.68%` | EXACT |
+| `1u_json` (DF2) | `124.54 [124.30..124.78]` | `129.23 [129.15..129.51]` | `+3.76%` | EXACT |
+| `2u_math` (DF2) | `207.31 [207.14..207.44]` | `214.89 [214.82..214.99]` | `+3.65%` | EXACT |
+| `4u_math` (DF2) | `239.34 [239.10..239.57]` | `248.76 [248.68..248.83]` | `+3.94%` | EXACT |
+| `8u_math` (DF2) | `245.68 [245.48..246.17]` | `250.93 [250.28..251.03]` | `+2.14%` | EXACT |
+| `8u_code` (DF2) | `246.48 [246.41..246.70]` | `251.84 [251.79..252.03]` | `+2.17%` | tail `M=1` FP tie-break |
+| `1u_math` (DF2, CLI 128t) | `144.80 [144.60..144.90]` | `155.50 [155.30..155.80]` | `+7.39%` | exact AR match |
+
+**Apple M5 MacBook Air (continuous 8.5-minute sweep, cold through sustained warm thermals):**
+
+| Case | Thermal State | `BASE (76d60f6)` med `[min..max]` | `OPT (926d4b2)` med `[min..max]` | Delta | Parity |
+|---|---|---|---:|---:|---|
+| `1u_AR_math` | Cold | `9.80 [9.70..9.80]` | `9.80 [9.50..9.80]` | `+0.00%` | EXACT |
+| `1u_DF_math_128t` | Cold | `69.90 [69.20..70.00]` | `73.80 [72.80..74.50]` | `+5.58%` | EXACT |
+| `1u_DF_code_gen` | Ramp | `25.50 [22.70..31.00]` | `25.10 [23.50..28.10]` | `-1.57%` (`OPT` won warm pairs) | EXACT |
+| `1u_DF_json_tool` | Warm | `24.10 [23.30..24.60]` | `27.80 [27.70..28.30]` | `+15.35%` | EXACT |
+| `PF_522t` | Warm (Cold `225.7`) | `156.50 [152.80..158.10]` | `167.60 [166.70..172.80]` | `+7.09%` | EXACT |
+| `PF_2K` | Warm | `152.40 [150.70..152.70]` | `168.90 [167.70..169.70]` | `+10.83%` | EXACT |
+| `1u_DF_math` vs `candC` M3.2 | Warm sustained | `34.40 [33.80..35.10]` | `54.20 [50.30..57.80]` | `+57.56%` | EXACT |
+
+### Locked Defaults & Runtime Flags
+
+- **Enabled by default on Apple M5 (macOS 26+):** Metal 4 prefill (`hasMgMetal4`), 4sg 32 KB FA2 prefill (`hasMgMetal4Attn`), `M=9..16` zero-SAL decode (`hasMgMetal4Dec16`, `hasMgMetal4NoSal`), adaptive `K=16` start preserving `tree_mode`.
+- **Opt-in on M5 (parity-verified):** `MLXASM_MG_M4_DEC8=1` (`M=2..8` Metal 4 decode, off by default because Metal 3.2 `candC` is faster on fanless M5 Air), `MLXASM_MG_M4_M1=1` (`M=1` Metal 4 decode, off by default because Metal 3.2 `mg_q4_gemv_m1` is at `99.3%` BW), `MLXASM_KV_Q4=1` (Meta Q4_1 group-32 global KV on the 13 global layers).
+- **Enabled by default on M3 Ultra (macOS 15+ / large GPU):** Zero-SAL `M=1` GEMV + 32-TG short-ctx attn, `MLXASM_CANDC_C16=1` zero-SAL `c16_ks4` (`QKV/O/GU`) + `mg_reduce_xsum16_to_256` + `cand_attn_dec_nosal`, fused greedy `lm_head` argmax, batched multi-slot `M=1` attn.
+- **Diagnostics:** `MLXASM_ROOFLINE=1` prints per-phase GPU ms, GB/s, TFLOP/s, unsplit command-buffer bubble, and host overhead.
