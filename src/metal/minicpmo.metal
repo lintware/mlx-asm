@@ -976,18 +976,10 @@ kernel void mcpo_gdn_in_proj_q4a_nt1_rms(
     uint hv = cfg[2];
     uint dim = cfg[3];
     float eps = as_type<float>(cfg[4]);
+    uint ntg_ba = (hv + 1u) >> 1;
     uint ntg_qkv = (qkv_dim + 7u) >> 3;
-    uint ntg_gate = (v_dim + 7u) >> 3;
-    if (tg_id < ntg_qkv + ntg_gate) {
-        bool is_qkv = (tg_id < ntg_qkv);
-        device const uchar *W = is_qkv ? w_qkv : w_gate;
-        uint N = is_qkv ? qkv_dim : v_dim;
-        device float *Y = is_qkv ? y_qkv : y_z;
-        uint lt = is_qkv ? tg_id : (tg_id - ntg_qkv);
-        q4a_nt1_rms_4r(W, N, dim, X, Wn, Y, (lt * 2u + sg) * 4u, eps, lane);
-    } else {
-        uint lt = tg_id - ntg_qkv - ntg_gate;
-        uint h = lt * 2u + sg;
+    if (tg_id < ntg_ba) {
+        uint h = tg_id * 2u + sg;
         if (h >= hv) return;
         uint d4 = dim >> 2;
         device const half4 *wa = (device const half4 *)(w_ba + ulong(h) * dim);
@@ -1012,6 +1004,14 @@ kernel void mcpo_gdn_in_proj_q4a_nt1_rms(
             bg_out[h] = b;
             bg_out[hv + h] = ssm_a[h] * sp;
         }
+    } else {
+        uint lt0 = tg_id - ntg_ba;
+        bool is_qkv = (lt0 < ntg_qkv);
+        device const uchar *W = is_qkv ? w_qkv : w_gate;
+        uint N = is_qkv ? qkv_dim : v_dim;
+        device float *Y = is_qkv ? y_qkv : y_z;
+        uint lt = is_qkv ? lt0 : (lt0 - ntg_qkv);
+        q4a_nt1_rms_4r(W, N, dim, X, Wn, Y, (lt * 2u + sg) * 4u, eps, lane);
     }
 }
 
@@ -6210,6 +6210,7 @@ kernel void mcpo_moe_dn_add_q4a_e3(
             device const uchar *wb = (s < topk) ? (w_dn_exps + ulong(ids[s]) * exp_bytes) : w_dn_sh;
             device const uint2 *wq = (device const uint2 *)wb + qoff;
             device const half2 *wd = (device const half2 *)(wb + ulong(n_pad) * 256u) + doff;
+            uint2 q0 = wq[0], q1 = wq[4], q2 = wq[8], q3 = wq[12];
             half4 d01 = *(device const half4 *)(wd);
             half4 d23 = *(device const half4 *)(wd + 2u);
             device const float4 *xa = (device const float4 *)(moe_act + (ulong(tok) * n_slots + s) * 512u) + xi4;
@@ -6217,10 +6218,10 @@ kernel void mcpo_moe_dn_add_q4a_e3(
             float xs = ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w))
                      + ((v2.x + v2.y) + (v2.z + v2.w)) + ((v3.x + v3.y) + (v3.z + v3.w));
             v0 *= sc; v1 *= sc; v2 *= sc; v3 *= sc;
-            tot0 = fma(q4a_dot16_ns(wq[0], v0, v1, v2, v3, xs, d01.xy), wgt, tot0);
-            tot1 = fma(q4a_dot16_ns(wq[4], v0, v1, v2, v3, xs, d01.zw), wgt, tot1);
-            tot2 = fma(q4a_dot16_ns(wq[8], v0, v1, v2, v3, xs, d23.xy), wgt, tot2);
-            tot3 = fma(q4a_dot16_ns(wq[12], v0, v1, v2, v3, xs, d23.zw), wgt, tot3);
+            tot0 = fma(q4a_dot16_ns(q0, v0, v1, v2, v3, xs, d01.xy), wgt, tot0);
+            tot1 = fma(q4a_dot16_ns(q1, v0, v1, v2, v3, xs, d01.zw), wgt, tot1);
+            tot2 = fma(q4a_dot16_ns(q2, v0, v1, v2, v3, xs, d23.xy), wgt, tot2);
+            tot3 = fma(q4a_dot16_ns(q3, v0, v1, v2, v3, xs, d23.zw), wgt, tot3);
         }
     } else {
         for (uint s = sg; s < n_slots; s += 3u) {
