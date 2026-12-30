@@ -1351,7 +1351,7 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                     [enc setBuffer:e->b_z offset:0 atIndex:8];
                     [enc setBuffer:e->b_gdn_raw offset:0 atIndex:9];
                     [enc setBuffer:e->b_gdn_rms offset:0 atIndex:10];
-                    [enc dispatchThreadgroups:MTLSizeMake(32u, HV, 1u)
+                    [enc dispatchThreadgroups:MTLSizeMake(8u, HV, 1u)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     ly->conv_parity ^= 1;
                 } else {
@@ -4467,7 +4467,7 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                 [enc setBuffer:e->b_z offset:0 atIndex:8];
                 [enc setBuffer:e->b_gdn_raw offset:0 atIndex:9];
                 [enc setBuffer:e->b_gdn_rms offset:0 atIndex:10];
-                [enc dispatchThreadgroups:MTLSizeMake(32u, HV, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(8u, HV, 1u) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         });
         rows[nr++] = (rf_row_t){ "gdn_conv+rec_fused", b, fl, ms, n_gdn };

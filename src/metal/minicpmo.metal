@@ -3351,7 +3351,6 @@ kernel void mcpo_gdn_conv_rec_dec128_fused(
     device float *gdn_raw [[buffer(9)]],
     device float *gdn_rms [[buffer(10)]],
     uint3 tgpig [[threadgroup_position_in_grid]],
-    ushort tid [[thread_index_in_threadgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]])
 {
@@ -3359,20 +3358,20 @@ kernel void mcpo_gdn_conv_rec_dec128_fused(
     uint hv = cfg[1];
     uint tiled = cfg[4];
     float eps = as_type<float>(cfg[5]);
-    uint row0 = tgpig.x * 4u;
-    uint row = row0 + sg;
+    uint row0 = tgpig.x * 16u;
     uint head = tgpig.y;
     if (head >= hv) return;
     uint kh = tiled ? (head % hk) : (head / (hv / hk));
     bool write_qk = (tgpig.x == 0u) && (tiled ? (head < hk) : ((head % (hv / hk)) == 0u));
 
-    ulong st_base = ulong(head) * 16384ul + ulong(row) * 128ul;
-    device half4 *s4 = (device half4 *)(ssm_state + st_base);
-    float4 ls = float4(s4[lane]);
+    ulong h_st_base = ulong(head) * 16384ul;
+    device half4 *s4_0 = (device half4 *)(ssm_state + h_st_base + ulong(row0 + sg) * 128ul);
+    float4 ls = float4(s4_0[lane]);
 
     threadgroup float4 tq[32];
     threadgroup float4 tk[32];
-    threadgroup float tv[4];
+    threadgroup float tv[16];
+    threadgroup float sy[4][4];
     if (sg == 0u) {
         float4 sv = gdn_conv4_step(kh * 128u + lane * 4u, qkv_in, w_conv, conv_src, conv_dst, write_qk);
         sv *= rsqrt(simd_sum(dot(sv, sv)) + eps);
@@ -3384,35 +3383,44 @@ kernel void mcpo_gdn_conv_rec_dec128_fused(
     } else if (sg == 2u) {
         if (tgpig.x == 0u) {
             float4 sv = gdn_conv4_step((2u * hk + head) * 128u + lane * 4u, qkv_in, w_conv, conv_src, conv_dst, true);
-            if (lane == 0u) {
-                tv[0] = sv.x; tv[1] = sv.y; tv[2] = sv.z; tv[3] = sv.w;
+            if (lane < 4u) {
+                uint o = lane * 4u;
+                tv[o + 0u] = sv.x; tv[o + 1u] = sv.y; tv[o + 2u] = sv.z; tv[o + 3u] = sv.w;
             }
-        } else if (lane == 0u) {
-            float4 sv = gdn_conv4_step((2u * hk + head) * 128u + row0, qkv_in, w_conv, conv_src, conv_dst, false);
-            tv[0] = sv.x; tv[1] = sv.y; tv[2] = sv.z; tv[3] = sv.w;
+        } else if (lane < 4u) {
+            float4 sv = gdn_conv4_step((2u * hk + head) * 128u + row0 + lane * 4u, qkv_in, w_conv, conv_src, conv_dst, false);
+            uint o = lane * 4u;
+            tv[o + 0u] = sv.x; tv[o + 1u] = sv.y; tv[o + 2u] = sv.z; tv[o + 3u] = sv.w;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float beta = bg[head];
     float g_exp = exp(bg[hv + head]);
-    float v_r = tv[sg];
     float4 kv = tk[lane];
     float4 qv = tq[lane];
+    const float scale = rsqrt(128.0f);
 
-    ls *= g_exp;
-    float s_k = simd_sum(dot(ls, kv));
-    ls = fma(kv, (v_r - s_k) * beta, ls);
-    float y = simd_sum(dot(ls, qv)) * rsqrt(128.0f);
-    s4[lane] = half4(ls);
-    if (lane == 0u) {
-        ulong out_idx = ulong(head) * 128ul + row;
-        gdn_raw[out_idx] = y * w_snorm[row] * silu_f(z[out_idx]);
-        tv[sg] = y * y;
+    #pragma unroll
+    for (uint p = 0u; p < 4u; ++p) {
+        uint row = row0 + p * 4u + sg;
+        device half4 *s4 = (device half4 *)(ssm_state + h_st_base + ulong(row) * 128ul);
+        if (p > 0u) ls = float4(s4[lane]);
+        float v_r = tv[p * 4u + sg];
+        ls *= g_exp;
+        float s_k = simd_sum(dot(ls, kv));
+        ls = fma(kv, (v_r - s_k) * beta, ls);
+        float y = simd_sum(dot(ls, qv)) * scale;
+        s4[lane] = half4(ls);
+        if (lane == 0u) {
+            ulong out_idx = ulong(head) * 128ul + row;
+            gdn_raw[out_idx] = y * w_snorm[row] * silu_f(z[out_idx]);
+            sy[p][sg] = y * y;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        gdn_rms[ulong(head) * 32ul + tgpig.x] = (tv[0] + tv[1]) + (tv[2] + tv[3]);
+    if (sg == 0u && lane < 4u) {
+        gdn_rms[ulong(head) * 32ul + tgpig.x * 4u + lane] = (sy[lane][0] + sy[lane][1]) + (sy[lane][2] + sy[lane][3]);
     }
 }
 
