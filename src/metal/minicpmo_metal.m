@@ -2154,11 +2154,11 @@ static void encode_llm_forward_ex(mcpo_metal_engine_t *e, id<MTLComputeCommandEn
                 else { p_dn = e->p_moe_dn_q4a; dn_tg = 64u; }
             }
             else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K) {
-                if (e->p_moe_dn_q6_k_e3) { p_dn = e->p_moe_dn_q6_k_e3; dn_tg = 96u; }
+                if (e->p_moe_dn_q6_k_e3) { p_dn = e->p_moe_dn_q6_k_e3; dn_tg = 96u; dn_rows_tg = 2u; }
                 else { p_dn = e->p_moe_dn_q6_k; dn_tg = 64u; }
             }
             else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q4_K) {
-                if (e->p_moe_dn_q4_k_e3) { p_dn = e->p_moe_dn_q4_k_e3; dn_tg = 96u; }
+                if (e->p_moe_dn_q4_k_e3) { p_dn = e->p_moe_dn_q4_k_e3; dn_tg = 96u; dn_rows_tg = 2u; }
                 else { p_dn = e->p_moe_dn_q4_k; }
             }
             else if (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q8_0) p_dn = e->p_moe_dn_q8_0;
@@ -4838,6 +4838,7 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                     ? e->p_moe_dn_q4a_e3
                     : (ly->ffn_down_exps.ggml_type == GGUF_TYPE_Q6_K ? e->p_moe_dn_q6_k_e3 : e->p_moe_dn_q4_k_e3);
                 uint32_t dn_tg = 96u;
+                uint32_t dn_rtg = ly->ffn_down_exps.is_q4a ? 4u : 2u;
                 [enc setComputePipelineState:p_dn];
                 [enc setBytes:dn_cfg length:sizeof(dn_cfg) atIndex:0];
                 [enc setBuffer:ly->ffn_down_exps.buf offset:ly->ffn_down_exps.off atIndex:1];
@@ -4846,7 +4847,7 @@ int mcpo_metal_bench_roofline(mcpo_metal_engine_t *e)
                 [enc setBuffer:e->b_top_ids offset:0 atIndex:4];
                 [enc setBuffer:e->b_top_w offset:0 atIndex:5];
                 [enc setBuffer:e->b_x offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((D + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_tg, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((D + dn_rtg - 1u) / dn_rtg, 1, 1) threadsPerThreadgroup:MTLSizeMake(dn_tg, 1, 1)];
             }
         });
         rows[nr++] = (rf_row_t){ "moe_dn (8+1 exp)", b, fl, ms, nl };
