@@ -30,7 +30,8 @@ All figures are measured, greedy (`temp=0`), and reproduced from [BENCHMARK_LOG.
 | **NemoChonk-Nano-95B-A7B** | M3 Ultra, 60-core Metal 3 | **114.9 tok/s** `B=1`, **477.5 tok/s** `B=8` (pure AR) | **183.2 tok/s** `B=1` and **492.0 tok/s** `B=8` with MTP3 + SAM (1.48x to 1.97x FireLang v0.3.90 AR) |
 | **Qwen3-0.6B** `Q8_0` | M3 Ultra, 60-core Metal 3 | **341.4 tok/s** decode | 1,060.7 tok/s prefill |
 | **Qwen3-0.6B** `Q8_0` | M3 Ultra, one ARM64 core | **185.1 tok/s** prefill | I8MM `smmla`, +99.2% over the `sdot` baseline |
-| **The engine itself** | Linux x86-64 | **89 KB** binary | 582 KB on macOS with Metal 3, HTTP/SSE server, and Studio UI |
+| **Glimmer 1.5 (Meta INT4 g256 + DFlash2)** | M3 Ultra (Metal 3.2) & M5 Air (Metal 4) | **251.8 tok/s** `8u` M3U, **73.8 / 54.2 tok/s** M5 cold/warm | `43.5-44.8 tok/s` `1u AR` M3U (`80%` BW), `225.7 / 168.9 tok/s` M5 Metal 4 prefill (`+57.6%` warm decode vs Metal 3.2 `candC`) |
+| **The engine itself** | Linux x86-64 | **89 KB** binary | 582 KB on macOS with Metal 3/4, HTTP/SSE server, and Studio UI |
 
 ## What it is
 
@@ -193,6 +194,7 @@ Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to 
 | Family | Source | Details |
 |---|---|---|
 | **Dense transformers** | `src/model.c` | Zero-copy GGUF v2/v3 for **Qwen3 / Qwen2 / Llama-style** architectures across `Q8_0`, `Q4_0`, `F16`, `BF16`, and `F32` weights, with automatic tied/untied embeddings and optional QK-RMSNorm. |
+| **Glimmer 1.5 + DFlash2** | `src/metal/glimmer*` | 52-layer hybrid sliding/global GQA 16:1 model in Meta INT4 `g256` with **DFlash2** speculative decoding, full **Metal 4 (`matmul2d`)** prefill/FA2/`M=16` NoSAL decode on M5, and **Metal 3.2** zero-SAL `M=1`/`M=8`/`M=16` kernels on M3 Ultra. |
 | **Hybrid MoE + speculative** | `src/metal/qwen4_*` | **Qwen4-35B-A3B**: 40-layer Gated DeltaNet, 256-expert top-8 MoE, 4-stream Hyper-Connections, 500K native QSA sparse attention, and **DFlash2** speculative decoding. |
 | **Omni-modal Hybrid MoE** | `src/minicpmo_*`, `src/metal/minicpmo*` | **MiniCPM-o 5.5 (35B-A3B)**: 40-layer hybrid GatedDeltaNet + Full GQA MoE (`249.3 tok/s` `tg128` / `234.1 tok/s` `n=512` `nano` Q4A pure AR = `57.4%` empirical STREAM, `133.5-139.6 tok/s` zero-copy NATIVE, `2,199 tok/s` `pp512`, `2,076 tok/s` `pp2048`, `586.5 agg tok/s` at `B=8`, lossless `--sam` on M3 Ultra), 27-layer SigLIP2 Vision + `vit_merger` + resampler, and 24-layer Whisper Audio + projector, with Metal 3 and runtime-gated Metal 4 zero-spill `32x32x32` INT8 / FP16 `matmul2d` + FlashAttention (`19,716 tok/s` Q4A `pp512` / `18.33 TFLOP/s` dense kernel, `18,834 tok/s` `pp2048`, `839.2 tok/s` `tg128` / `1,006 tok/s` GPU roofline = `98.1%` spec BW, `4,167 agg tok/s` at `B=8`, `139.0 ms` Vision, `45.6 ms` Audio on M5 Air; full hardware roofline audit in [docs/minicpmo55.md](docs/minicpmo55.md)). |
 
@@ -209,6 +211,9 @@ Branch `perf/nemochonk-5x-firelang`, Apple M3 Ultra 60-core GPU, 96 GB. Head to 
 | `MLXASM_PREFIX_SPLIT=0` | Stop checkpointing at the last chat turn a prompt shares with earlier requests |
 | `MLXASM_NO_SAM=1` | Disable suffix automaton drafting (DFlash2 only) |
 | `MLXASM_PROFILE=2` | Per-stage Metal GPU timestamp profiler |
+| `MLXASM_ROOFLINE=1` | Per-phase Glimmer 1.5 GPU roofline audit (ms, GB/s, TFLOP/s, bubble, host overhead) |
+| `MLXASM_MG_M4_DEC8=1` | Opt-in Metal 4 `M=2..8` decode on M5 (default off; Metal 3.2 `candC` stays faster on fanless Air) |
+| `MLXASM_KV_Q4=1` | Opt-in Meta Q4_1 group-32 KV cache on Glimmer 1.5's 13 global attention layers |
 | `MLXASM_TEMP=0.0` | Deterministic greedy decoding |
 
 ## Repository layout

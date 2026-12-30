@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NC_RADIX_MAX_KV_BUFS 48
+#define NC_RADIX_MAX_KV_BUFS 64
 #define NC_RADIX_MAX_GDP     32
 
 #define NC_RADIX_PRIO_STRIDE 0
